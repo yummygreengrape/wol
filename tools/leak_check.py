@@ -48,8 +48,8 @@ MIN_LITERAL_LEN = 4
 
 def mask(value):
     value = str(value)
-    if len(value) <= 4:
-        return "*" * len(value)
+    if len(value) <= 8:
+        return value[:1] + "*" * (len(value) - 1)
     return value[:2] + "*" * (len(value) - 4) + value[-2:]
 
 
@@ -139,10 +139,13 @@ def generic_findings(text):
     return found
 
 
+MAX_ALLOWED_CIDR_PREFIX = 16    # wide ranges only; a concrete LAN (/24) or host (/32) is flagged
+
+
 def _is_cidr_base(text, match, ip):
-    """A range written as its base address ("10.0.0.0/8") names no host."""
+    """A wide range written as its base address ("10.0.0.0/8") names no host or LAN."""
     prefix = re.match(r"/(\d{1,2})(?!\d)", text[match.end():])
-    if not prefix:
+    if not prefix or int(prefix.group(1)) > MAX_ALLOWED_CIDR_PREFIX:
         return False
     try:
         net = ipaddress.ip_network("%s/%s" % (ip, prefix.group(1)), strict=False)
@@ -176,6 +179,16 @@ def iter_repo_texts(repo):
         for email in (lines[1], lines[3]):
             if not NOREPLY_RE.match(email.strip()):
                 yield ("commit %s e-mail" % sha[:7], "\x00email:" + email.strip())
+        # Every path of every commit: rev-list --objects names each blob only
+        # once, so renamed or duplicated files would hide their other names.
+        paths = git(repo, "ls-tree", "-r", "-z", "--name-only", sha).decode("utf-8", "replace")
+        for path in filter(None, paths.split("\0")):
+            yield ("commit %s path %s" % (sha[:7], path), path)
+    for line in git(repo, "for-each-ref", "--format=%(objectname) %(objecttype) %(refname)").decode().splitlines():
+        oid, otype, ref = line.split(" ", 2)
+        yield ("ref %s" % ref, ref)
+        if otype == "tag":
+            yield ("tag %s" % ref, git(repo, "cat-file", "tag", oid).decode("utf-8", "replace"))
     seen = set()
     objects = git(repo, "rev-list", "--all", "--objects").decode("utf-8", "replace").splitlines()
     for line in objects:
@@ -183,7 +196,6 @@ def iter_repo_texts(repo):
         if len(parts) != 2:
             continue
         oid, path = parts
-        yield ("path %s" % path, path)
         if oid in seen:
             continue
         seen.add(oid)
@@ -216,9 +228,15 @@ def main(argv=None):
     ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--values", action="append", default=None,
                     help="file with real values (default: local wol config files)")
+    ap.add_argument("--allow-no-values", action="store_true",
+                    help="run only the generic rules when no value file exists (e.g. a fresh clone)")
     args = ap.parse_args(argv)
     sources = args.values if args.values is not None else DEFAULT_VALUE_SOURCES
     literals = load_literal_values(sources)
+    if not any(os.path.isfile(p) for p in sources) and not args.allow_no_values:
+        print("leak_check: no value file found (%s); the literal check would be off. "
+              "Create one or pass --allow-no-values." % ", ".join(sources), file=sys.stderr)
+        return 2
     try:
         findings = scan(args.repo, literals)
     except RuntimeError as exc:

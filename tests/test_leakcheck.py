@@ -108,9 +108,65 @@ class LeakCheckTest(unittest.TestCase):
 
     def test_cidr_base_allowed_but_host_with_prefix_flagged(self):
         base = ".".join(["10", "0", "0", "0"]) + "/8"
-        host = PRIVATE_IP + "/8"
-        self.assertEqual(leak_check.generic_findings("net %s\n" % base), [])
-        self.assertEqual([k for k, _ in leak_check.generic_findings("addr %s\n" % host)], ["ip"])
+        wide = ".".join(["192", "168", "0", "0"]) + "/16"
+        self.assertEqual(leak_check.generic_findings("net %s %s\n" % (base, wide)), [])
+        for text in [PRIVATE_IP + "/8",                                   # host bits set
+                     PRIVATE_IP + "/32",                                  # single host
+                     ".".join(["10", "20", "30", "40"]) + "/31",          # even host of a /31
+                     ".".join(["192", "168", "7", "0"]) + "/24"]:         # a concrete LAN
+            with self.subTest(text=text):
+                self.assertEqual([k for k, _ in leak_check.generic_findings("addr %s\n" % text)], ["ip"])
+
+    def test_value_only_in_history_file_name(self):
+        self._commit_file("notes/%s.txt" % PLANTED, "same content\n")
+        self._git("mv", "notes/%s.txt" % PLANTED, "notes/renamed.txt")
+        self._git("commit", "-q", "-m", "rename")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("path", out)
+
+    def test_value_only_in_history_deleted_file_name(self):
+        self._commit_file("README.md", "ok\n")
+        self._commit_file("%s.txt" % PLANTED, "other\n")
+        self._git("rm", "-q", "%s.txt" % PLANTED)
+        self._git("commit", "-q", "-m", "remove")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+
+    def test_value_in_committer_only(self):
+        full = os.path.join(self.repo, "a.txt")
+        with open(full, "w") as fh:
+            fh.write("x\n")
+        self._git("add", "-A")
+        env = dict(os.environ, GIT_AUTHOR_NAME="Tester", GIT_AUTHOR_EMAIL=NOREPLY,
+                   GIT_COMMITTER_NAME=PLANTED, GIT_COMMITTER_EMAIL=NOREPLY)
+        subprocess.run(["git", "-C", self.repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"],
+                       check=True, env=env, stdout=subprocess.DEVNULL)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("committer", out)
+
+    def test_value_in_annotated_tag(self):
+        self._commit_file("README.md", "ok\n")
+        self._git("tag", "-a", "v1", "-m", "release for " + PLANTED)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("tag", out)
+
+    def test_no_value_sources_is_an_error(self):
+        self._commit_file("README.md", "ok\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = leak_check.main(["--repo", self.repo, "--values", os.path.join(self.tmp, "missing.txt")])
+        self.assertEqual(rc, 2, out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = leak_check.main(["--repo", self.repo, "--values", os.path.join(self.tmp, "missing.txt"),
+                                  "--allow-no-values"])
+        self.assertEqual(rc, 0)
+
+    def test_mask_hides_most_of_short_values(self):
+        self.assertEqual(leak_check.mask("abcde"), "a****")
+        self.assertNotIn(PLANTED, leak_check.mask(PLANTED))
 
     def test_generic_real_mac(self):
         self._commit_file("a.txt", "mac %s\n" % REAL_MAC.upper().replace(":", "-"))
