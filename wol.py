@@ -499,3 +499,236 @@ def send_magic(mac, broadcast, port=WOL_PORT, count=WOL_COUNT, sock_factory=None
     finally:
         s.close()
     return len(pkt)
+
+
+# ---------------------------------------------------------------------------
+# Configuration paths
+# ---------------------------------------------------------------------------
+
+def config_dir():
+    return os.environ.get("WOL_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".config", "wol")
+
+
+def inventory_path():
+    return os.path.join(config_dir(), "inventory.json")
+
+
+def key_path():
+    return os.path.join(config_dir(), "id_ed25519")
+
+
+def self_name():
+    """This node's name (a local file, never part of the shared inventory)."""
+    path = os.path.join(config_dir(), "node")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        return check_name(fh.read().strip(), "node name in %s" % path)
+
+
+# ---------------------------------------------------------------------------
+# Requests between nodes
+#
+# A node reaches another node only through `ssh <dest> "wol/<v> <op> [arg]"`
+# with the wol key, whose authorized_keys line is
+#   restrict,command="<python> <wol.py> serve"
+# so the receiving side runs `serve`, which reads the request from
+# SSH_ORIGINAL_COMMAND. Nothing is ever passed to a shell.
+#
+#   wol/1 wake <device>   receiver checks it is inside the device's network,
+#                         broadcasts, never forwards further
+#   wol/1 pull            receiver prints its inventory
+#   wol/1 push            receiver reads an inventory from stdin (bounded)
+#                         and merges it
+#
+# Response: first stdout line "OK <text>" or "ERR <code> <text>", then an
+# optional body (pull). Exit status mirrors it.
+# ---------------------------------------------------------------------------
+
+PROTOCOL_VERSION = 1
+REQUEST_MAX_LEN = 200
+PUSH_READ_TIMEOUT = 10.0
+SSH_CONNECT_TIMEOUT = 5
+SSH_REQUEST_TIMEOUT = 30
+
+EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
+
+_REQ_RE = re.compile(r"wol/([0-9]{1,3}) (wake|pull|push)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
+
+
+class RequestError(Exception):
+    def __init__(self, code, message, status=EXIT_USAGE):
+        Exception.__init__(self, message)
+        self.code, self.status = code, status
+
+
+def parse_request(text):
+    """(op, arg) from SSH_ORIGINAL_COMMAND, or raise RequestError. No shell, no splitting tricks."""
+    if text is None:
+        raise RequestError("bad-request", "no request (this key only serves wol requests)")
+    if len(text) > REQUEST_MAX_LEN:
+        raise RequestError("bad-request", "request too long")
+    m = _REQ_RE.fullmatch(text)
+    if not m:
+        raise RequestError("bad-request", "not a wol request")
+    version, op, arg = int(m.group(1)), m.group(2), m.group(3)
+    if version != PROTOCOL_VERSION:
+        raise RequestError("version", "request protocol %d, this wol speaks %d; update wol on the older node"
+                           % (version, PROTOCOL_VERSION), EXIT_VERSION)
+    if (op == "wake") != (arg is not None):
+        raise RequestError("bad-request", "wake needs exactly one device name; pull/push take none")
+    return op, arg
+
+
+def format_request(op, arg=None):
+    text = "wol/%d %s" % (PROTOCOL_VERSION, op) + (" %s" % check_name(arg, "device") if arg is not None else "")
+    parse_request(text)                                     # never send what we would not accept
+    return text
+
+
+def _read_limited(stream, limit, timeout):
+    """Read at most limit+1 bytes within timeout (thread: works for pipes on every OS)."""
+    import threading
+    box = {}
+
+    def reader():
+        try:
+            box["data"] = stream.read(limit + 1)
+        except Exception as exc:  # reported to the caller
+            box["error"] = exc
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise RequestError("timeout", "no inventory received within %.0fs" % timeout, EXIT_FAIL)
+    if "error" in box:
+        raise RequestError("read-failed", "%s" % box["error"], EXIT_FAIL)
+    data = box.get("data") or b""
+    if len(data) > limit:
+        raise RequestError("too-large", "inventory larger than %d bytes" % limit)
+    return data
+
+
+def wake_here(name, inv, in_network_fn=None, send_fn=None):
+    """Wake a device from this node only if this node is inside its network.
+    Returns a message; raises RequestError. Never asks another node."""
+    in_network_fn = in_network_fn or in_network
+    send_fn = send_fn or send_magic
+    devs, nets = live(inv, "dev"), live(inv, "net")
+    if name not in devs:
+        raise RequestError("unknown-device", "%s is not in the inventory" % name)
+    dev = devs[name]
+    if dev["net"] not in nets:
+        raise RequestError("unknown-network", "network %s of %s is not in the inventory" % (dev["net"], name), EXIT_FAIL)
+    net = nets[dev["net"]]
+    inside, why = in_network_fn(net)
+    if not inside:
+        raise RequestError("not-in-network", "not inside %s: %s" % (dev["net"], why), EXIT_FAIL)
+    try:
+        send_fn(dev["mac"], net["broadcast"], net.get("port", WOL_PORT))
+    except OSError as exc:
+        raise RequestError("send-failed", "%s%s" % (exc, local_network_hint(exc)), EXIT_FAIL)
+    return "sent %s (%s) -> %s:%d" % (name, dev["mac"], net["broadcast"], net.get("port", WOL_PORT))
+
+
+def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None):
+    """Entry point for the restricted key. Returns the exit status."""
+    inv_path = inv_path or inventory_path()
+
+    def reply(line, body=b""):
+        stdout.write(line.encode("utf-8") + b"\n" + body)
+        stdout.flush()
+    try:
+        op, arg = parse_request(env.get("SSH_ORIGINAL_COMMAND"))
+        if op == "wake":
+            reply("OK " + wake_here(arg, load_inventory_file(inv_path, now), in_network_fn, send_fn))
+        elif op == "pull":
+            reply("OK inventory", dump_inventory(load_inventory_file(inv_path, now)))
+        else:  # push
+            data = _read_limited(stdin, MAX_INVENTORY_BYTES, PUSH_READ_TIMEOUT)
+            try:
+                merged = merge_into_file(inv_path, data, now)
+            except FormatVersionError as exc:
+                raise RequestError("version", "%s" % exc, EXIT_VERSION)
+            except InventoryError as exc:
+                raise RequestError("invalid", "%s" % exc)
+            reply("OK merged %d entries" % len(merged["entries"]))
+        return EXIT_OK
+    except RequestError as exc:
+        reply("ERR %s %s" % (exc.code, exc))
+        return exc.status
+    except InventoryError as exc:                            # local inventory unreadable
+        reply("ERR local-inventory %s" % exc)
+        return EXIT_FAIL
+
+
+# ---- client side -------------------------------------------------------------
+
+def ssh_argv(dest, request, key=None, ssh_program="ssh"):
+    """argv for one request. The destination is validated and placed after
+    '--', so it can never be read as an ssh option."""
+    check_ssh_dest(dest)
+    parse_request(request)
+    return [ssh_program, "-i", key or key_path(),
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "LogLevel=ERROR", "-T",
+            "--", dest, request]
+
+
+def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None):
+    """Run one request. Returns (status, first_line, body_bytes, stderr_text)."""
+    runner = runner or (lambda argv, data: subprocess.run(argv, input=data, stdout=subprocess.PIPE,
+                                                          stderr=subprocess.PIPE, timeout=SSH_REQUEST_TIMEOUT))
+    try:
+        proc = runner(ssh_argv(dest, request, key), stdin_bytes)
+    except subprocess.TimeoutExpired:
+        return 255, "", b"", "timed out after %ds" % SSH_REQUEST_TIMEOUT
+    except OSError as exc:
+        return 255, "", b"", "cannot run ssh: %s" % exc
+    out = proc.stdout or b""
+    first, _, body = out.partition(b"\n")
+    return proc.returncode, first.decode("utf-8", "replace").strip(), body, (proc.stderr or b"").decode("utf-8", "replace").strip()
+
+
+def relay_candidates(inv, net_name, me=None):
+    """Nodes that accept requests and belong to the network, by name."""
+    return [(name, data) for name, data in live(inv, "node").items()
+            if data["accept"] and data["net"] == net_name and name != me]
+
+
+def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=None, log=None):
+    """Direct broadcast when inside the device's network, otherwise (or when
+    the direct send fails) ask the network's nodes in turn.
+    Returns (status, messages)."""
+    transport = transport or ssh_transport
+    log = log if log is not None else []
+    devs = live(inv, "dev")
+    if name not in devs:
+        log.append("wol: %s is not in the inventory" % name)
+        return EXIT_USAGE, log
+    net_name = devs[name]["net"]
+    try:
+        log.append(wake_here(name, inv, in_network_fn, send_fn))
+        return EXIT_OK, log
+    except RequestError as exc:
+        if exc.code not in ("not-in-network", "send-failed"):
+            log.append("wol: %s" % exc)
+            return exc.status, log
+        log.append("direct: %s" % exc)
+    candidates = relay_candidates(inv, net_name, me)
+    if not candidates:
+        log.append("wol: no node in network %s accepts requests" % net_name)
+        return EXIT_FAIL, log
+    for node, data in candidates:
+        status, first, _, err = transport(data["ssh"], format_request("wake", name))
+        if status == EXIT_OK and first.startswith("OK "):
+            log.append("via %s: %s" % (node, first[3:]))
+            return EXIT_OK, log
+        if first.startswith("ERR version"):
+            log.append("via %s: %s (update wol on the older node)" % (node, first[4:]))
+        elif first.startswith("ERR "):
+            log.append("via %s: refused: %s" % (node, first[4:]))
+        else:
+            log.append("via %s: unreachable (ssh exit %s)%s" % (node, status, (": " + err.splitlines()[-1]) if err else ""))
+    log.append("wol: could not wake %s" % name)
+    return EXIT_FAIL, log
