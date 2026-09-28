@@ -24,7 +24,7 @@ class InstallTest(unittest.TestCase):
         self.assertIn("user@192.0.2.3:.local/share/wol/wol.py", flat[1])
         launcher_text, launcher_cmd = steps[2][1], steps[2][2]
         self.assertIn('/usr/bin/python3 "$HOME/.local/share/wol/wol.py"', launcher_text)
-        self.assertIn("~/.local/bin/wol-next", launcher_cmd[-1])
+        self.assertIn('"$HOME/.local/bin/wol-next"', launcher_cmd[-1])
         self.assertEqual(flat[-1][-1], "~/.local/bin/wol-next --version")
 
     def test_windows_steps(self):
@@ -72,6 +72,99 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("permission denied", out.getvalue())
         self.assertNotIn("\x1b", out.getvalue())
+
+
+class InstallReviewFindingsTest(unittest.TestCase):
+    """DEV-8 review 1: never the wol key on any OS or in any form; destination
+    checks; an existing non-wol launcher (the bash version) is never
+    overwritten silently; timeouts are exit 3."""
+
+    def flat(self, steps):
+        return [s[2] if isinstance(s, tuple) else s for s in steps]
+
+    def test_no_wol_key_in_any_form_on_any_os(self):
+        for os_name in ("macos", "windows", "linux"):
+            for argv in self.flat(wol.install_steps("user@192.0.2.3", os_name, "wol", source="/s")):
+                joined = " ".join(argv)
+                self.assertNotIn("-i", argv, os_name)
+                self.assertNotIn("IdentityFile", joined, os_name)
+                self.assertNotIn(wol.key_path(), joined, os_name)
+
+    def test_destination_with_at_sign_is_checked(self):
+        for dest in ["-oProxyCommand=x@h", "user@-h", "us er@h", "user@h;id"]:
+            with self.assertRaises(wol.InventoryError):
+                wol.install_steps(dest, "macos", "wol", source="/s")
+
+    def test_scp_has_end_of_options(self):
+        for os_name in ("macos", "windows"):
+            scp = [a for a in self.flat(wol.install_steps("user@192.0.2.3", os_name, "wol", source="/s")) if a[0] == "scp"][0]
+            self.assertIn("--", scp)
+            self.assertLess(scp.index("--"), scp.index("/s"))
+
+    def test_existing_non_wol_launcher_is_refused_unless_replace(self):
+        cmd = wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s")[2][2][-1]
+        self.assertIn("share/wol/wol.py", cmd)             # checks that an existing file is a wol launcher
+        self.assertIn("exit 3", cmd)
+        self.assertNotIn(".bash-bak", cmd)
+        cmd = wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s", replace=True)[2][2][-1]
+        self.assertIn(".bash-bak", cmd)                    # keeps the old one as a backup
+        win = wol.install_steps("User@192.0.2.10", "windows", "wol", source="/s")[2][2][-1]
+        self.assertIn("share\\wol\\wol.py", win)
+
+    def test_existing_launcher_check_really_works_in_sh(self):
+        import os, subprocess, tempfile, shutil
+        home = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(home, ".local", "bin"))
+            target = os.path.join(home, ".local", "bin", "wol")
+            with open(target, "w") as fh:
+                fh.write("#!/bin/bash\n# the old bash version\n")
+            step = wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s")[2]
+            env = dict(os.environ, HOME=home)
+            r = subprocess.run(["/bin/sh", "-c", step[2][-1]], input=step[1].encode(), env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(r.returncode, 3)
+            with open(target) as fh:
+                self.assertIn("old bash version", fh.read())
+            step = wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s", replace=True)[2]
+            r = subprocess.run(["/bin/sh", "-c", step[2][-1]], input=step[1].encode(), env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(target + ".bash-bak") as fh:
+                self.assertIn("old bash version", fh.read())
+            with open(target) as fh:
+                self.assertIn("share/wol/wol.py", fh.read())
+            r = subprocess.run(["/bin/sh", "-c", step[2][-1]], input=step[1].encode(), env=env,  # again: already ours
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(target + ".bash-bak") as fh:
+                self.assertIn("old bash version", fh.read())                                   # backup not clobbered
+            # a different non-wol file appears while a backup already exists: refuse, keep both
+            with open(target, "w") as fh:
+                fh.write("#!/bin/bash\n# another script\n")
+            r = subprocess.run(["/bin/sh", "-c", step[2][-1]], input=step[1].encode(), env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(r.returncode, 3)
+            with open(target + ".bash-bak") as fh:
+                self.assertIn("old bash version", fh.read())
+            with open(target) as fh:
+                self.assertIn("another script", fh.read())
+        finally:
+            shutil.rmtree(home)
+
+    def test_install_timeout_is_exit_3(self):
+        import subprocess
+
+        def slow(argv, data):
+            raise subprocess.TimeoutExpired(argv, 60)
+        out, err = io.StringIO(), io.StringIO()
+        status = wol.admin_main(["--install-to", "user@192.0.2.3", "--os", "macos"], out, err, runner=slow)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("timed out", out.getvalue() + err.getvalue())
+
+    def test_windows_version_step_quotes_the_path(self):
+        last = wol.install_steps("User@192.0.2.10", "windows", "wol", source="/s")[-1][-1]
+        self.assertIn('"%USERPROFILE%\\.local\\share\\wol\\wol.py"', last)
 
 
 if __name__ == "__main__":

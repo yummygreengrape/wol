@@ -1060,15 +1060,22 @@ def ssh_alias_target(alias, runner=None):
     the name is not an alias (ssh -G reports the name itself as hostname)."""
     check_name(alias, "ssh alias")
     runner = runner or (lambda argv: subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10))
-    proc = runner(["ssh", "-G", "--", alias])
+    try:
+        proc = runner(["ssh", "-G", "--", alias])
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise InventoryError("cannot resolve ssh alias %s: %s" % (alias, type(exc).__name__))
     out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else proc.stdout
     conf = {}
     for line in out.splitlines():
         key, _, value = line.partition(" ")
         conf.setdefault(key.lower(), value.strip())
     host, user = conf.get("hostname", ""), conf.get("user", "")
-    if not host or host == alias:
+    if not host or host.lower() == alias.lower():       # ssh -G lower-cases a plain name
         return None
+    _need(conf.get("port", "22") == "22", "ssh alias %s uses port %s; wol destinations are user@host on port 22"
+          % (alias, conf.get("port")))
+    _need(conf.get("proxyjump", "none") in ("", "none") and conf.get("proxycommand", "none") in ("", "none"),
+          "ssh alias %s goes through a proxy; wol destinations must be reachable directly" % alias)
     return user, host
 
 
@@ -1119,10 +1126,12 @@ PROGRAM_DIR = ".local/share/wol"           # fixed body location, independent of
 INSTALL_NAMES = ("wol", "wol-next")
 
 
-def install_steps(dest, os_name, name="wol", source=None):
+def install_steps(dest, os_name, name="wol", source=None, replace=False):
     """argv lists that install this file on another node over the user's
     normal ssh (not the wol key): body at ~/.local/share/wol/wol.py, and a
-    small launcher called <name> that runs it."""
+    small launcher called <name> that runs it. An existing <name> that is not
+    a wol launcher (e.g. the bash version) is refused, or with replace=True
+    moved to <name>.bash-bak first (an existing backup is never overwritten)."""
     _need(name in INSTALL_NAMES, "install name must be one of %s" % ", ".join(INSTALL_NAMES))
     _need(os_name in OS_NAMES, "os must be one of %s" % ", ".join(OS_NAMES))
     check_ssh_dest(dest) if "@" in dest or NUMERIC_HOST_RE.fullmatch(dest) else check_name(dest, "ssh alias")
@@ -1130,19 +1139,31 @@ def install_steps(dest, os_name, name="wol", source=None):
     if os_name == "windows":
         body = PROGRAM_DIR + "/wol.py"
         launcher = "@python \"%USERPROFILE%\\.local\\share\\wol\\wol.py\" %*\r\n"
+        target = "$HOME\\.local\\bin\\%s.cmd" % name
+        guard = ("if ((Test-Path %s) -and -not (Select-String -Quiet -SimpleMatch -Path %s -Pattern 'share\\wol\\wol.py')) { "
+                 % (target, target))
+        guard += ("if (-not (Test-Path %s.bash-bak)) { Move-Item %s %s.bash-bak } else { exit 3 } }; " % (target, target, target)
+                  if replace else "[Console]::Error.WriteLine('existing %s.cmd is not a wol launcher; use --name wol-next or --replace'); exit 3 }; " % name)
         return [
             ["ssh", "--", dest, "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path "
              "$HOME\\.local\\share\\wol,$HOME\\.local\\bin | Out-Null\""],
-            ["scp", "-q", source, "%s:%s" % (dest, body)],
-            ("stdin", launcher, ["ssh", "--", dest, "powershell -NoProfile -Command \"$input | Set-Content -Encoding ascii "
-                                 "$HOME\\.local\\bin\\%s.cmd\"" % name]),
-            ["ssh", "--", dest, "python %USERPROFILE%\\.local\\share\\wol\\wol.py --version"],
+            ["scp", "-q", "--", source, "%s:%s" % (dest, body)],
+            ("stdin", launcher, ["ssh", "--", dest, "powershell -NoProfile -Command \"%s$input | Set-Content -Encoding ascii %s\""
+                                 % (guard, target)]),
+            ["ssh", "--", dest, "python \"%USERPROFILE%\\.local\\share\\wol\\wol.py\" --version"],
         ]
     launcher = '#!/bin/sh\nexec /usr/bin/python3 "$HOME/%s/wol.py" "$@"\n' % PROGRAM_DIR
+    f = "$HOME/.local/bin/%s" % name
+    not_ours = '[ -e "%s" ] && ! grep -q "%s/wol.py" "%s"' % (f, PROGRAM_DIR, f)
+    if replace:
+        guard = '{ if %s; then [ -e "%s.bash-bak" ] && exit 3; mv "%s" "%s.bash-bak"; fi; }' % (not_ours, f, f, f)
+    else:
+        guard = ('{ if %s; then echo "existing %s is not a wol launcher; use --name wol-next or --replace" >&2; exit 3; fi; }'
+                 % (not_ours, f))
     return [
         ["ssh", "--", dest, "mkdir -p ~/%s ~/.local/bin" % PROGRAM_DIR],
-        ["scp", "-q", source, "%s:%s/wol.py" % (dest, PROGRAM_DIR)],
-        ("stdin", launcher, ["ssh", "--", dest, "cat > ~/.local/bin/%s && chmod 755 ~/.local/bin/%s" % (name, name)]),
+        ["scp", "-q", "--", source, "%s:%s/wol.py" % (dest, PROGRAM_DIR)],
+        ("stdin", launcher, ["ssh", "--", dest, '%s && cat > "%s" && chmod 755 "%s"' % (guard, f, f)]),
         ["ssh", "--", dest, "~/.local/bin/%s --version" % name],
     ]
 
@@ -1156,7 +1177,14 @@ def run_install(steps, runner=None, out=None):
         if isinstance(step, tuple):
             _, text, step = step
             data = text.encode("utf-8")
-        proc = runner(step, data)
+        try:
+            proc = runner(step, data)
+        except subprocess.TimeoutExpired:
+            out.write("install failed at: %s\n  timed out\n" % " ".join(step[:3]))
+            return EXIT_FAIL
+        except OSError as exc:
+            out.write("install failed at: %s\n  %s\n" % (" ".join(step[:3]), type(exc).__name__))
+            return EXIT_FAIL
         if proc.returncode != 0:
             err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
             out.write("install failed at: %s\n  %s\n" % (" ".join(step[:3]), _clean(err[-1]) if err else "exit %s" % proc.returncode))
@@ -1249,7 +1277,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>
        wol -l|--list
        wol --edit
        wol --import-legacy --net NAME --gateway IP --gateway-mac MAC [--hosts F] [--relay F] [--relay-os OS]
-       wol --install-to DEST --os macos|windows|linux [--name wol|wol-next]
+       wol --install-to DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol --keygen | --authorized-key --for-os OS | --trust NODE
        wol serve            (run by the restricted wol key)"""
 
@@ -1298,7 +1326,9 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
             ap.add_argument("--relay-os", default="macos", choices=OS_NAMES)
             a = ap.parse_args(argv[1:])
             me = self_name()
-            _need(me is not None, "this node has no name yet (%s)" % os.path.join(config_dir(), "node"))
+            if me is None:
+                stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
+                return EXIT_FAIL
             texts = []
             for path in (a.hosts, a.relay):
                 if os.path.exists(path):
@@ -1309,7 +1339,11 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
             _need(texts[0] or texts[1], "neither %s nor %s exists" % (a.hosts, a.relay))
             path = inventory_path()
             with inventory_lock(path):
-                inv = load_inventory_file(path, now)
+                try:
+                    inv = load_inventory_file(path, now)
+                except InventoryError as exc:
+                    stderr.write("wol: local inventory: %s\n" % exc)
+                    return EXIT_FAIL
                 new = import_legacy(inv, texts[0], texts[1], check_name(a.net, "net"), check_ipv4(a.gateway, "gateway"),
                                     normalize_mac(a.gateway_mac), me, a.relay_os, resolve, now)
                 save_inventory_file(path, new)
@@ -1350,8 +1384,9 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
         ap.add_argument("dest")
         ap.add_argument("--os", required=True, choices=OS_NAMES)
         ap.add_argument("--name", default="wol", choices=INSTALL_NAMES)
+        ap.add_argument("--replace", action="store_true", help="move a non-wol <name> to <name>.bash-bak first")
         a = ap.parse_args(argv[1:])
-        return run_install(install_steps(a.dest, a.os, a.name), runner, stdout)
+        return run_install(install_steps(a.dest, a.os, a.name, replace=a.replace), runner, stdout)
     except LockBusy as exc:
         stderr.write("wol: %s\n" % exc)
         return EXIT_FAIL

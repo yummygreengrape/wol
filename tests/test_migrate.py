@@ -100,7 +100,7 @@ class ImportCliTest(unittest.TestCase):
         os.remove(os.path.join(self.tmp, "node"))
         status, _, err = self.run_cli("--import-legacy", "--net", "home", "--gateway", "192.0.2.1",
                                       "--gateway-mac", "00:00:5e:00:53:01")
-        self.assertEqual(status, wol.EXIT_USAGE)
+        self.assertEqual(status, wol.EXIT_FAIL)                  # local configuration, not usage (AC-11)
         self.assertIn("no name", err)
         with open(os.path.join(self.tmp, "node"), "w") as fh:
             fh.write("laptop\n")
@@ -109,6 +109,39 @@ class ImportCliTest(unittest.TestCase):
             status, _, _ = self.run_cli("--import-legacy", *bad)
             self.assertEqual(status, wol.EXIT_USAGE, bad)
         self.assertFalse(os.path.exists(wol.inventory_path()))
+
+
+class MigrateReviewFindingsTest(unittest.TestCase):
+    def test_broken_local_inventory_is_exit_3(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            with mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": tmp}):
+                for name, text in (("hosts", HOSTS), ("node", "laptop\n"), ("inventory.json", "{broken")):
+                    with open(os.path.join(tmp, name), "w") as fh:
+                        fh.write(text)
+                status = wol.admin_main(["--import-legacy", "--net", "home", "--gateway", "192.0.2.1",
+                                         "--gateway-mac", "00:00:5e:00:53:01"], io.StringIO(), io.StringIO(),
+                                        resolve=resolver, now=NOW)
+            self.assertEqual(status, wol.EXIT_FAIL)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_alias_resolution_timeout_is_reported_not_raised(self):
+        import subprocess
+
+        def slow(argv):
+            raise subprocess.TimeoutExpired(argv, 10)
+        with self.assertRaises(wol.InventoryError):
+            wol.ssh_alias_target("mini", runner=slow)
+
+    def test_alias_compare_ignores_case_and_rejects_port_or_proxy(self):
+        class P:
+            def __init__(self, out):
+                self.stdout = out
+        self.assertIsNone(wol.ssh_alias_target("PC", runner=lambda a: P(b"user me\nhostname pc\nport 22\n")))
+        for extra in (b"port 2222\n", b"proxyjump bastion\n"):
+            with self.assertRaises(wol.InventoryError):
+                wol.ssh_alias_target("mini", runner=lambda a, e=extra: P(b"user me\nhostname 198.51.100.3\nport 22\n" + e if b"port" not in e else b"user me\nhostname 198.51.100.3\n" + e))
 
 
 if __name__ == "__main__":
