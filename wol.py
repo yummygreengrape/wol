@@ -714,6 +714,21 @@ def ssh_argv(dest, request, key=None, ssh_program="ssh"):
             "--", dest, request]
 
 
+def run_captured(argv, data=None, timeout=None, platform=None):
+    """subprocess.run with stdout and stderr captured. On Windows stdout goes
+    through a temporary file: OpenSSH for Windows (9.5, measured) does not exit
+    after the remote command has ended while its stdout is a pipe."""
+    platform = platform or sys.platform
+    if not platform.startswith("win"):
+        return subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    import tempfile
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.run(argv, input=data, stdout=out, stderr=subprocess.PIPE, timeout=timeout)
+        out.seek(0)
+        proc.stdout = out.read()
+    return proc
+
+
 def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout=None):
     """Run one request. Returns (status, first_line, body_bytes, stderr_text)."""
     timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
@@ -721,8 +736,7 @@ def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout
     if not os.path.isfile(key):
         # ssh would silently fall back to the default keys; never let it.
         return 255, "", b"", "wol key %s not found (create it with the key setup step)" % key
-    runner = runner or (lambda argv, data: subprocess.run(argv, input=data, stdout=subprocess.PIPE,
-                                                          stderr=subprocess.PIPE, timeout=timeout))
+    runner = runner or (lambda argv, data: run_captured(argv, data, timeout))
     try:
         proc = runner(ssh_argv(dest, request, key), stdin_bytes)
     except subprocess.TimeoutExpired:
@@ -1174,8 +1188,7 @@ def install_steps(dest, os_name, name="wol", source=None, replace=False):
 
 def run_install(steps, runner=None, out=None):
     out = out or sys.stdout
-    runner = runner or (lambda argv, data: subprocess.run(argv, input=data, stdout=subprocess.PIPE,
-                                                          stderr=subprocess.PIPE, timeout=60))
+    runner = runner or (lambda argv, data: run_captured(argv, data, 60))
     for step in steps:
         data = None
         if isinstance(step, tuple):
@@ -1419,8 +1432,7 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
             a = ap.parse_args(argv[1:])
             nodes = live(load_inventory_file(inventory_path(), now), "node")
             _need(a.node in nodes, "node %s is not in the inventory" % a.node)
-            runner = runner or (lambda argv_, data: subprocess.run(argv_, input=data, stdout=subprocess.PIPE,
-                                                                   stderr=subprocess.PIPE, timeout=SSH_REQUEST_TIMEOUT))
+            runner = runner or (lambda argv_, data: run_captured(argv_, data, SSH_REQUEST_TIMEOUT))
             _need(os.path.isfile(key_path()), "wol key %s not found (wol --keygen)" % key_path())
             dest = nodes[a.node]["ssh"]
             stdout.write("%s: connecting to %s (from the inventory) with the wol key\n" % (a.node, dest))
