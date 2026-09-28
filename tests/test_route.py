@@ -2,6 +2,7 @@
 error) ask the network's nodes in turn; ssh argv carries the wol key, strict
 host key checking and '--' before the destination."""
 
+import os
 import unittest
 
 from helpers import NET_HOME, DEV_PC, NODE_MINI, NODE_LAPTOP, NODE_WIN, NOW, entry, inventory, wol
@@ -111,6 +112,14 @@ class RouteTest(unittest.TestCase):
 
 
 class SshArgvTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        fd, self.key = tempfile.mkstemp(prefix="wolkey-")
+        os.close(fd)
+
+    def tearDown(self):
+        os.unlink(self.key)
+
     def test_argv_shape(self):
         argv = wol.ssh_argv("user@192.0.2.3", "wol/1 wake pc", key="/k/id")
         self.assertEqual(argv[0], "ssh")
@@ -135,7 +144,7 @@ class SshArgvTest(unittest.TestCase):
         def runner(argv, data):
             seen["argv"], seen["data"] = argv, data
             return P()
-        status, first, body, err = wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"", runner, key="/k")
+        status, first, body, err = wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"", runner, key=self.key)
         self.assertEqual((status, first, body, err), (0, "OK inventory", b"{\"a\": 1}\n", "warn"))
         self.assertEqual(seen["argv"][-1], "wol/1 pull")
 
@@ -147,9 +156,51 @@ class SshArgvTest(unittest.TestCase):
 
         def missing(argv, data):
             raise FileNotFoundError("ssh")
-        self.assertEqual(wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"", slow, key="/k")[0], 255)
-        self.assertEqual(wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"", missing, key="/k")[0], 255)
+        status, _, _, err = wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"", slow, key=self.key)
+        self.assertEqual((status, "timed out" in err), (255, True))
+        status, _, _, err = wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"", missing, key=self.key)
+        self.assertEqual((status, "cannot run ssh" in err), (255, True))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RouteReviewFindingsTest(unittest.TestCase):
+    """DEV-4 review 1: ssh never reads user/system config, never forwards,
+    never falls back to default keys; remote text is sanitized; a device
+    whose network is missing is not relayed."""
+
+    def test_argv_ignores_config_and_disables_forwarding(self):
+        argv = wol.ssh_argv("user@192.0.2.3", "wol/1 pull", key="/k/id")
+        self.assertEqual(argv[argv.index("-F") + 1], "none")
+        opts = [argv[i + 1] for i, a in enumerate(argv) if a == "-o"]
+        for need in ("ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "ControlMaster=no", "ControlPath=none"):
+            self.assertIn(need, opts)
+        self.assertLess(argv.index("-F"), argv.index("--"))
+
+    def test_missing_key_never_runs_ssh(self):
+        ran = []
+        status, first, _, err = wol.ssh_transport("user@192.0.2.3", "wol/1 pull", b"",
+                                                  runner=lambda argv, data: ran.append(argv),
+                                                  key="/nonexistent/wol-key")
+        self.assertEqual(ran, [])
+        self.assertEqual(status, 255)
+        self.assertIn("key", err)
+
+    def test_remote_text_is_sanitized_in_the_log(self):
+        inv = inv_with_nodes(entry("node", "mini", NODE_MINI))
+        evil_first = "ERR not-in-network \x1b[2J\x1b]0;pwned\x07gone"
+        transport = Recorder([(3, evil_first, b"", "boom\x1b[31m")])
+        _, log = wol.wake_device("pc", inv, "laptop", outside, SendRecorder(), transport)
+        text = "\n".join(log)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x07", text)
+
+    def test_missing_network_is_not_relayed(self):
+        inv = wol.validate_inventory(inventory(entry("dev", "pc", dict(DEV_PC, net="gone")),
+                                               entry("node", "mini", dict(NODE_MINI, net="gone"))), NOW)
+        transport = Recorder()
+        status, log = wol.wake_device("pc", inv, "laptop", outside, SendRecorder(), transport)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(transport.calls, [])

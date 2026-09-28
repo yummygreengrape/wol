@@ -60,6 +60,10 @@ class FormatVersionError(InventoryError):
     """The inventory was written by a wol with a different format version."""
 
 
+class LockBusy(InventoryError):
+    """Another wol process holds the inventory lock."""
+
+
 def now_ms():
     return int(time.time() * 1000)
 
@@ -354,7 +358,7 @@ def inventory_lock(path, timeout=10.0):
             except OSError:
                 continue
             if time.monotonic() >= deadline:
-                raise InventoryError("inventory is locked by another wol (%s)" % lock)
+                raise LockBusy("inventory is locked by another wol (%s)" % lock)
             time.sleep(0.05)
     try:
         os.write(fd, ("%d %d\n" % (os.getpid(), int(time.time()))).encode())
@@ -367,14 +371,14 @@ def inventory_lock(path, timeout=10.0):
             pass
 
 
-def merge_into_file(path, incoming_raw, now=None):
+def merge_into_file(path, incoming_raw, now=None, lock_timeout=10.0):
     """Validate bytes from another node and merge them into the local file.
 
     On any validation error nothing is written and the local file stays
     byte-for-byte unchanged. Returns the merged inventory.
     """
     incoming = parse_inventory(incoming_raw, now)
-    with inventory_lock(path):
+    with inventory_lock(path, timeout=lock_timeout):
         local = load_inventory_file(path, now)
         merged = merge(local, incoming)
         if merged != local:
@@ -548,12 +552,14 @@ def self_name():
 PROTOCOL_VERSION = 1
 REQUEST_MAX_LEN = 200
 PUSH_READ_TIMEOUT = 10.0
+SERVE_LOCK_WAIT = 5.0
 SSH_CONNECT_TIMEOUT = 5
 SSH_REQUEST_TIMEOUT = 30
 
 EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
 
-_REQ_RE = re.compile(r"wol/([0-9]{1,3}) (wake|pull|push)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
+_REQ_VERSION_RE = re.compile(r"wol/([0-9]{1,3})(?: |\Z)")
+_REQ_RE = re.compile(r"wol/1 (wake|pull|push)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
 
 
 class RequestError(Exception):
@@ -568,13 +574,14 @@ def parse_request(text):
         raise RequestError("bad-request", "no request (this key only serves wol requests)")
     if len(text) > REQUEST_MAX_LEN:
         raise RequestError("bad-request", "request too long")
+    v = _REQ_VERSION_RE.match(text)        # version first, so a newer request says "update" whatever its shape
+    if v and int(v.group(1)) != PROTOCOL_VERSION:
+        raise RequestError("version", "request protocol %d, this wol speaks %d; update wol on the older node"
+                           % (int(v.group(1)), PROTOCOL_VERSION), EXIT_VERSION)
     m = _REQ_RE.fullmatch(text)
     if not m:
         raise RequestError("bad-request", "not a wol request")
-    version, op, arg = int(m.group(1)), m.group(2), m.group(3)
-    if version != PROTOCOL_VERSION:
-        raise RequestError("version", "request protocol %d, this wol speaks %d; update wol on the older node"
-                           % (version, PROTOCOL_VERSION), EXIT_VERSION)
+    op, arg = m.group(1), m.group(2)
     if (op == "wake") != (arg is not None):
         raise RequestError("bad-request", "wake needs exactly one device name; pull/push take none")
     return op, arg
@@ -587,13 +594,32 @@ def format_request(op, arg=None):
 
 
 def _read_limited(stream, limit, timeout):
-    """Read at most limit+1 bytes within timeout (thread: works for pipes on every OS)."""
+    """Read at most limit+1 bytes within timeout (thread: works for pipes on every OS).
+
+    A real stdin is read with os.read on its file descriptor: a daemon thread
+    blocked inside BufferedReader.read would still hold the buffer's lock at
+    interpreter shutdown and abort the process ("could not acquire lock").
+    """
     import threading
     box = {}
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
 
     def reader():
         try:
-            box["data"] = stream.read(limit + 1)
+            if fd is None:
+                box["data"] = stream.read(limit + 1)
+                return
+            chunks, size = [], 0
+            while size <= limit:
+                chunk = os.read(fd, min(65536, limit + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            box["data"] = b"".join(chunks)
         except Exception as exc:  # reported to the caller
             box["error"] = exc
     t = threading.Thread(target=reader, daemon=True)
@@ -647,9 +673,11 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
         else:  # push
             data = _read_limited(stdin, MAX_INVENTORY_BYTES, PUSH_READ_TIMEOUT)
             try:
-                merged = merge_into_file(inv_path, data, now)
+                merged = merge_into_file(inv_path, data, now, lock_timeout=SERVE_LOCK_WAIT)
             except FormatVersionError as exc:
                 raise RequestError("version", "%s" % exc, EXIT_VERSION)
+            except LockBusy as exc:
+                raise RequestError("busy", "%s" % exc, EXIT_FAIL)
             except InventoryError as exc:
                 raise RequestError("invalid", "%s" % exc)
             reply("OK merged %d entries" % len(merged["entries"]))
@@ -660,6 +688,9 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
     except InventoryError as exc:                            # local inventory unreadable
         reply("ERR local-inventory %s" % exc)
         return EXIT_FAIL
+    except OSError as exc:                                   # local file problem; no traceback to the caller
+        reply("ERR local-io %s" % type(exc).__name__)
+        return EXIT_FAIL
 
 
 # ---- client side -------------------------------------------------------------
@@ -669,8 +700,12 @@ def ssh_argv(dest, request, key=None, ssh_program="ssh"):
     '--', so it can never be read as an ssh option."""
     check_ssh_dest(dest)
     parse_request(request)
-    return [ssh_program, "-i", key or key_path(),
+    # -F none: no user or system ssh_config, so no extra IdentityFile, agent/X11
+    # forwarding or proxy from there (ssh(1) -F: '"none": no configuration files').
+    return [ssh_program, "-F", "none", "-i", key or key_path(),
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none",
             "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "LogLevel=ERROR", "-T",
             "--", dest, request]
 
@@ -678,6 +713,10 @@ def ssh_argv(dest, request, key=None, ssh_program="ssh"):
 def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout=None):
     """Run one request. Returns (status, first_line, body_bytes, stderr_text)."""
     timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
+    key = key or key_path()
+    if not os.path.isfile(key):
+        # ssh would silently fall back to the default keys; never let it.
+        return 255, "", b"", "wol key %s not found (create it with the key setup step)" % key
     runner = runner or (lambda argv, data: subprocess.run(argv, input=data, stdout=subprocess.PIPE,
                                                           stderr=subprocess.PIPE, timeout=timeout))
     try:
@@ -689,6 +728,11 @@ def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout
     out = proc.stdout or b""
     first, _, body = out.partition(b"\n")
     return proc.returncode, first.decode("utf-8", "replace").strip(), body, (proc.stderr or b"").decode("utf-8", "replace").strip()
+
+
+def _clean(text, limit=300):
+    """Remote text shown to the user: no control characters (terminal escapes)."""
+    return "".join(ch if ch.isprintable() else "?" for ch in text)[:limit]
 
 
 def relay_candidates(inv, net_name, me=None):
@@ -722,6 +766,7 @@ def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=
         return EXIT_FAIL, log
     for node, data in candidates:
         status, first, _, err = transport(data["ssh"], format_request("wake", name))
+        first, err = _clean(first), _clean(err.splitlines()[-1]) if err else ""
         if status == EXIT_OK and first.startswith("OK "):
             log.append("via %s: %s" % (node, first[3:]))
             return EXIT_OK, log
@@ -730,7 +775,7 @@ def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=
         elif first.startswith("ERR "):
             log.append("via %s: refused: %s" % (node, first[4:]))
         else:
-            log.append("via %s: unreachable (ssh exit %s)%s" % (node, status, (": " + err.splitlines()[-1]) if err else ""))
+            log.append("via %s: unreachable (ssh exit %s)%s" % (node, status, (": " + err) if err else ""))
     log.append("wol: could not wake %s" % name)
     return EXIT_FAIL, log
 

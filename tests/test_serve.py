@@ -133,3 +133,88 @@ class ServeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ServeReviewFindingsTest(unittest.TestCase):
+    """DEV-4 review 1: real-process push timeout, version-first parsing,
+    lock contention and local I/O errors keep the OK/ERR contract."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "inventory.json")
+        wol.save_inventory_file(self.path, wol.validate_inventory(sample_inventory(), NOW))
+
+    def tearDown(self):
+        os.chmod(self.tmp, 0o700)
+        shutil.rmtree(self.tmp)
+
+    def serve(self, request, stdin=b"", path=None):
+        out = io.BytesIO()
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(stdin), out, path or self.path,
+                           in_network_fn=lambda net: (True, "inside"), send_fn=lambda *a: None, now=NOW)
+        return status, out.getvalue().decode("utf-8", "replace")
+
+    def test_push_timeout_in_a_real_process_exits_cleanly(self):
+        import subprocess
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = ("import sys, os; sys.path.insert(0, %r); import wol; wol.PUSH_READ_TIMEOUT = 1.0; "
+                "sys.exit(wol.serve({'SSH_ORIGINAL_COMMAND': 'wol/1 push'}, sys.stdin.buffer, sys.stdout.buffer, %r))"
+                % (root, self.path))
+        proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            import time as _t
+            deadline = _t.monotonic() + 15
+            while proc.poll() is None and _t.monotonic() < deadline:
+                _t.sleep(0.1)                       # stdin stays open and silent
+            self.assertIsNotNone(proc.poll(), "serve did not return after its read timeout")
+            out, err = proc.stdout.read(), proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(proc.returncode, wol.EXIT_FAIL, (out, err))
+        self.assertTrue(out.startswith(b"ERR timeout"), out)
+        self.assertNotIn(b"Fatal Python error", err)
+
+    def test_version_is_checked_before_the_rest(self):
+        for req in ["wol/2 status", "wol/2 wake pc x", "wol/2 wake some_new:name", "wol/2 pull"]:
+            with self.subTest(req=req):
+                status, out = self.serve(req)
+                self.assertEqual(status, wol.EXIT_VERSION, out)
+                self.assertTrue(out.startswith("ERR version"), out)
+
+    def test_lock_contention_is_busy_not_invalid(self):
+        body = json.dumps(sample_inventory()).encode()
+        with wol.inventory_lock(self.path):
+            old = wol.SERVE_LOCK_WAIT
+            wol.SERVE_LOCK_WAIT = 0.2
+            try:
+                status, out = self.serve("wol/1 push", body)
+            finally:
+                wol.SERVE_LOCK_WAIT = old
+        self.assertEqual(status, wol.EXIT_FAIL, out)
+        self.assertTrue(out.startswith("ERR busy"), out)
+
+    def test_local_io_errors_keep_the_contract(self):
+        as_dir = os.path.join(self.tmp, "dir.json")
+        os.mkdir(as_dir)
+        status, out = self.serve("wol/1 pull", path=as_dir)
+        self.assertEqual(status, wol.EXIT_FAIL, out)
+        self.assertTrue(out.startswith("ERR local-io"), out)
+        self.assertNotIn("Traceback", out)
+        ro = os.path.join(self.tmp, "ro")
+        os.mkdir(ro)
+        ro_path = os.path.join(ro, "inventory.json")
+        wol.save_inventory_file(ro_path, wol.validate_inventory(sample_inventory(), NOW))
+        os.chmod(ro, 0o500)
+        try:
+            newer = inventory(entry("net", "home", dict(NET_HOME, broadcast="192.0.2.127"), ts=NOW))
+            status, out = self.serve("wol/1 push", json.dumps(newer).encode(), path=ro_path)
+        finally:
+            os.chmod(ro, 0o700)
+        self.assertEqual(status, wol.EXIT_FAIL, out)
+        self.assertTrue(out.startswith("ERR local-io"), out)
