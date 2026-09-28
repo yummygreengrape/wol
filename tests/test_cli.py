@@ -12,7 +12,7 @@ from unittest import mock
 from helpers import NET_HOME, DEV_PC, NODE_MINI, NOW, entry, inventory, wol
 
 
-class CliTest(unittest.TestCase):
+class _CliBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.env = mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp})
@@ -51,6 +51,8 @@ class CliTest(unittest.TestCase):
                           clock=lambda: t["now"], wait_seconds=wait_seconds)
         return status, out.getvalue(), err.getvalue()
 
+
+class CliTest(_CliBase):
     def test_wake_and_wait_until_up(self):
         self.up_after = 2                                     # already-up check + 1 poll say no, then yes
         status, out, _ = self.run_cli("pc")
@@ -108,7 +110,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.run_cli("-n", "pc")[0], wol.EXIT_OK)
 
     def test_usage_errors_are_exit_2_and_do_nothing(self):
-        for argv in [(), ("-x",), ("a", "b"), ("-l", "pc"), ("pc;id",), ("pc\n",), ("-n",)]:
+        for argv in [(), ("-x",), ("a", "b"), ("pc;id",), ("pc\n",), ("-n",)]:
             self.events.clear()
             status, _, _ = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_USAGE, argv)
@@ -145,6 +147,45 @@ class CliTest(unittest.TestCase):
         status, out, _ = self.run_cli("--version")
         self.assertEqual(status, 0)
         self.assertIn("inventory format %d" % wol.FORMAT_VERSION, out)
+
+
+class CliReviewFindingsTest(_CliBase):
+    """DEV-6 review 1: exit codes stay 0/1/2/3 (AC-11), bash-version behaviour
+    of -h and -l <name>, local file errors are exit 3, the wait limit is 180s."""
+
+    def test_local_format_version_mismatch_is_exit_3(self):
+        with open(wol.inventory_path(), "w") as fh:
+            fh.write('{"format": %d, "entries": {}}' % (wol.FORMAT_VERSION + 1))
+        for argv in (("pc",), ("-l",)):
+            status, _, err = self.run_cli(*argv)
+            self.assertEqual(status, wol.EXIT_FAIL, argv)
+            self.assertIn("update wol", err)
+
+    def test_help_is_usage_on_stderr_exit_2_like_bash(self):
+        for flag in ("-h", "--help"):
+            status, out, err = self.run_cli(flag)
+            self.assertEqual(status, wol.EXIT_USAGE)
+            self.assertIn("usage:", err)
+            self.assertEqual(out, "")
+
+    def test_list_takes_precedence_over_a_name_like_bash(self):
+        self.events.clear()
+        status, out, _ = self.run_cli("-l", "pc")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("00:00:5e:00:53:10", out)
+        self.assertNotIn("wake:pc", self.events)
+
+    def test_local_os_errors_are_exit_3_without_traceback(self):
+        os.remove(wol.inventory_path())
+        os.mkdir(wol.inventory_path())
+        status, _, err = self.run_cli("pc")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertNotIn("Traceback", err)
+        os.rmdir(wol.inventory_path())
+
+    def test_default_wait_limit_is_180_seconds(self):
+        self.assertEqual(wol.WAIT_SECONDS, 180)
+        self.assertEqual(wol.WAIT_INTERVAL, 3)
 
 
 if __name__ == "__main__":

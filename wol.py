@@ -1112,9 +1112,9 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             wait = False
         elif arg in ("-l", "--list"):
             listing = True
-        elif arg in ("-h", "--help"):
-            stdout.write(USAGE + "\n")
-            return EXIT_OK
+        elif arg in ("-h", "--help"):              # like the bash version: usage on stderr, exit 2
+            stderr.write(USAGE + "\n")
+            return EXIT_USAGE
         elif arg == "--version":
             stdout.write("wol %s (inventory format %d, protocol %d)\n" % (VERSION, FORMAT_VERSION, PROTOCOL_VERSION))
             return EXIT_OK
@@ -1140,9 +1140,11 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         elif status == EXIT_OK:
             stdout.write("no changes\n")
         return status
-    if listing == (name is not None):
+    if not listing and name is None:
         stderr.write(USAGE + "\n")
         return EXIT_USAGE
+    if listing:
+        name = None                               # like the bash version: --list wins over a name
     if name is not None:
         try:
             check_name(name, "device name")
@@ -1150,14 +1152,17 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             stderr.write("wol: %s\n" % exc)
             return EXIT_USAGE
 
+    # Exit codes for the user stay 0/1/2/3 (AC-11): a local format mismatch
+    # and local file errors are configuration failures (3). Code 4 exists only
+    # between nodes (serve), never as a command-line result.
     try:
         _print_sync_problems(sync_fn(), stderr)
         inv = load_inventory_file(inventory_path())
-    except FormatVersionError as exc:
-        stderr.write("wol: %s\n" % exc)
-        return EXIT_VERSION
     except InventoryError as exc:
         stderr.write("wol: local inventory: %s\n" % exc)
+        return EXIT_FAIL
+    except (OSError, UnicodeDecodeError) as exc:
+        stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
         return EXIT_FAIL
 
     if listing:
