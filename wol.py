@@ -14,6 +14,9 @@ import ipaddress
 import json
 import os
 import re
+import socket
+import subprocess
+import sys
 import tempfile
 import time
 
@@ -329,3 +332,110 @@ def merge_into_file(path, incoming_raw, now=None):
     if merged != local:
         save_inventory_file(path, merged)
     return merged
+
+
+# ---------------------------------------------------------------------------
+# Network detection and sending
+#
+# "Inside a network" means: the ARP entry for the network's gateway IP holds
+# the gateway MAC recorded in the inventory. The default route is not used
+# (a VPN may own it), and the subnet alone is not enough (many home routers
+# hand out the same 192.168.0.x range).
+# ---------------------------------------------------------------------------
+
+WOL_PORT = 9
+WOL_COUNT = 3
+_ARP_LINE_MAC = re.compile(r"(?<![0-9A-Fa-f:.-])((?:[0-9A-Fa-f]{1,2}[:-]){5}[0-9A-Fa-f]{1,2})(?![0-9A-Fa-f:-])")
+
+
+def _two_digit_mac(text):
+    parts = re.split(r"[:-]", text)
+    return ":".join(p.zfill(2).lower() for p in parts)
+
+
+def arp_command(ip, platform=None):
+    platform = platform or sys.platform
+    if platform.startswith("win"):
+        return ["arp", "-a", ip]
+    if platform.startswith("linux"):
+        return ["ip", "neigh", "show", ip]
+    return ["arp", "-n", ip]
+
+
+def parse_arp_output(text, ip):
+    """MACs (normalized) that the ARP output maps to exactly this IP.
+
+    Handles macOS `arp -n` ("? (ip) at 0:0:5e:0:53:1 on en0 ..."), Windows
+    `arp -a` ("  ip   00-00-5e-00-53-01   dynamic", any header language) and
+    Linux `ip neigh` ("ip dev eth0 lladdr 00:00:5e:00:53:01 REACHABLE").
+    Incomplete or failed entries yield nothing.
+    """
+    macs = set()
+    ip_re = re.compile(r"(?<![\d.])\(?%s\)?(?![\d.])" % re.escape(ip))
+    for line in text.splitlines():
+        if not ip_re.search(line):
+            continue
+        if re.search(r"incomplete|FAILED|INCOMPLETE", line):
+            continue
+        m = _ARP_LINE_MAC.search(line)
+        if m:
+            mac = _two_digit_mac(m.group(1))
+            if mac not in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"):
+                macs.add(mac)
+    return macs
+
+
+def touch_host(ip, port=WOL_PORT, sock_factory=None):
+    """Send one byte so the OS resolves ARP for ip. Returns an error string or None."""
+    sock_factory = sock_factory or (lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    s = sock_factory()
+    try:
+        s.sendto(b"\0", (ip, port))
+        return None
+    except OSError as exc:
+        return "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        s.close()
+
+
+def read_arp(ip, runner=None, platform=None):
+    runner = runner or (lambda cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5))
+    try:
+        proc = runner(arp_command(ip, platform))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return set(), "arp failed: %s" % exc
+    out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
+    return parse_arp_output(out, ip), None
+
+
+def in_network(net, runner=None, platform=None, toucher=None):
+    """(inside?, reason). `net` is the data of a net entry."""
+    toucher = toucher or touch_host
+    touch_err = toucher(net["gateway_ip"])
+    macs, err = read_arp(net["gateway_ip"], runner, platform)
+    if err:
+        return False, err
+    if not macs:
+        extra = " (touch: %s)" % touch_err if touch_err else ""
+        return False, "no ARP entry for gateway %s%s" % (net["gateway_ip"], extra)
+    if net["gateway_mac"] in macs:
+        return True, "gateway %s is %s" % (net["gateway_ip"], net["gateway_mac"])
+    return False, "gateway %s has a different MAC (another network with the same addresses)" % net["gateway_ip"]
+
+
+def magic_packet(mac):
+    return b"\xff" * 6 + bytes.fromhex(normalize_mac(mac).replace(":", "")) * 16
+
+
+def send_magic(mac, broadcast, port=WOL_PORT, count=WOL_COUNT, sock_factory=None):
+    """Broadcast the magic packet. Raises OSError if the OS refuses to send."""
+    sock_factory = sock_factory or (lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    pkt = magic_packet(mac)
+    s = sock_factory()
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for _ in range(count):
+            s.sendto(pkt, (broadcast, port))
+    finally:
+        s.close()
+    return len(pkt)
