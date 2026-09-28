@@ -147,7 +147,7 @@ def check_check(value):
     parts = value.split(":")
     _need(len(parts) == 3 and parts[0] == "tcp", "check must be 'tcp:<host>:<port>' (got %r)" % value)
     check_host(parts[1], "check host")
-    _need(parts[2].isdigit(), "bad check port in %r" % value)
+    _need(re.fullmatch(r"[0-9]{1,5}", parts[2]) is not None, "bad check port in %r" % value)
     check_port(int(parts[2]), "check port")
     return value
 
@@ -955,7 +955,7 @@ def parse_table(text):
                 data[col] = val == "yes"
             elif col == "port":
                 if val != "-":
-                    _need(val.isdigit(), "line %d: port must be a number" % no)
+                    _need(re.fullmatch(r"[0-9]{1,5}", val) is not None, "line %d: port must be a number" % no)
                     data[col] = int(val)
             elif col == "check":
                 if val != "-":
@@ -1009,8 +1009,14 @@ def default_editor(env=None, platform=None):
     value = env.get("VISUAL") or env.get("EDITOR")
     if value:
         import shlex
-        return shlex.split(value, posix=not platform.startswith("win"))
+        if not platform.startswith("win"):
+            return shlex.split(value)
+        # posix=False keeps the quotes in the tokens (shlex docs, non-POSIX mode)
+        return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] == '"' else t for t in shlex.split(value, posix=False)]
     return ["notepad"] if platform.startswith("win") else ["vi"]
+
+
+EDIT_LOCK_WAIT = 10.0
 
 
 def edit_inventory(path, by, editor=None, run_editor=None, now=None, err=None):
@@ -1023,14 +1029,21 @@ def edit_inventory(path, by, editor=None, run_editor=None, now=None, err=None):
     fd, tmp = tempfile.mkstemp(prefix="wol-edit-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
-    rc = run_editor(list(editor) + [tmp])
-    with open(tmp, "r", encoding="utf-8") as fh:
+    try:
+        rc = run_editor(list(editor) + [tmp])
+    except OSError as exc:
+        err.write("wol: cannot run editor %s: %s; nothing saved (your text: %s)\n" % (editor[0], exc, tmp))
+        return EXIT_FAIL, []
+    with open(tmp, "r", encoding="utf-8-sig") as fh:      # editors on Windows may add a BOM
         edited = fh.read()
     if rc != 0:
         err.write("wol: editor exited with %s; nothing saved (your text: %s)\n" % (rc, tmp))
         return EXIT_FAIL, []
     try:
-        changes = save_edit(path, inv_at_open, edited, by, now)
+        changes = save_edit(path, inv_at_open, edited, by, now, lock_timeout=EDIT_LOCK_WAIT)
+    except LockBusy as exc:
+        err.write("wol: %s\nnothing saved; your text is kept in %s\n" % (exc, tmp))
+        return EXIT_FAIL, []
     except InventoryError as exc:
         err.write("wol: %s\nnothing saved; your text is kept in %s\n" % (exc, tmp))
         return EXIT_USAGE, []
@@ -1127,12 +1140,19 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         if listing or name is not None or not wait:
             stderr.write(USAGE + "\n")
             return EXIT_USAGE
-        me = self_name()
-        if me is None:
-            stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
+        try:
+            me = self_name()
+            if me is None:
+                stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
+                return EXIT_FAIL
+            _print_sync_problems(sync_fn(), stderr)
+            status, changes = edit_fn(inventory_path(), me)
+        except InventoryError as exc:
+            stderr.write("wol: local inventory: %s\n" % exc)
             return EXIT_FAIL
-        _print_sync_problems(sync_fn(), stderr)
-        status, changes = edit_fn(inventory_path(), me)
+        except (OSError, UnicodeDecodeError) as exc:
+            stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
+            return EXIT_FAIL
         for op, kind, nm, _ in changes:
             stdout.write("%s %s %s\n" % (op, kind, nm))
         if status == EXIT_OK and changes:

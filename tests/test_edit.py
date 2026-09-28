@@ -85,7 +85,8 @@ class EditTest(unittest.TestCase):
         bad_tables = [
             good.replace("00:00:5e:00:53:10", "not-a-mac"),
             good.replace("[dev]", "[printer]"),
-            good + "pc  00:00:5e:00:53:10  home  -\n",                      # duplicate in [node]? wrong column count
+            good + "pc  00:00:5e:00:53:10  home  -\n",                      # lands in [node]: wrong column count
+            good.replace("[node]", "pc  00:00:5e:00:53:10  home  -\n\n[node]"),   # dev pc twice
             good.replace("user@192.0.2.3", "-oProxyCommand=x"),
             good.replace("mini ", "mi;ni ", 1),
             "orphan 1 2 3\n" + good,
@@ -126,14 +127,110 @@ class EditTest(unittest.TestCase):
         kept = err.getvalue().split("kept in ")[-1].strip()
         self.assertTrue(os.path.exists(kept))
         os.unlink(kept)
-        status, _ = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=lambda argv: 1, now=NOW, err=io.StringIO())
+        err = io.StringIO()
+        status, _ = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=lambda argv: 1, now=NOW, err=err)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(self.read_bytes(), before)
+        kept = err.getvalue().split("your text: ")[-1].rstrip(")\n ")
+        self.assertTrue(os.path.exists(kept), err.getvalue())
+        os.unlink(kept)
 
     def test_default_editor(self):
         self.assertEqual(wol.default_editor({"EDITOR": "code -w"}, "darwin"), ["code", "-w"])
         self.assertEqual(wol.default_editor({}, "darwin"), ["vi"])
         self.assertEqual(wol.default_editor({}, "win32"), ["notepad"])
+
+
+class EditReviewFindingsTest(unittest.TestCase):
+    """DEV-7 review 1: --edit error paths keep exit codes and tell where the
+    text is; empty check round-trips; non-ASCII digits; BOM; Windows quotes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "inventory.json")
+        wol.save_inventory_file(self.path, base_inventory())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_empty_check_round_trips_without_changes(self):
+        inv = wol.validate_inventory(inventory(entry("net", "home", NET_HOME),
+                                               entry("dev", "pc", dict(DEV_PC, check=""))), NOW)
+        self.assertEqual(wol.table_changes(inv, wol.parse_table(wol.render_table(inv))), [])
+
+    def test_non_ascii_digits_are_a_format_error(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        text = wol.render_table(inv).replace("  7", "  \u00b2", 1)
+        with self.assertRaises(wol.InventoryError):
+            wol.parse_table(text)
+        with self.assertRaises(wol.InventoryError):
+            wol.check_check("tcp:192.0.2.10:\u00b2")
+
+    def test_bom_from_the_editor_is_accepted(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+
+        def bom_editor(argv):
+            with open(argv[-1], "r", encoding="utf-8") as fh:
+                text = fh.read()
+            with open(argv[-1], "w", encoding="utf-8-sig") as fh:
+                fh.write(text)
+            return 0
+        status, changes = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=bom_editor, now=NOW, err=io.StringIO())
+        self.assertEqual((status, changes), (wol.EXIT_OK, []))
+
+    def test_missing_editor_is_exit_3_and_keeps_text(self):
+        err = io.StringIO()
+
+        def missing(argv):
+            raise FileNotFoundError(argv[0])
+        status, _ = wol.edit_inventory(self.path, "laptop", editor=["no-such-editor"], run_editor=missing, now=NOW, err=err)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        kept = err.getvalue().split("your text: ")[-1].rstrip(")\n ")
+        self.assertTrue(os.path.exists(kept), err.getvalue())
+        os.unlink(kept)
+
+    def test_lock_busy_at_save_is_exit_3(self):
+        err = io.StringIO()
+
+        def editor(argv):
+            with open(argv[-1], "a", encoding="utf-8") as fh:
+                fh.write("[dev]\ntv  00:00:5e:00:53:30  home  -\n")
+            return 0
+        with wol.inventory_lock(self.path):
+            old = wol.EDIT_LOCK_WAIT
+            wol.EDIT_LOCK_WAIT = 0.2
+            try:
+                status, _ = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=editor, now=NOW, err=err)
+            finally:
+                wol.EDIT_LOCK_WAIT = old
+        self.assertEqual(status, wol.EXIT_FAIL, err.getvalue())
+        kept = err.getvalue().split("kept in ")[-1].strip()
+        self.assertTrue(os.path.exists(kept))
+        os.unlink(kept)
+
+    def test_windows_editor_quotes_are_removed(self):
+        self.assertEqual(wol.default_editor({"EDITOR": '"C:\\Program Files\\Ed\\ed.exe" -w'}, "win32"),
+                         ["C:\\Program Files\\Ed\\ed.exe", "-w"])
+
+    def test_cli_edit_with_broken_inventory_is_exit_3(self):
+        from unittest import mock
+        with open(self.path, "w") as fh:
+            fh.write("{broken")
+        with mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp}):
+            with open(os.path.join(self.tmp, "node"), "w") as fh:
+                fh.write("laptop\n")
+            out, err = io.StringIO(), io.StringIO()
+            status = wol.main(["--edit"], stdout=out, stderr=err, sync_fn=lambda: [])
+        self.assertEqual(status, wol.EXIT_FAIL, err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_cli_edit_with_unreadable_node_name_is_exit_3(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp}):
+            with open(os.path.join(self.tmp, "node"), "wb") as fh:
+                fh.write(b"\xff\xfe")
+            status = wol.main(["--edit"], stdout=io.StringIO(), stderr=io.StringIO(), sync_fn=lambda: [])
+        self.assertEqual(status, wol.EXIT_FAIL)
 
 
 if __name__ == "__main__":
