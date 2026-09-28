@@ -5,9 +5,10 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
-from helpers import NOW, NODE_MINI, DEV_PC, entry, inventory, sample_inventory, wol
+from helpers import NOW, NODE_MINI, DEV_PC, NET_HOME, entry, inventory, sample_inventory, wol
 
 HOSTILE_DESTS = [
     "-oProxyCommand=touch /tmp/pwned",
@@ -93,3 +94,117 @@ class HostileInventoryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrailingNewlineAndStrictnessTest(unittest.TestCase):
+    """DEV-2 review findings: `$` in Python re also matches before a final newline."""
+
+    def test_trailing_newline_everywhere_is_rejected(self):
+        for value in ["pc\n", "pc\r\n"]:
+            with self.subTest(name=value):
+                with self.assertRaises(wol.InventoryError):
+                    wol.check_name(value)
+        for dest in ["user@host\n", "user\n@host", "host\n", "user@192.0.2.3\n"]:
+            with self.subTest(dest=dest):
+                with self.assertRaises(wol.InventoryError):
+                    wol.check_ssh_dest(dest)
+        with self.assertRaises(wol.InventoryError):
+            wol.check_check("tcp:host\n:22")
+        with self.assertRaises(wol.InventoryError):
+            wol.normalize_mac("00:00:5e:00:53:10\n")
+        e = entry("dev", "pc", DEV_PC, by="n1\n")
+        with self.assertRaises(wol.InventoryError):
+            wol.validate_inventory(inventory(e), NOW)
+        bad_key = {"format": wol.FORMAT_VERSION, "entries": {"dev/pc\n": dict(entry("dev", "pc", DEV_PC), name="pc\n")}}
+        with self.assertRaises(wol.InventoryError):
+            wol.validate_inventory(bad_key, NOW)
+
+    def test_format_must_be_the_integer(self):
+        for fmt in [True, 1.0, "1"]:
+            with self.subTest(fmt=fmt):
+                inv = sample_inventory()
+                inv["format"] = fmt
+                with self.assertRaises(wol.FormatVersionError):
+                    wol.validate_inventory(inv, NOW)
+
+    def test_oversize_limit_is_one_mib(self):
+        limit = 1024 * 1024                         # pinned here, not read from wol
+        blob = json.dumps(sample_inventory()).encode()
+        exact = blob[:-1] + b" " * (limit - len(blob)) + b"}"
+        self.assertEqual(len(exact), limit)
+        wol.parse_inventory(exact, NOW)
+        with self.assertRaises(wol.InventoryError):
+            wol.parse_inventory(exact[:-1] + b" }", NOW)
+
+    def test_numeric_looking_host_must_be_valid_ipv4(self):
+        for host in ["192.0.2.300", "1.2.3", "999.1.1.1"]:
+            with self.subTest(host=host):
+                with self.assertRaises(wol.InventoryError):
+                    wol.check_host(host)
+        self.assertEqual(wol.check_host("192.0.2.30"), "192.0.2.30")
+        self.assertEqual(wol.check_host("host1.example.org"), "host1.example.org")
+
+    def test_delete_entry_checks_kind(self):
+        with self.assertRaises(wol.InventoryError):
+            wol.delete_entry(sample_inventory(), "printer", "x", by="n1", now=NOW)
+
+    def test_local_file_with_future_entry_still_loads(self):
+        # This node's clock went back: its own saved file must not become unreadable.
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "inventory.json")
+            inv = inventory(entry("dev", "pc", DEV_PC, ts=NOW + 3 * 24 * 3600 * 1000))
+            with open(path, "wb") as fh:
+                fh.write(json.dumps(inv).encode())
+            self.assertIn("dev/pc", wol.load_inventory_file(path, NOW)["entries"])
+            with self.assertRaises(wol.InventoryError):          # but received data is still checked
+                wol.parse_inventory(json.dumps(inv).encode(), NOW)
+        finally:
+            shutil.rmtree(tmp)
+
+
+class InventoryLockTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "inventory.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_second_holder_waits_then_times_out(self):
+        with wol.inventory_lock(self.path, timeout=2.0):
+            with self.assertRaises(wol.InventoryError):
+                with wol.inventory_lock(self.path, timeout=0.3):
+                    pass
+        with wol.inventory_lock(self.path, timeout=0.3):     # released after the first holder
+            pass
+
+    def test_stale_lock_is_broken(self):
+        lock = self.path + ".lock"
+        with open(lock, "w") as fh:
+            fh.write("stale")
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+        with wol.inventory_lock(self.path, timeout=0.3):
+            pass
+
+    def test_concurrent_merges_keep_both_changes(self):
+        import threading
+        wol.save_inventory_file(self.path, wol.validate_inventory(inventory(), NOW))
+        a = json.dumps(inventory(entry("net", "home", NET_HOME, ts=NOW))).encode()
+        b = json.dumps(inventory(entry("dev", "pc", DEV_PC, ts=NOW))).encode()
+        errors = []
+
+        def run(raw):
+            try:
+                for _ in range(20):
+                    wol.merge_into_file(self.path, raw, NOW)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+        threads = [threading.Thread(target=run, args=(x,)) for x in (a, b)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(set(wol.load_inventory_file(self.path, NOW)["entries"]), {"net/home", "dev/pc"})

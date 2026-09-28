@@ -10,6 +10,7 @@ central server.
 Python 3.9+, standard library only.
 """
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -42,10 +43,13 @@ MAX_FUTURE_MS = 24 * 60 * 60 * 1000
 KINDS = ("net", "dev", "node")
 OS_NAMES = ("macos", "windows", "linux")
 
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
-USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
-HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
-MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
+HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+MAC_RE = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
+# All field patterns are applied with fullmatch(): in Python re, `$` also matches
+# just before a trailing newline, which would let "name\n" through.
+NUMERIC_HOST_RE = re.compile(r"[0-9.]+")
 
 
 class InventoryError(ValueError):
@@ -80,7 +84,7 @@ def _is_str(v):
 
 
 def check_name(value, what="name"):
-    _need(_is_str(value) and NAME_RE.match(value) is not None,
+    _need(_is_str(value) and NAME_RE.fullmatch(value) is not None,
           "%s must be 1-63 chars of letters, digits, . _ - and not start with - (got %r)" % (what, value))
     return value
 
@@ -88,8 +92,8 @@ def check_name(value, what="name"):
 def normalize_mac(value):
     """Accept aa:bb:.., AA-BB-.., return lower-case colon form."""
     _need(_is_str(value), "MAC must be a string")
-    mac = value.strip().lower().replace("-", ":")
-    _need(MAC_RE.match(mac) is not None, "bad MAC %r" % value)
+    mac = value.lower().replace("-", ":")
+    _need(MAC_RE.fullmatch(mac) is not None, "bad MAC %r" % value)
     return mac
 
 
@@ -108,8 +112,8 @@ def check_host(value, what="host"):
     try:
         return str(ipaddress.IPv4Address(value))
     except ValueError:
-        pass
-    _need(HOSTNAME_RE.match(value) is not None, "bad %s %r" % (what, value))
+        _need(NUMERIC_HOST_RE.fullmatch(value) is None, "bad IPv4 %s %r" % (what, value))
+    _need(HOSTNAME_RE.fullmatch(value) is not None, "bad %s %r" % (what, value))
     return value
 
 
@@ -124,7 +128,7 @@ def check_ssh_dest(value):
     _need(_is_str(value), "ssh destination must be a string")
     if "@" in value:
         user, _, host = value.partition("@")
-        _need(USER_RE.match(user) is not None, "bad ssh user in %r" % value)
+        _need(USER_RE.fullmatch(user) is not None, "bad ssh user in %r" % value)
     else:
         host = value
     check_host(host, "ssh host")
@@ -181,7 +185,7 @@ def normalize_data(kind, data):
     raise InventoryError("unknown kind %r" % (kind,))
 
 
-def normalize_entry(key, entry, now):
+def normalize_entry(key, entry, now, future_limit=True):
     _need(isinstance(entry, dict), "entry %r must be an object" % (key,))
     _exact_keys(entry, ("kind", "name", "ts", "by", "deleted", "data"))
     kind = entry["kind"]
@@ -190,7 +194,8 @@ def normalize_entry(key, entry, now):
     _need(key == entry_key(kind, name), "entry key %r does not match kind/name" % (key,))
     ts = entry["ts"]
     _need(isinstance(ts, int) and not isinstance(ts, bool) and ts >= 0, "entry %r: ts must be a non-negative integer" % (key,))
-    _need(ts <= now + MAX_FUTURE_MS, "entry %r: change time is more than a day in the future" % (key,))
+    _need(not future_limit or ts <= now + MAX_FUTURE_MS,
+          "entry %r: change time is more than a day in the future" % (key,))
     by = check_name(entry["by"], "by")
     deleted = entry["deleted"]
     _need(isinstance(deleted, bool), "entry %r: deleted must be true/false" % (key,))
@@ -205,12 +210,16 @@ def normalize_entry(key, entry, now):
     return {"kind": kind, "name": name, "ts": ts, "by": by, "deleted": deleted, "data": data}
 
 
-def validate_inventory(obj, now=None):
-    """Return the canonical form of a decoded inventory or raise."""
+def validate_inventory(obj, now=None, future_limit=True):
+    """Return the canonical form of a decoded inventory or raise.
+
+    future_limit=False is for this node's own file: if the local clock went
+    back, its own saved entries must stay readable.
+    """
     now = now_ms() if now is None else now
     _need(isinstance(obj, dict), "inventory must be a JSON object")
     fmt = obj.get("format")
-    if fmt != FORMAT_VERSION:
+    if type(fmt) is not int or fmt != FORMAT_VERSION:
         raise FormatVersionError(
             "inventory format %r, this wol reads format %d; update wol on the older node" % (fmt, FORMAT_VERSION))
     _exact_keys(obj, ("format", "entries"))
@@ -218,11 +227,11 @@ def validate_inventory(obj, now=None):
     _need(isinstance(entries, dict), "entries must be an object")
     out = {}
     for key in entries:
-        out[key] = normalize_entry(key, entries[key], now)
+        out[key] = normalize_entry(key, entries[key], now, future_limit)
     return {"format": FORMAT_VERSION, "entries": out}
 
 
-def parse_inventory(raw, now=None):
+def parse_inventory(raw, now=None, future_limit=True):
     """Decode and validate inventory bytes (e.g. received from another node)."""
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
@@ -231,7 +240,7 @@ def parse_inventory(raw, now=None):
         obj = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise InventoryError("inventory is not valid JSON: %s" % exc)
-    return validate_inventory(obj, now)
+    return validate_inventory(obj, now, future_limit)
 
 
 def dump_inventory(inv):
@@ -278,6 +287,7 @@ def set_entry(inv, kind, name, data, by, now=None):
 def delete_entry(inv, kind, name, by, now=None):
     """Mark an entry deleted (tombstone); returns a new inventory."""
     now = now_ms() if now is None else now
+    _need(kind in KINDS, "unknown kind %r" % (kind,))
     key = entry_key(kind, check_name(name))
     entries = dict(inv["entries"])
     entries[key] = {"kind": kind, "name": name, "ts": _next_ts(inv, key, now), "by": check_name(by, "by"),
@@ -301,7 +311,7 @@ def load_inventory_file(path, now=None):
     if not os.path.exists(path):
         return empty_inventory()
     with open(path, "rb") as fh:
-        return parse_inventory(fh.read(), now)
+        return parse_inventory(fh.read(), now, future_limit=False)
 
 
 def save_inventory_file(path, inv):
@@ -320,6 +330,43 @@ def save_inventory_file(path, inv):
         raise
 
 
+LOCK_STALE_SECONDS = 60
+
+
+@contextlib.contextmanager
+def inventory_lock(path, timeout=10.0):
+    """Serialize read-merge-write on the inventory (serve, sync and edit may
+    run at the same time on one node). Portable: exclusive create of
+    <path>.lock; a lock older than LOCK_STALE_SECONDS is treated as left over
+    by a crashed process and removed."""
+    lock = path + ".lock"
+    os.makedirs(os.path.dirname(os.path.abspath(lock)), exist_ok=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > LOCK_STALE_SECONDS:
+                    os.unlink(lock)
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() >= deadline:
+                raise InventoryError("inventory is locked by another wol (%s)" % lock)
+            time.sleep(0.05)
+    try:
+        os.write(fd, ("%d %d\n" % (os.getpid(), int(time.time()))).encode())
+        os.close(fd)
+        yield
+    finally:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+
+
 def merge_into_file(path, incoming_raw, now=None):
     """Validate bytes from another node and merge them into the local file.
 
@@ -327,10 +374,11 @@ def merge_into_file(path, incoming_raw, now=None):
     byte-for-byte unchanged. Returns the merged inventory.
     """
     incoming = parse_inventory(incoming_raw, now)
-    local = load_inventory_file(path, now)
-    merged = merge(local, incoming)
-    if merged != local:
-        save_inventory_file(path, merged)
+    with inventory_lock(path):
+        local = load_inventory_file(path, now)
+        merged = merge(local, incoming)
+        if merged != local:
+            save_inventory_file(path, merged)
     return merged
 
 
