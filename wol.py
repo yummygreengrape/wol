@@ -539,7 +539,7 @@ def self_name():
 #
 # A node reaches another node only through `ssh <dest> "wol/<v> <op> [arg]"`
 # with the wol key, whose authorized_keys line is
-#   restrict,command="<python> <wol.py> serve"
+#   restrict,command="<python> -I <wol.py> serve"
 # so the receiving side runs `serve`, which reads the request from
 # SSH_ORIGINAL_COMMAND. Nothing is ever passed to a shell.
 #
@@ -1203,7 +1203,7 @@ def run_install(steps, runner=None, out=None):
 #
 # Each node has its own key (~/.config/wol/id_ed25519, no passphrase: it is
 # used without a person present). What limits it is the line on the
-# receiving node:  restrict,command="<python> <wol.py> serve" <public key>
+# receiving node:  restrict,command="<python> -I <wol.py> serve" <public key>
 # (sshd(8): the command replaces whatever the client asks, including
 # subsystems; restrict disables forwarding and pty). The receiving node
 # writes that line itself (wol --authorize-key), from its own absolute paths:
@@ -1246,11 +1246,12 @@ def check_serve_path(path, os_name, what):
 
 def authorized_key_line(pubkey, python, body, os_name):
     """The line to add on a receiving node so that this public key can only
-    run `<python> <body> serve` (both absolute paths on that node)."""
+    run `<python> -I <body> serve` (both absolute paths on that node; -I
+    keeps PYTHON* variables and user site-packages of the session out)."""
     _need(os_name in OS_NAMES, "os must be one of %s" % ", ".join(OS_NAMES))
     key = pubkey.strip()
     _need(PUBKEY_RE.fullmatch(key) is not None, "not a single OpenSSH public key line")
-    command = "%s %s serve" % (check_serve_path(python, os_name, "interpreter"), check_serve_path(body, os_name, "program"))
+    command = "%s -I %s serve" % (check_serve_path(python, os_name, "interpreter"), check_serve_path(body, os_name, "program"))
     return 'restrict,command="%s" %s' % (command, key)
 
 

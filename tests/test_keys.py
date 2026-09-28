@@ -1,5 +1,5 @@
 """QA-12: the authorized_keys line for the wol key — `restrict` plus a
-command that runs only `<python> <wol.py> serve`, both absolute paths of the
+command that runs only `<python> -I <wol.py> serve`, both absolute paths of the
 receiving node, no other options; the public key is one line; serve ignores
 WOL_CONFIG_DIR and HOME; key creation and first contact.
 
@@ -37,11 +37,11 @@ class Proc:
 class AuthorizedKeyLineTest(unittest.TestCase):
     def test_macos_line(self):
         line = wol.authorized_key_line(PUB, PY_MAC, BODY_MAC, "macos")
-        self.assertEqual(line, 'restrict,command="%s %s serve" %s' % (PY_MAC, BODY_MAC, PUB))
+        self.assertEqual(line, 'restrict,command="%s -I %s serve" %s' % (PY_MAC, BODY_MAC, PUB))
 
     def test_windows_line(self):
         line = wol.authorized_key_line(PUB, PY_WIN, BODY_WIN, "windows")
-        self.assertEqual(line, 'restrict,command="%s %s serve" %s' % (PY_WIN, BODY_WIN, PUB))
+        self.assertEqual(line, 'restrict,command="%s -I %s serve" %s' % (PY_WIN, BODY_WIN, PUB))
 
     def test_versioned_interpreter_path_is_fine(self):
         self.assertIn("python@3.14", wol.authorized_key_line(PUB, "/usr/local/opt/python@3.14/bin/python3.14", BODY_MAC, "macos"))
@@ -51,7 +51,7 @@ class AuthorizedKeyLineTest(unittest.TestCase):
                                   ("windows", PY_WIN, BODY_WIN)):
             line = wol.authorized_key_line(PUB, py, body, os_name)
             options = line[:line.index(' ssh-ed25519 ')]
-            self.assertEqual(options, 'restrict,command="%s %s serve"' % (py, body))
+            self.assertEqual(options, 'restrict,command="%s -I %s serve"' % (py, body))
             for bad in ("permitopen", "port-forwarding", "agent-forwarding", "x11-forwarding", "pty", "environment=", "from="):
                 self.assertNotIn(bad, options)
 
@@ -59,11 +59,12 @@ class AuthorizedKeyLineTest(unittest.TestCase):
         posix = ["$HOME/.local/share/wol/wol.py", "~/.local/share/wol/wol.py", ".local/share/wol/wol.py", "python3",
                  "/opt/my python/bin/python3", '/x/"y"', "/x/'y'", "/x/`id`", "/x/$(id)", "/x;id", "/x&id", "/x|id",
                  "/x>y", "/x<y", "/x\\y", "/x\ny", "/x\x00y", "/x%y%", "/x!y", "/x^y", "/x*", "/x?", "/x=y",
-                 "/Users/\uc608\uc2dc/wol.py", ""]
+                 "/x(y)", "/x,y", "/Users/\uc608\uc2dc/wol.py", ""]
         windows = ["%LOCALAPPDATA%\\Microsoft\\WindowsApps\\python.exe", "%USERPROFILE%\\.local\\share\\wol\\wol.py",
                    "python.exe", "wol.py", "C:wol.py", "\\\\server\\share\\python.exe", "/usr/bin/python3",
                    "C:\\Program Files\\Python312\\python.exe", "C:\\x\\", "C:\\x\\\"y\"", "C:\\x^y", "C:\\x&y",
-                   "C:\\x!y", "C:\\$env:x", "C:\\x`y", "C:\\x\ny"]
+                   "C:\\x!y", "C:\\$env:x", "C:\\x`y", "C:\\x\ny",
+                   "C:\\x\\%LOCALAPPDATA%\\python.exe", "C:\\x%y%", "C:\\x(y)\\p.exe", "C:\\x,y", "C:\\x;y", "C:\\x@y"]
         for os_name, bad_paths, good_py, good_body in (("macos", posix, PY_MAC, BODY_MAC), ("linux", posix, PY_MAC, BODY_MAC),
                                                        ("windows", windows, PY_WIN, BODY_WIN)):
             for bad in bad_paths:
@@ -170,7 +171,7 @@ class KeyCliTest(unittest.TestCase):
 
     def test_authorize_key_prints_a_line_with_this_nodes_absolute_paths(self):
         body = self.install_body()
-        expected = 'restrict,command="%s %s serve" %s\n' % (sys.executable, body, PUB)
+        expected = 'restrict,command="%s -I %s serve" %s\n' % (sys.executable, body, PUB)
         for argv in (["--authorize-key", PUB], ["--authorize-key"] + PUB.split(" ")):      # quoted or not by the shell
             status, out, err = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_OK, err)
@@ -193,6 +194,31 @@ class KeyCliTest(unittest.TestCase):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(out, "")
         self.assertIn("no spaces", err)
+
+    def test_authorize_key_with_a_missing_interpreter_is_exit_3(self):
+        self.install_body()
+        with mock.patch.object(wol.sys, "executable", os.path.join(self.tmp, "no-such-python")):
+            status, out, err = self.run_cli("--authorize-key", PUB)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(out, "")
+
+    def test_the_command_ignores_python_environment_variables(self):
+        """PYTHONPATH (or any PYTHON* variable) from the ssh session must not
+        run code before wol: the line runs python in isolated mode (-I)."""
+        body = self.install_body()
+        shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "wol.py"), body)
+        status, out, _ = self.run_cli("--authorize-key", PUB)
+        self.assertEqual(status, wol.EXIT_OK)
+        command = out[out.index('command="') + 9:out.index('" ')].split(" ")
+        inject = os.path.join(self.tmp, "inject")
+        os.makedirs(inject)
+        marker = os.path.join(self.tmp, "ran")
+        with open(os.path.join(inject, "sitecustomize.py"), "w") as fh:
+            fh.write("open(%r, 'w').close()\n" % marker)
+        env = dict(os.environ, PYTHONPATH=inject, SSH_ORIGINAL_COMMAND="wol/1 version")
+        r = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertFalse(os.path.exists(marker), "sitecustomize from PYTHONPATH ran")
+        self.assertTrue(r.stdout.startswith(b"ERR ") or r.stdout.startswith(b"OK "), r.stdout + r.stderr)
 
     def test_authorize_key_with_a_bad_key_is_exit_2(self):
         self.install_body()
