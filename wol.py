@@ -790,6 +790,7 @@ def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=
 # ---------------------------------------------------------------------------
 
 SYNC_BUDGET = 8.0
+SYNC_PULL_SHARE = 0.6        # pulls may use 60% of the budget; the rest is kept for pushes
 SYNC_LOCK_WAIT = 2.0
 
 
@@ -818,15 +819,20 @@ def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, no
     transport = transport or ssh_transport
     budget = SYNC_BUDGET if budget is None else budget
     lock_wait = SYNC_LOCK_WAIT if lock_wait is None else lock_wait
-    deadline = time.monotonic() + budget
+    start = time.monotonic()
+    deadline = start + budget
+    pull_deadline = start + budget * SYNC_PULL_SHARE
     report = []
+    if me is None:
+        # Without a node name this node cannot tell itself apart from the others.
+        return [("local", "node name not set (%s); not syncing" % os.path.join(config_dir(), "node"))]
     local = load_inventory_file(inv_path, now)
     peers = [(n, d) for n, d in live(local, "node").items() if d["accept"] and n != me]
     if not peers:
         return report
 
     def pull(dest):
-        remaining = max(0.5, deadline - time.monotonic())
+        remaining = max(0.1, pull_deadline - time.monotonic())
         status, first, body, err = transport(dest, format_request("pull"), b"", timeout=remaining)
         if status == EXIT_OK and first == "OK inventory":
             try:
@@ -839,11 +845,11 @@ def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, no
             return ("error", first[4:])
         return ("error", "unreachable (ssh exit %s)%s" % (status, (": " + err.splitlines()[-1]) if err else ""))
 
-    pulled = _parallel([(n, (lambda d=d: pull(d["ssh"]))) for n, d in peers], deadline)
+    pulled = _parallel([(n, (lambda d=d: pull(d["ssh"]))) for n, d in peers], pull_deadline)
     good = {}
     for name, res in pulled.items():
         if res is None:
-            report.append((name, "no answer within %.0fs" % budget))
+            report.append((name, "no answer within %.1fs" % (budget * SYNC_PULL_SHARE)))
         elif res[0] == "ok":
             good[name] = res[1]
         else:

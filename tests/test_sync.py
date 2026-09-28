@@ -22,6 +22,7 @@ NODES = {"mini": NODE_MINI, "laptop": NODE_LAPTOP, "win": NODE_WIN}
 class FakeNet:
     def __init__(self, root):
         self.root, self.down, self.slow, self.evil = root, set(), {}, {}
+        self.timeouts = []
         self.paths = {}
         for name in NODES:
             os.makedirs(os.path.join(root, name))
@@ -31,6 +32,7 @@ class FakeNet:
         return next(n for n, d in NODES.items() if d["ssh"] == dest)
 
     def transport(self, dest, request, stdin_bytes=b"", timeout=None):
+        self.timeouts.append(timeout)
         node = self.by_dest(dest)
         if node in self.slow:
             time.sleep(self.slow[node])
@@ -151,6 +153,47 @@ class SyncTest(unittest.TestCase):
         path = os.path.join(self.tmp, "solo.json")
         wol.save_inventory_file(path, wol.validate_inventory(inventory(entry("node", "laptop", NODE_LAPTOP)), NOW))
         self.assertEqual(wol.sync(path, me="laptop", transport=self.net.transport, now=NOW), [])
+
+
+class SyncReviewFindingsTest(unittest.TestCase):
+    """DEV-5 review 1: a node that uses the whole pull time must not starve
+    the pushes; each ssh call gets a timeout inside the budget; no sync
+    without a node name."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.net = FakeNet(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_slow_node_does_not_starve_push_to_reachable_node(self):
+        self.net.write("laptop", entry("net", "home", NET_HOME, ts=NOW - 100))
+        self.net.write("mini", entry("dev", "pc", DEV_PC, ts=NOW - 100))
+        self.net.write("win")
+        self.net.slow["win"] = 3.0
+        start = time.monotonic()
+        report = dict(wol.sync(self.net.paths["laptop"], me="laptop", transport=self.net.transport, budget=1.0, now=NOW))
+        self.assertLess(time.monotonic() - start, 1.6)
+        self.assertEqual(report["mini"], "pushed")
+        self.assertEqual(self.net.load("laptop"), self.net.load("mini"))
+
+    def test_every_ssh_call_gets_a_timeout_within_the_budget(self):
+        self.net.write("laptop", entry("net", "home", NET_HOME, ts=NOW - 100))
+        self.net.write("mini", entry("dev", "pc", DEV_PC, ts=NOW - 100))
+        self.net.write("win")
+        wol.sync(self.net.paths["laptop"], me="laptop", transport=self.net.transport, budget=2.0, now=NOW)
+        self.assertTrue(self.net.timeouts)
+        for t in self.net.timeouts:
+            self.assertIsNotNone(t)
+            self.assertLessEqual(t, 2.0)
+            self.assertGreater(t, 0)
+
+    def test_no_node_name_means_no_sync(self):
+        self.net.write("laptop", entry("net", "home", NET_HOME, ts=NOW - 100))
+        report = wol.sync(self.net.paths["laptop"], me=None, transport=self.net.transport, budget=1.0, now=NOW)
+        self.assertEqual(self.net.timeouts, [])
+        self.assertIn("node name", dict(report)["local"])
 
 
 if __name__ == "__main__":
