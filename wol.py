@@ -456,6 +456,18 @@ def read_arp(ip, runner=None, platform=None):
     return parse_arp_output(out, ip), None
 
 
+def local_network_hint(error, platform=None):
+    """On macOS, EHOSTUNREACH to a LAN address is what an app without Local
+    Network permission sees (observed; Apple TN3179 exempts tools run from
+    Terminal or over SSH). Say so, so the user knows where to run wol."""
+    platform = platform or sys.platform
+    text = "%s" % (error,)
+    if platform == "darwin" and ("Errno 65" in text or "No route to host" in text):
+        return (" - macOS Local Network permission may be missing for this app;"
+                " run wol from Terminal or over SSH")
+    return ""
+
+
 def in_network(net, runner=None, platform=None, toucher=None):
     """(inside?, reason). `net` is the data of a net entry."""
     toucher = toucher or touch_host
@@ -464,7 +476,7 @@ def in_network(net, runner=None, platform=None, toucher=None):
     if err:
         return False, err
     if not macs:
-        extra = " (touch: %s)" % touch_err if touch_err else ""
+        extra = " (touch: %s%s)" % (touch_err, local_network_hint(touch_err, platform)) if touch_err else ""
         return False, "no ARP entry for gateway %s%s" % (net["gateway_ip"], extra)
     if net["gateway_mac"] in macs:
         return True, "gateway %s is %s" % (net["gateway_ip"], net["gateway_mac"])

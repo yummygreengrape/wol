@@ -121,9 +121,23 @@ class InNetworkTest(unittest.TestCase):
         self.assertIn("arp failed", why)
 
     def test_windows_output_bytes_not_utf8(self):
-        out = WIN_EN.encode("cp1252")
+        out = WIN_KO.encode("cp949")          # Korean Windows console code page
+        with self.assertRaises(UnicodeDecodeError):
+            out.decode("utf-8")               # the fixture really is not UTF-8
         inside, _ = wol.in_network(NET_HOME, runner_for(out), "win32", no_touch)
         self.assertTrue(inside)
+
+    def test_macos_local_network_hint_on_unreachable(self):
+        inside, why = wol.in_network(NET_HOME, runner_for(MACOS_INCOMPLETE), "darwin",
+                                     lambda ip: "OSError: [Errno 65] No route to host")
+        self.assertFalse(inside)
+        self.assertIn("Local Network", why)
+        self.assertIn("Terminal", why)
+
+    def test_hint_only_for_that_error_on_macos(self):
+        self.assertEqual(wol.local_network_hint("OSError: [Errno 65] No route to host", "win32"), "")
+        self.assertEqual(wol.local_network_hint("OSError: [Errno 61] Connection refused", "darwin"), "")
+        self.assertIn("Local Network", wol.local_network_hint(OSError(65, "No route to host"), "darwin"))
 
 
 class FakeSocket:
