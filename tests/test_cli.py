@@ -138,7 +138,7 @@ class CliTest(_CliBase):
 
     def test_serve_never_syncs(self):
         calls = []
-        with mock.patch.object(wol, "serve", lambda env, i, o: calls.append("serve") or 0):
+        with mock.patch.object(wol, "serve", lambda env, i, o, path=None: calls.append("serve") or 0):
             status = wol.main(["serve"], env={"SSH_ORIGINAL_COMMAND": "wol/1 pull"}, stdin=io.BytesIO(),
                               stdout=io.BytesIO(), sync_fn=lambda: calls.append("sync") or [])
         self.assertEqual((status, calls), (0, ["serve"]))
