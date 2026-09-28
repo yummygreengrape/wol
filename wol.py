@@ -1052,6 +1052,121 @@ def edit_inventory(path, by, editor=None, run_editor=None, now=None, err=None):
 
 
 # ---------------------------------------------------------------------------
+# Importing the old bash version's files, and installing on other nodes
+# ---------------------------------------------------------------------------
+
+def ssh_alias_target(alias, runner=None):
+    """(user, host) that the user's ssh config maps an alias to, or None if
+    the name is not an alias (ssh -G reports the name itself as hostname)."""
+    check_name(alias, "ssh alias")
+    runner = runner or (lambda argv: subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10))
+    proc = runner(["ssh", "-G", "--", alias])
+    out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else proc.stdout
+    conf = {}
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        conf.setdefault(key.lower(), value.strip())
+    host, user = conf.get("hostname", ""), conf.get("user", "")
+    if not host or host == alias:
+        return None
+    return user, host
+
+
+def import_legacy(inv, hosts_text, relay_text, net_name, gateway_ip, gateway_mac, by,
+                  relay_os="macos", resolve=None, now=None):
+    """Entries from the bash version's files. The files are only read.
+
+    hosts: "name mac ip [send-to]" per line -> dev entries; the device's /24
+    broadcast (or its send-to) becomes the network's broadcast. A device name
+    that was an ssh alias gets check tcp:<host>:22 so waiting keeps working.
+    relay: one ssh alias -> a node that accepts requests, written as user@host
+    so that every node can use it.
+    """
+    resolve = resolve or ssh_alias_target
+    broadcasts = set()
+    for no, raw in enumerate(hosts_text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        cols = line.split()
+        _need(len(cols) in (3, 4), "hosts line %d: expected 'name mac ip [send-to]'" % no)
+        name, mac, ip = cols[0], cols[1], check_ipv4(cols[2], "ip")
+        broadcasts.add(check_ipv4(cols[3], "send-to") if len(cols) == 4 else ip.rsplit(".", 1)[0] + ".255")
+        data = {"mac": mac, "net": net_name}
+        target = resolve(name)
+        if target:
+            data["check"] = "tcp:%s:22" % target[1]
+        inv = set_entry(inv, "dev", name, data, by, now)
+    _need(len(broadcasts) <= 1, "hosts file spans several networks (%s); import them one network at a time"
+          % ", ".join(sorted(broadcasts)))
+    if broadcasts:
+        inv = set_entry(inv, "net", net_name, {"gateway_ip": gateway_ip, "gateway_mac": gateway_mac,
+                                               "broadcast": broadcasts.pop()}, by, now)
+    for raw in (relay_text or "").splitlines():
+        alias = raw.split("#", 1)[0].strip()
+        if not alias:
+            continue
+        target = resolve(alias)
+        _need(target is not None, "relay %r is not an ssh alias on this machine" % alias)
+        user, host = target
+        inv = set_entry(inv, "node", alias, {"ssh": "%s@%s" % (user, host) if user else host,
+                                             "net": net_name, "accept": True, "os": relay_os}, by, now)
+        break
+    return inv
+
+
+PROGRAM_DIR = ".local/share/wol"           # fixed body location, independent of the command name
+INSTALL_NAMES = ("wol", "wol-next")
+
+
+def install_steps(dest, os_name, name="wol", source=None):
+    """argv lists that install this file on another node over the user's
+    normal ssh (not the wol key): body at ~/.local/share/wol/wol.py, and a
+    small launcher called <name> that runs it."""
+    _need(name in INSTALL_NAMES, "install name must be one of %s" % ", ".join(INSTALL_NAMES))
+    _need(os_name in OS_NAMES, "os must be one of %s" % ", ".join(OS_NAMES))
+    check_ssh_dest(dest) if "@" in dest or NUMERIC_HOST_RE.fullmatch(dest) else check_name(dest, "ssh alias")
+    source = source or os.path.abspath(__file__)
+    if os_name == "windows":
+        body = PROGRAM_DIR + "/wol.py"
+        launcher = "@python \"%USERPROFILE%\\.local\\share\\wol\\wol.py\" %*\r\n"
+        return [
+            ["ssh", "--", dest, "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path "
+             "$HOME\\.local\\share\\wol,$HOME\\.local\\bin | Out-Null\""],
+            ["scp", "-q", source, "%s:%s" % (dest, body)],
+            ("stdin", launcher, ["ssh", "--", dest, "powershell -NoProfile -Command \"$input | Set-Content -Encoding ascii "
+                                 "$HOME\\.local\\bin\\%s.cmd\"" % name]),
+            ["ssh", "--", dest, "python %USERPROFILE%\\.local\\share\\wol\\wol.py --version"],
+        ]
+    launcher = '#!/bin/sh\nexec /usr/bin/python3 "$HOME/%s/wol.py" "$@"\n' % PROGRAM_DIR
+    return [
+        ["ssh", "--", dest, "mkdir -p ~/%s ~/.local/bin" % PROGRAM_DIR],
+        ["scp", "-q", source, "%s:%s/wol.py" % (dest, PROGRAM_DIR)],
+        ("stdin", launcher, ["ssh", "--", dest, "cat > ~/.local/bin/%s && chmod 755 ~/.local/bin/%s" % (name, name)]),
+        ["ssh", "--", dest, "~/.local/bin/%s --version" % name],
+    ]
+
+
+def run_install(steps, runner=None, out=None):
+    out = out or sys.stdout
+    runner = runner or (lambda argv, data: subprocess.run(argv, input=data, stdout=subprocess.PIPE,
+                                                          stderr=subprocess.PIPE, timeout=60))
+    for step in steps:
+        data = None
+        if isinstance(step, tuple):
+            _, text, step = step
+            data = text.encode("utf-8")
+        proc = runner(step, data)
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            out.write("install failed at: %s\n  %s\n" % (" ".join(step[:3]), _clean(err[-1]) if err else "exit %s" % proc.returncode))
+            return EXIT_FAIL
+    last = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    out.write("installed: %s\n" % _clean(last))
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # Command line
 #
 #   wol <name>                 sync, wake, wait until the device answers its check
@@ -1069,6 +1184,8 @@ WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>
        wol -l|--list
        wol --edit
+       wol --import-legacy --net NAME --gateway IP --gateway-mac MAC [--hosts F] [--relay F] [--relay-os OS]
+       wol --install-to DEST --os macos|windows|linux [--name wol|wol-next]
        wol serve            (run by the restricted wol key)"""
 
 
@@ -1098,6 +1215,60 @@ def format_device_list(inv):
     return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
 
 
+def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
+    """wol --import-legacy ... / wol --install-to ...  (setup commands, no sync)."""
+    import argparse
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            raise InventoryError(message)
+    try:
+        if argv[0] == "--import-legacy":
+            ap = Parser(prog="wol --import-legacy", add_help=False)
+            ap.add_argument("--net", required=True)
+            ap.add_argument("--gateway", required=True)
+            ap.add_argument("--gateway-mac", required=True)
+            ap.add_argument("--hosts", default=os.path.join(config_dir(), "hosts"))
+            ap.add_argument("--relay", default=os.path.join(config_dir(), "relay"))
+            ap.add_argument("--relay-os", default="macos", choices=OS_NAMES)
+            a = ap.parse_args(argv[1:])
+            me = self_name()
+            _need(me is not None, "this node has no name yet (%s)" % os.path.join(config_dir(), "node"))
+            texts = []
+            for path in (a.hosts, a.relay):
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as fh:
+                        texts.append(fh.read())
+                else:
+                    texts.append("")
+            _need(texts[0] or texts[1], "neither %s nor %s exists" % (a.hosts, a.relay))
+            path = inventory_path()
+            with inventory_lock(path):
+                inv = load_inventory_file(path, now)
+                new = import_legacy(inv, texts[0], texts[1], check_name(a.net, "net"), check_ipv4(a.gateway, "gateway"),
+                                    normalize_mac(a.gateway_mac), me, a.relay_os, resolve, now)
+                save_inventory_file(path, new)
+            for op, kind, name, _ in table_changes(inv, {(k, n): d for k in KINDS for n, d in live(new, k).items()}):
+                stdout.write("%s %s %s\n" % (op, kind, name))
+            stdout.write("imported; the old files were left unchanged\n")
+            return EXIT_OK
+        ap = Parser(prog="wol --install-to", add_help=False)
+        ap.add_argument("dest")
+        ap.add_argument("--os", required=True, choices=OS_NAMES)
+        ap.add_argument("--name", default="wol", choices=INSTALL_NAMES)
+        a = ap.parse_args(argv[1:])
+        return run_install(install_steps(a.dest, a.os, a.name), runner, stdout)
+    except LockBusy as exc:
+        stderr.write("wol: %s\n" % exc)
+        return EXIT_FAIL
+    except InventoryError as exc:
+        stderr.write("wol: %s\n" % exc)
+        return EXIT_USAGE
+    except (OSError, UnicodeDecodeError) as exc:
+        stderr.write("wol: %s: %s\n" % (type(exc).__name__, exc))
+        return EXIT_FAIL
+
+
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1116,6 +1287,8 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         stdin = stdin or sys.stdin.buffer
         out = getattr(stdout, "buffer", stdout)
         return serve(env, stdin, out)
+    if argv and argv[0] in ("--import-legacy", "--install-to"):
+        return admin_main(argv, stdout, stderr)
 
     wait, listing, editing, name = True, False, False, None
     for arg in argv:
