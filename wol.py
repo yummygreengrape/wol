@@ -64,6 +64,10 @@ class LockBusy(InventoryError):
     """Another wol process holds the inventory lock."""
 
 
+class LocalConfigError(InventoryError):
+    """This node's own setup is missing or unusable (exit 3, not a usage error)."""
+
+
 def now_ms():
     return int(time.time() * 1000)
 
@@ -1201,33 +1205,68 @@ def run_install(steps, runner=None, out=None):
 # used without a person present). What limits it is the line on the
 # receiving node:  restrict,command="<python> <wol.py> serve" <public key>
 # (sshd(8): the command replaces whatever the client asks, including
-# subsystems; restrict disables forwarding and pty). Registering that line
-# is a security setting and is left to the user.
+# subsystems; restrict disables forwarding and pty). The receiving node
+# writes that line itself (wol --authorize-key), from its own absolute paths:
+# nothing in it comes from environment variables that an ssh session could
+# set. Registering the line is a security setting and is left to the user.
 # ---------------------------------------------------------------------------
 
 PUBKEY_RE = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) ([A-Za-z0-9+/]+={0,3})(?: [\x21-\x7e]{1,64})?")
-SERVE_DEFAULTS = {
-    "macos": ("/usr/bin/python3", "$HOME/" + PROGRAM_DIR + "/wol.py"),
-    "linux": ("/usr/bin/python3", "$HOME/" + PROGRAM_DIR + "/wol.py"),
-    "windows": ("%LOCALAPPDATA%\\Microsoft\\WindowsApps\\python.exe", "%USERPROFILE%\\.local\\share\\wol\\wol.py"),
+KEY_COMMENT_MAX = 64
+# Characters that mean nothing to authorized_keys, sh, cmd or PowerShell, so
+# the command needs no quoting at any layer: no space, quote, $, %, `, ^, !,
+# ;, &, |, <, >, *, ?, =, ~, + and no non-ASCII (@ only on macOS/Linux, for
+# paths like .../python@3.x/...). A Windows path must not end in a backslash.
+SERVE_PATH_RE = {
+    "posix": (re.compile(r"/[A-Za-z0-9_.@/-]*"), "a path starting with / made of letters, digits and _ . @ - /"),
+    "windows": (re.compile(r"[A-Za-z]:\\[A-Za-z0-9_.\\-]*[A-Za-z0-9_.-]"), "a path like C:\\dir\\file made of letters, digits and _ . - \\"),
 }
 
 
-def _authorized_keys_quote(value):
-    """Inside command="..." only a double quote needs a backslash (sshd(8))."""
-    _need("\n" not in value and "\r" not in value and "\0" not in value, "path has a line break")
-    return value.replace("\\\"", "\"").replace('"', '\\"')
+def this_os(platform=None):
+    platform = platform or sys.platform
+    return "windows" if platform.startswith("win") else "macos" if platform == "darwin" else "linux"
 
 
-def authorized_key_line(pubkey, os_name, python=None, body=None):
-    """The line to add on a receiving node so that this public key can only run `wol serve`."""
+def home_dir():
+    """The account's home directory. On POSIX it comes from the account
+    database, not from HOME, which an ssh session may be allowed to set."""
+    if os.name == "posix":
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_dir
+    return os.path.expanduser("~")
+
+
+def check_serve_path(path, os_name, what):
+    rule, text = SERVE_PATH_RE["windows" if os_name == "windows" else "posix"]
+    _need(isinstance(path, str) and rule.fullmatch(path) is not None,
+          "%s %r must be %s (no spaces, quotes or variables)" % (what, path, text))
+    return path
+
+
+def authorized_key_line(pubkey, python, body, os_name):
+    """The line to add on a receiving node so that this public key can only
+    run `<python> <body> serve` (both absolute paths on that node)."""
     _need(os_name in OS_NAMES, "os must be one of %s" % ", ".join(OS_NAMES))
     key = pubkey.strip()
     _need(PUBKEY_RE.fullmatch(key) is not None, "not a single OpenSSH public key line")
-    default_python, default_body = SERVE_DEFAULTS[os_name]
-    python, body = python or default_python, body or default_body
-    command = '\\"%s\\" \\"%s\\" serve' % (_authorized_keys_quote(python), _authorized_keys_quote(body))
+    command = "%s %s serve" % (check_serve_path(python, os_name, "interpreter"), check_serve_path(body, os_name, "program"))
     return 'restrict,command="%s" %s' % (command, key)
+
+
+def serve_paths():
+    """(interpreter, program) that serve should run with on this node: the
+    running interpreter and the installed body at its fixed location."""
+    body = os.path.realpath(os.path.join(home_dir(), PROGRAM_DIR, "wol.py"))
+    if not os.path.isfile(body):
+        raise LocalConfigError("wol is not installed at %s (wol --install-to, or copy wol.py there)" % body)
+    python = sys.executable
+    if not (python and os.path.isabs(python) and os.path.isfile(python)):
+        raise LocalConfigError("cannot tell the absolute path of this python (%r)" % python)
+    try:
+        return check_serve_path(python, this_os(), "interpreter"), check_serve_path(body, this_os(), "program")
+    except InventoryError as exc:
+        raise LocalConfigError(str(exc))
 
 
 def keygen(path=None, runner=None, comment=None):
@@ -1236,7 +1275,7 @@ def keygen(path=None, runner=None, comment=None):
     runner = runner or (lambda argv: subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60))
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        proc = runner(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment or "wol", "-f", path])
+        proc = runner(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", (comment or "wol")[:KEY_COMMENT_MAX], "-f", path])
         if proc.returncode != 0:
             raise InventoryError("ssh-keygen failed: %s" % _clean((proc.stderr or b"").decode("utf-8", "replace")))
     with open(path + ".pub", "r", encoding="utf-8") as fh:
@@ -1253,9 +1292,10 @@ def trust_argv(dest, key=None):
 
 
 def serve_inventory_path():
-    """serve ignores WOL_CONFIG_DIR: a caller must not be able to point it at
-    another file through the environment (e.g. an sshd AcceptEnv setting)."""
-    return os.path.join(os.path.expanduser("~"), ".config", "wol", "inventory.json")
+    """serve ignores WOL_CONFIG_DIR and HOME: a caller must not be able to
+    point it at another file through the environment (e.g. an sshd AcceptEnv
+    setting)."""
+    return os.path.join(home_dir(), ".config", "wol", "inventory.json")
 
 
 # ---------------------------------------------------------------------------
@@ -1278,7 +1318,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>
        wol --edit
        wol --import-legacy --net NAME --gateway IP --gateway-mac MAC [--hosts F] [--relay F] [--relay-os OS]
        wol --install-to DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
-       wol --keygen | --authorized-key --for-os OS | --trust NODE
+       wol --keygen | --authorize-key PUBLIC-KEY | --trust NODE
        wol serve            (run by the restricted wol key)"""
 
 
@@ -1353,15 +1393,24 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
             return EXIT_OK
         if argv[0] == "--keygen":
             _need(len(argv) == 1, "usage: wol --keygen")
-            me = self_name() or "node"
-            stdout.write(keygen(comment="wol@%s" % me) + "\n")
+            existed = os.path.exists(key_path())
+            pub = keygen(comment="wol@%s" % (self_name() or "node"),
+                         runner=(lambda argv_: runner(argv_, None)) if runner else None)
+            stdout.write("wol key: %s (%s)\n" % (key_path(), "already there" if existed else "created"))
+            stdout.write("On each node that should accept wol requests from this one, run there:\n\n"
+                         "  wol --authorize-key %s\n\n"
+                         "and add the line it prints to that node's authorized_keys. Do not add the public key by\n"
+                         "itself: without the restrict,command= options in front it would allow a full login.\n" % pub)
             return EXIT_OK
-        if argv[0] == "--authorized-key":
-            ap = Parser(prog="wol --authorized-key", add_help=False)
-            ap.add_argument("--for-os", required=True, choices=OS_NAMES)
-            a = ap.parse_args(argv[1:])
-            with open(key_path() + ".pub", "r", encoding="utf-8") as fh:
-                stdout.write(authorized_key_line(fh.read(), a.for_os) + "\n")
+        if argv[0] == "--authorize-key":
+            pubkey = " ".join(argv[1:]).strip()           # quoted as one argument or split by the shell
+            _need(PUBKEY_RE.fullmatch(pubkey) is not None,
+                  "usage: wol --authorize-key <the public key line printed by wol --keygen on the other node>")
+            python, body = serve_paths()
+            stdout.write(authorized_key_line(pubkey, python, body, this_os()) + "\n")
+            where = ("C:\\ProgramData\\ssh\\administrators_authorized_keys (administrator accounts) or "
+                     "%USERPROFILE%\\.ssh\\authorized_keys" if this_os() == "windows" else "~/.ssh/authorized_keys")
+            stderr.write("wol: add the line above to %s on this node; that key can then run only wol serve\n" % where)
             return EXIT_OK
         if argv[0] == "--trust":
             ap = Parser(prog="wol --trust", add_help=False)
@@ -1372,14 +1421,26 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
             runner = runner or (lambda argv_, data: subprocess.run(argv_, input=data, stdout=subprocess.PIPE,
                                                                    stderr=subprocess.PIPE, timeout=SSH_REQUEST_TIMEOUT))
             _need(os.path.isfile(key_path()), "wol key %s not found (wol --keygen)" % key_path())
-            proc = runner(trust_argv(nodes[a.node]["ssh"]), b"")
+            dest = nodes[a.node]["ssh"]
+            stdout.write("%s: connecting to %s (from the inventory) with the wol key\n" % (a.node, dest))
+            proc = runner(trust_argv(dest), b"")
             first = (proc.stdout or b"").split(b"\n", 1)[0].decode("utf-8", "replace")
-            if proc.returncode == 0 and first.startswith("OK "):
-                stdout.write("%s: host key recorded, wol key accepted\n" % a.node)
-                return EXIT_OK
-            err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
-            stderr.write("%s: %s\n" % (a.node, _clean(first or (err[-1] if err else "ssh exit %s" % proc.returncode))))
-            return EXIT_FAIL
+            if proc.returncode != 0 or not first.startswith("OK "):
+                err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+                stderr.write("%s: %s\n" % (a.node, _clean(first or (err[-1] if err else "ssh exit %s" % proc.returncode))))
+                return EXIT_FAIL
+            host = dest.rsplit("@", 1)[-1]
+            found = runner(["ssh-keygen", "-F", host, "-l"], None)
+            prints = [line for line in (found.stdout or b"").decode("utf-8", "replace").splitlines()
+                      if line.strip() and not line.startswith("#")]
+            stdout.write("%s: host key recorded, wol key accepted. Known host key(s) for %s:\n" % (a.node, host))
+            for line in prints or ["(none found in ~/.ssh/known_hosts)"]:
+                stdout.write("  %s\n" % _clean(line))
+            stdout.write("Compare with the fingerprint shown on %s itself:\n"
+                         "  ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub                 (macOS, Linux)\n"
+                         "  ssh-keygen -l -f C:\\ProgramData\\ssh\\ssh_host_ed25519_key.pub   (Windows)\n"
+                         "If they differ, remove it (ssh-keygen -R %s) and find out why before using wol.\n" % (a.node, host))
+            return EXIT_OK
         ap = Parser(prog="wol --install-to", add_help=False)
         ap.add_argument("dest")
         ap.add_argument("--os", required=True, choices=OS_NAMES)
@@ -1387,12 +1448,15 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
         ap.add_argument("--replace", action="store_true", help="move a non-wol <name> to <name>.bash-bak first")
         a = ap.parse_args(argv[1:])
         return run_install(install_steps(a.dest, a.os, a.name, replace=a.replace), runner, stdout)
-    except LockBusy as exc:
+    except (LockBusy, LocalConfigError) as exc:
         stderr.write("wol: %s\n" % exc)
         return EXIT_FAIL
     except InventoryError as exc:
         stderr.write("wol: %s\n" % exc)
         return EXIT_USAGE
+    except subprocess.TimeoutExpired as exc:
+        stderr.write("wol: %s timed out after %s s\n" % (os.path.basename(str(exc.cmd[0])), exc.timeout))
+        return EXIT_FAIL
     except (OSError, UnicodeDecodeError) as exc:
         stderr.write("wol: %s: %s\n" % (type(exc).__name__, exc))
         return EXIT_FAIL
@@ -1416,7 +1480,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         stdin = stdin or sys.stdin.buffer
         out = getattr(stdout, "buffer", stdout)
         return serve(env, stdin, out, serve_inventory_path())
-    if argv and argv[0] in ("--import-legacy", "--install-to", "--keygen", "--authorized-key", "--trust"):
+    if argv and argv[0] in ("--import-legacy", "--install-to", "--keygen", "--authorize-key", "--trust"):
         return admin_main(argv, stdout, stderr)
 
     wait, listing, editing, name = True, False, False, None

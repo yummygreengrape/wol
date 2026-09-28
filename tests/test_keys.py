@@ -1,54 +1,86 @@
 """QA-12: the authorized_keys line for the wol key — `restrict` plus a
-command that runs only `<python> <wol.py> serve`, quoted for sshd, no other
-options; the public key is one line; serve ignores WOL_CONFIG_DIR; key
-creation and first contact."""
+command that runs only `<python> <wol.py> serve`, both absolute paths of the
+receiving node, no other options; the public key is one line; serve ignores
+WOL_CONFIG_DIR and HOME; key creation and first contact.
+
+The receiving node makes its own line (`wol --authorize-key <public key>`):
+the paths come from that node itself, never from environment variables that
+the ssh session could set. Paths are limited to characters that need no
+quoting in authorized_keys, sh, cmd or PowerShell, so the line is written
+without quotes (the shape POC-1 ran on both OSes)."""
 
 import io
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from helpers import wol
+from helpers import NODE_MINI, NOW, entry, inventory, wol
 
 B64 = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43                  # synthetic, not a real key
 PUB = "ssh-ed25519 " + B64 + " wol@laptop"
+PY_MAC = "/Library/Developer/CommandLineTools/usr/bin/python3"
+BODY_MAC = "/Users/example/.local/share/wol/wol.py"
+PY_WIN = ("C:\\Users\\example\\AppData\\Local\\Microsoft\\WindowsApps\\"
+          "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0\\python.exe")
+BODY_WIN = "C:\\Users\\example\\.local\\share\\wol\\wol.py"
+
+
+class Proc:
+    def __init__(self, rc=0, out=b"", err=b""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
 
 
 class AuthorizedKeyLineTest(unittest.TestCase):
     def test_macos_line(self):
-        line = wol.authorized_key_line(PUB, "macos")
-        self.assertEqual(line, 'restrict,command="\\"/usr/bin/python3\\" \\"$HOME/.local/share/wol/wol.py\\" serve" ' + PUB)
+        line = wol.authorized_key_line(PUB, PY_MAC, BODY_MAC, "macos")
+        self.assertEqual(line, 'restrict,command="%s %s serve" %s' % (PY_MAC, BODY_MAC, PUB))
 
     def test_windows_line(self):
-        line = wol.authorized_key_line(PUB, "windows")
-        self.assertEqual(line, 'restrict,command="\\"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\python.exe\\" '
-                               '\\"%USERPROFILE%\\.local\\share\\wol\\wol.py\\" serve" ' + PUB)
+        line = wol.authorized_key_line(PUB, PY_WIN, BODY_WIN, "windows")
+        self.assertEqual(line, 'restrict,command="%s %s serve" %s' % (PY_WIN, BODY_WIN, PUB))
+
+    def test_versioned_interpreter_path_is_fine(self):
+        self.assertIn("python@3.14", wol.authorized_key_line(PUB, "/usr/local/opt/python@3.14/bin/python3.14", BODY_MAC, "macos"))
 
     def test_only_restrict_and_command_options(self):
-        for os_name in wol.OS_NAMES:
-            line = wol.authorized_key_line(PUB, os_name)
+        for os_name, py, body in (("macos", PY_MAC, BODY_MAC), ("linux", "/usr/bin/python3", "/home/example/.local/share/wol/wol.py"),
+                                  ("windows", PY_WIN, BODY_WIN)):
+            line = wol.authorized_key_line(PUB, py, body, os_name)
             options = line[:line.index(' ssh-ed25519 ')]
-            self.assertTrue(options.startswith('restrict,command="'))
-            self.assertTrue(options.endswith(' serve"'))
-            self.assertEqual(options.count('command='), 1)
+            self.assertEqual(options, 'restrict,command="%s %s serve"' % (py, body))
             for bad in ("permitopen", "port-forwarding", "agent-forwarding", "x11-forwarding", "pty", "environment=", "from="):
                 self.assertNotIn(bad, options)
 
-    def test_paths_with_spaces_and_quotes_are_quoted(self):
-        line = wol.authorized_key_line(PUB, "windows", python='C:\\Program Files\\Py "3"\\python.exe', body="C:\\w\\wol.py")
-        self.assertIn('command="\\"C:\\Program Files\\Py \\"3\\"\\python.exe\\" \\"C:\\w\\wol.py\\" serve"', line)
-        with self.assertRaises(wol.InventoryError):
-            wol.authorized_key_line(PUB, "macos", body="/x\n/y")
+    def test_environment_relative_and_unsafe_paths_are_refused(self):
+        posix = ["$HOME/.local/share/wol/wol.py", "~/.local/share/wol/wol.py", ".local/share/wol/wol.py", "python3",
+                 "/opt/my python/bin/python3", '/x/"y"', "/x/'y'", "/x/`id`", "/x/$(id)", "/x;id", "/x&id", "/x|id",
+                 "/x>y", "/x<y", "/x\\y", "/x\ny", "/x\x00y", "/x%y%", "/x!y", "/x^y", "/x*", "/x?", "/x=y",
+                 "/Users/\uc608\uc2dc/wol.py", ""]
+        windows = ["%LOCALAPPDATA%\\Microsoft\\WindowsApps\\python.exe", "%USERPROFILE%\\.local\\share\\wol\\wol.py",
+                   "python.exe", "wol.py", "C:wol.py", "\\\\server\\share\\python.exe", "/usr/bin/python3",
+                   "C:\\Program Files\\Python312\\python.exe", "C:\\x\\", "C:\\x\\\"y\"", "C:\\x^y", "C:\\x&y",
+                   "C:\\x!y", "C:\\$env:x", "C:\\x`y", "C:\\x\ny"]
+        for os_name, bad_paths, good_py, good_body in (("macos", posix, PY_MAC, BODY_MAC), ("linux", posix, PY_MAC, BODY_MAC),
+                                                       ("windows", windows, PY_WIN, BODY_WIN)):
+            for bad in bad_paths:
+                with self.subTest(os=os_name, python=bad):
+                    with self.assertRaises(wol.InventoryError):
+                        wol.authorized_key_line(PUB, bad, good_body, os_name)
+                with self.subTest(os=os_name, body=bad):
+                    with self.assertRaises(wol.InventoryError):
+                        wol.authorized_key_line(PUB, good_py, bad, os_name)
 
     def test_public_key_must_be_one_plain_key_line(self):
         for bad in ["", "not a key", PUB + "\nrestrict " + PUB, 'no-pty ' + PUB, "ssh-ed25519 " + B64 + " two words",
                     "ssh-ed25519 " + B64 + "\x00", "ssh-dss " + B64]:
             with self.subTest(bad=bad[:30]):
                 with self.assertRaises(wol.InventoryError):
-                    wol.authorized_key_line(bad, "macos")
-        self.assertTrue(wol.authorized_key_line("ssh-ed25519 " + B64, "linux"))       # no comment is fine
+                    wol.authorized_key_line(bad, PY_MAC, BODY_MAC, "macos")
+        self.assertTrue(wol.authorized_key_line("ssh-ed25519 " + B64, PY_MAC, BODY_MAC, "linux"))    # no comment is fine
 
 
 class KeyToolsTest(unittest.TestCase):
@@ -62,16 +94,13 @@ class KeyToolsTest(unittest.TestCase):
         path = os.path.join(self.tmp, "k", "id_ed25519")
         calls = []
 
-        class P:
-            returncode, stderr = 0, b""
-
         def runner(argv):
             calls.append(argv)
             with open(path, "w") as fh:
                 fh.write("private")
             with open(path + ".pub", "w") as fh:
                 fh.write(PUB + "\n")
-            return P()
+            return Proc()
         self.assertEqual(wol.keygen(path, runner, comment="wol@laptop"), PUB)
         self.assertEqual(calls[0][:2], ["ssh-keygen", "-q"])
         self.assertEqual(calls[0][calls[0].index("-N") + 1], "")
@@ -92,8 +121,153 @@ class KeyToolsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp}), \
                 mock.patch.object(wol, "serve", lambda env, i, o, path=None: seen.setdefault("path", path) and 0):
             wol.main(["serve"], env={"SSH_ORIGINAL_COMMAND": "wol/1 pull"}, stdin=io.BytesIO(), stdout=io.BytesIO())
-        self.assertEqual(seen["path"], os.path.join(os.path.expanduser("~"), ".config", "wol", "inventory.json"))
+        self.assertEqual(seen["path"], os.path.join(wol.home_dir(), ".config", "wol", "inventory.json"))
         self.assertNotIn(self.tmp, seen["path"])
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX account database")
+    def test_serve_home_does_not_come_from_the_environment(self):
+        import pwd
+        with mock.patch.dict(os.environ, {"HOME": self.tmp}):
+            self.assertEqual(wol.home_dir(), pwd.getpwuid(os.getuid()).pw_dir)
+            self.assertNotIn(self.tmp, wol.serve_inventory_path())
+
+
+class KeyCliTest(unittest.TestCase):
+    """DEV-9 review 1: the receiving node writes its own line from its own
+    absolute paths; --keygen does not hand out a bare key to paste; the
+    comment fits; timeouts are exit 3; --trust shows what it recorded."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.home = os.path.join(self.tmp, "home")
+        self.conf = os.path.join(self.tmp, "conf")
+        os.makedirs(self.conf)
+        self.patches = [mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.conf}),
+                        mock.patch.object(wol, "home_dir", lambda: self.home)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.tmp)
+
+    def install_body(self):
+        body = os.path.join(self.home, ".local", "share", "wol", "wol.py")
+        os.makedirs(os.path.dirname(body))
+        with open(body, "w") as fh:
+            fh.write("# body\n")
+        return os.path.realpath(body)
+
+    def run_cli(self, *argv, runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        status = wol.admin_main(list(argv), out, err, runner=runner, now=NOW)
+        return status, out.getvalue(), err.getvalue()
+
+    def write(self, name, text):
+        with open(os.path.join(self.conf, name), "w") as fh:
+            fh.write(text)
+
+    def test_authorize_key_prints_a_line_with_this_nodes_absolute_paths(self):
+        body = self.install_body()
+        expected = 'restrict,command="%s %s serve" %s\n' % (sys.executable, body, PUB)
+        for argv in (["--authorize-key", PUB], ["--authorize-key"] + PUB.split(" ")):      # quoted or not by the shell
+            status, out, err = self.run_cli(*argv)
+            self.assertEqual(status, wol.EXIT_OK, err)
+            self.assertEqual(out, expected)                                  # stdout is the line only
+            self.assertIn("authorized_keys", err)                            # where to put it goes to stderr
+
+    def test_authorize_key_needs_the_installed_body(self):
+        status, out, err = self.run_cli("--authorize-key", PUB)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(out, "")
+        self.assertIn("not installed", err)
+
+    def test_authorize_key_with_an_unsafe_interpreter_path_is_exit_3(self):
+        self.install_body()
+        python = os.path.join(self.tmp, "my python", "python3")               # exists, but has a space
+        os.makedirs(os.path.dirname(python))
+        shutil.copy(sys.executable, python)
+        with mock.patch.object(wol.sys, "executable", python):
+            status, out, err = self.run_cli("--authorize-key", PUB)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(out, "")
+        self.assertIn("no spaces", err)
+
+    def test_authorize_key_with_a_bad_key_is_exit_2(self):
+        self.install_body()
+        for argv in (["--authorize-key"], ["--authorize-key", "no-pty " + PUB], ["--authorize-key", "not", "a", "key"]):
+            status, out, _ = self.run_cli(*argv)
+            self.assertEqual(status, wol.EXIT_USAGE, argv)
+            self.assertEqual(out, "")
+
+    def keygen_runner(self, calls):
+        def runner(argv, data):
+            calls.append(argv)
+            path = argv[argv.index("-f") + 1]
+            comment = argv[argv.index("-C") + 1]
+            with open(path, "w") as fh:
+                fh.write("private")
+            with open(path + ".pub", "w") as fh:
+                fh.write("ssh-ed25519 %s %s\n" % (B64, comment))
+            return Proc()
+        return runner
+
+    def test_keygen_tells_how_to_register_instead_of_a_bare_key(self):
+        self.write("node", "laptop\n")
+        status, out, err = self.run_cli("--keygen", runner=self.keygen_runner([]))
+        self.assertEqual(status, wol.EXIT_OK, err)
+        text = out + err
+        self.assertIn("wol --authorize-key " + PUB, text)
+        self.assertNotIn(PUB, [line.strip() for line in text.splitlines()])  # never a line that is just the key
+
+    def test_keygen_comment_fits_for_the_longest_node_name(self):
+        self.write("node", "n" * 63 + "\n")
+        calls = []
+        status, _, err = self.run_cli("--keygen", runner=self.keygen_runner(calls))
+        self.assertEqual(status, wol.EXIT_OK, err)
+        comment = calls[0][calls[0].index("-C") + 1]
+        self.assertLessEqual(len(comment), 64)
+        self.assertTrue(comment.startswith("wol@n"))
+        with open(wol.key_path() + ".pub") as fh:
+            pub = fh.read().strip()
+        self.install_body()
+        status, out, err = self.run_cli("--authorize-key", pub)             # its own key is accepted
+        self.assertEqual(status, wol.EXIT_OK, err)
+
+    def test_keygen_and_trust_timeouts_are_exit_3(self):
+        def slow(argv, data):
+            raise subprocess.TimeoutExpired(argv, 60)
+        self.write("node", "laptop\n")
+        status, _, err = self.run_cli("--keygen", runner=slow)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("timed out", err)
+        self.write_trust_setup()
+        status, _, err = self.run_cli("--trust", "mini", runner=slow)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("timed out", err)
+
+    def write_trust_setup(self):
+        wol.save_inventory_file(wol.inventory_path(), inventory(entry("node", "mini", NODE_MINI)))
+        with open(wol.key_path(), "w") as fh:
+            fh.write("private")
+
+    def test_trust_shows_the_destination_and_the_recorded_fingerprint(self):
+        self.write_trust_setup()
+        calls = []
+
+        def runner(argv, data):
+            calls.append(argv)
+            if argv[0] == "ssh-keygen":
+                return Proc(0, b"# Host 192.0.2.3 found: line 1 \n192.0.2.3 ED25519 SHA256:" + b"x" * 43 + b"\n")
+            return Proc(0, b"OK 1\n{}\n")
+        status, out, err = self.run_cli("--trust", "mini", runner=runner)
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertIn("user@192.0.2.3", out)
+        self.assertIn("ED25519 SHA256:" + "x" * 43, out)
+        self.assertIn("ssh_host_", out)                                      # how to compare on the other node
+        self.assertEqual(calls[-1], ["ssh-keygen", "-F", "192.0.2.3", "-l"])
+        self.assertIn("StrictHostKeyChecking=accept-new", calls[0])
 
 
 if __name__ == "__main__":
