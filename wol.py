@@ -836,3 +836,145 @@ def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, no
             res = pushed.get(name)
             report.append((name, "no answer to push" if res is None else res[1]))
     return report
+
+
+# ---------------------------------------------------------------------------
+# Command line
+#
+#   wol <name>                 sync, wake, wait until the device answers its check
+#   wol -n|--no-wait <name>    sync, wake, do not wait
+#   wol -l|--list              sync, list devices
+#   wol serve                  what the restricted key runs (no sync)
+#
+# Exit status: 0 ok, 1 waited without an answer, 2 usage/name/format error,
+# 3 configuration/send/relay failure, 4 version mismatch.
+# ---------------------------------------------------------------------------
+
+VERSION = "0.1.0"
+WAIT_SECONDS = 180
+WAIT_INTERVAL = 3
+USAGE = """usage: wol [-n|--no-wait] <name>
+       wol -l|--list
+       wol serve            (run by the restricted wol key)"""
+
+
+def check_up(check, timeout=3.0):
+    """True if the device answers its check ('tcp:<host>:<port>')."""
+    if not check:
+        return False
+    _, host, port = check.split(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _print_sync_problems(report, err):
+    problems = [(n, m) for n, m in report if m not in ("in sync", "pushed")]
+    if problems:
+        err.write("sync: %s\n" % "; ".join("%s: %s" % (n, m) for n, m in problems))
+
+
+def format_device_list(inv):
+    rows = [(name, d["mac"], d["net"], d.get("check", "") or "-") for name, d in live(inv, "dev").items()]
+    if not rows:
+        return "(no devices)\n"
+    width = max(len(r[0]) for r in rows)
+    return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
+
+
+def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
+         sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    env = os.environ if env is None else env
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    sync_fn = sync_fn or (lambda: sync(me=self_name()))
+    wake_fn = wake_fn or (lambda name, inv: wake_device(name, inv, me=self_name()))
+    check_fn = check_fn or check_up
+    sleep_fn = sleep_fn or time.sleep
+    clock = clock or time.monotonic
+    wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
+
+    if argv == ["serve"]:
+        stdin = stdin or sys.stdin.buffer
+        out = getattr(stdout, "buffer", stdout)
+        return serve(env, stdin, out)
+
+    wait, listing, name = True, False, None
+    for arg in argv:
+        if arg in ("-n", "--no-wait"):
+            wait = False
+        elif arg in ("-l", "--list"):
+            listing = True
+        elif arg in ("-h", "--help"):
+            stdout.write(USAGE + "\n")
+            return EXIT_OK
+        elif arg == "--version":
+            stdout.write("wol %s (inventory format %d, protocol %d)\n" % (VERSION, FORMAT_VERSION, PROTOCOL_VERSION))
+            return EXIT_OK
+        elif arg.startswith("-") or name is not None:
+            stderr.write(USAGE + "\n")
+            return EXIT_USAGE
+        else:
+            name = arg
+    if listing == (name is not None):
+        stderr.write(USAGE + "\n")
+        return EXIT_USAGE
+    if name is not None:
+        try:
+            check_name(name, "device name")
+        except InventoryError as exc:
+            stderr.write("wol: %s\n" % exc)
+            return EXIT_USAGE
+
+    try:
+        _print_sync_problems(sync_fn(), stderr)
+        inv = load_inventory_file(inventory_path())
+    except FormatVersionError as exc:
+        stderr.write("wol: %s\n" % exc)
+        return EXIT_VERSION
+    except InventoryError as exc:
+        stderr.write("wol: local inventory: %s\n" % exc)
+        return EXIT_FAIL
+
+    if listing:
+        stdout.write(format_device_list(inv))
+        return EXIT_OK
+
+    devs = live(inv, "dev")
+    if name not in devs:
+        stderr.write("wol: '%s' is not in the inventory (wol --list)\n" % name)
+        return EXIT_USAGE
+    check = devs[name].get("check", "")
+    if check and check_fn(check):
+        stdout.write("%s is already up.\n" % name)
+        return EXIT_OK
+
+    status, log = wake_fn(name, inv)
+    for line in log:
+        (stdout if status == EXIT_OK else stderr).write(line + "\n")
+    if status != EXIT_OK or not wait:
+        return status
+    if not check:
+        stdout.write("(no check for %s; not waiting)\n" % name)
+        return EXIT_OK
+
+    stdout.write("Waiting for %s (up to %ds)" % (name, wait_seconds))
+    stdout.flush()
+    start = clock()
+    while clock() - start < wait_seconds:
+        if check_fn(check):
+            stdout.write("\n%s is up (%ds).\n" % (name, int(clock() - start)))
+            return EXIT_OK
+        stdout.write(".")
+        stdout.flush()
+        sleep_fn(WAIT_INTERVAL)
+    stdout.write("\n")
+    stderr.write("wol: %s did not come up within %ds.\n" % (name, wait_seconds))
+    return EXIT_TIMEOUT
+
+
+if __name__ == "__main__":
+    sys.exit(main())
