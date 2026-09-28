@@ -675,14 +675,15 @@ def ssh_argv(dest, request, key=None, ssh_program="ssh"):
             "--", dest, request]
 
 
-def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None):
+def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout=None):
     """Run one request. Returns (status, first_line, body_bytes, stderr_text)."""
+    timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
     runner = runner or (lambda argv, data: subprocess.run(argv, input=data, stdout=subprocess.PIPE,
-                                                          stderr=subprocess.PIPE, timeout=SSH_REQUEST_TIMEOUT))
+                                                          stderr=subprocess.PIPE, timeout=timeout))
     try:
         proc = runner(ssh_argv(dest, request, key), stdin_bytes)
     except subprocess.TimeoutExpired:
-        return 255, "", b"", "timed out after %ds" % SSH_REQUEST_TIMEOUT
+        return 255, "", b"", "timed out after %.0fs" % timeout
     except OSError as exc:
         return 255, "", b"", "cannot run ssh: %s" % exc
     out = proc.stdout or b""
@@ -732,3 +733,106 @@ def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=
             log.append("via %s: unreachable (ssh exit %s)%s" % (node, status, (": " + err.splitlines()[-1]) if err else ""))
     log.append("wol: could not wake %s" % name)
     return EXIT_FAIL, log
+
+
+# ---------------------------------------------------------------------------
+# Sync
+#
+# Every run pulls the inventory from every other node that accepts requests
+# (in parallel, within a time budget), merges what passes the format check,
+# and pushes the result back to nodes whose copy differs. Merge is per entry
+# (see merge()), so the order in which nodes talk does not matter.
+# ---------------------------------------------------------------------------
+
+SYNC_BUDGET = 8.0
+SYNC_LOCK_WAIT = 2.0
+
+
+def _parallel(jobs, deadline):
+    """Run callables in threads; return {name: result or None if unfinished}."""
+    import threading
+    results = {}
+
+    def run(name, fn):
+        try:
+            results[name] = fn()
+        except Exception as exc:  # reported per node
+            results[name] = ("error", "%s: %s" % (type(exc).__name__, exc))
+    threads = [threading.Thread(target=run, args=(n, f), daemon=True) for n, f in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    return {n: results.get(n) for n, _ in jobs}
+
+
+def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, now=None):
+    """Pull, merge, push. Returns a list of (node, message). Never raises for
+    a single node's failure; the local file changes only with valid data."""
+    inv_path = inv_path or inventory_path()
+    transport = transport or ssh_transport
+    budget = SYNC_BUDGET if budget is None else budget
+    lock_wait = SYNC_LOCK_WAIT if lock_wait is None else lock_wait
+    deadline = time.monotonic() + budget
+    report = []
+    local = load_inventory_file(inv_path, now)
+    peers = [(n, d) for n, d in live(local, "node").items() if d["accept"] and n != me]
+    if not peers:
+        return report
+
+    def pull(dest):
+        remaining = max(0.5, deadline - time.monotonic())
+        status, first, body, err = transport(dest, format_request("pull"), b"", timeout=remaining)
+        if status == EXIT_OK and first == "OK inventory":
+            try:
+                return ("ok", parse_inventory(body, now))
+            except FormatVersionError as exc:
+                return ("error", "%s" % exc)
+            except InventoryError as exc:
+                return ("error", "rejected inventory: %s" % exc)
+        if first.startswith("ERR "):
+            return ("error", first[4:])
+        return ("error", "unreachable (ssh exit %s)%s" % (status, (": " + err.splitlines()[-1]) if err else ""))
+
+    pulled = _parallel([(n, (lambda d=d: pull(d["ssh"]))) for n, d in peers], deadline)
+    good = {}
+    for name, res in pulled.items():
+        if res is None:
+            report.append((name, "no answer within %.0fs" % budget))
+        elif res[0] == "ok":
+            good[name] = res[1]
+        else:
+            report.append((name, res[1]))
+
+    try:
+        with inventory_lock(inv_path, timeout=lock_wait):
+            current = load_inventory_file(inv_path, now)
+            merged = current
+            for inv in good.values():
+                merged = merge(merged, inv)
+            if merged != current:
+                save_inventory_file(inv_path, merged)
+    except InventoryError as exc:
+        report.append(("local", "merge skipped: %s" % exc))
+        return report
+
+    body = dump_inventory(merged)
+
+    def push(dest):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ("error", "no time left to push")
+        status, first, _, err = transport(dest, format_request("push"), body, timeout=remaining)
+        if status == EXIT_OK and first.startswith("OK "):
+            return ("ok", "pushed")
+        return ("error", first[4:] if first.startswith("ERR ") else "push failed (ssh exit %s)" % status)
+
+    targets = [(n, d) for n, d in peers if n in good and good[n] != merged]
+    pushed = _parallel([(n, (lambda d=d: push(d["ssh"]))) for n, d in targets], deadline)
+    for name in good:
+        if name not in dict(targets):
+            report.append((name, "in sync"))
+        else:
+            res = pushed.get(name)
+            report.append((name, "no answer to push" if res is None else res[1]))
+    return report
