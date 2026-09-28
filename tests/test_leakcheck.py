@@ -1,0 +1,146 @@
+"""QA-11: leak check flags planted values in every place a commit can carry them.
+
+Planted "real" values are assembled at runtime so this file itself never
+contains a literal private address, MAC or home path.
+"""
+
+import contextlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+import leak_check  # noqa: E402
+
+NOREPLY = "tester@users.noreply.github.com"
+PLANTED = "hostx-" + "planted" + "-9f3"            # a "real" host name
+PRIVATE_IP = ".".join(["10", "20", "30", "40"])
+REAL_MAC = ":".join(["3c", "22", "fb", "11", "22", "33"])
+HOME_PATH = "/" + "Users" + "/" + "alice"
+DOC_MAC = "00:00:5e:00:53:01"
+DOC_IP = "192.0.2.10"
+
+
+class LeakCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="leaktest-")
+        self.repo = os.path.join(self.tmp, "repo")
+        os.mkdir(self.repo)
+        self._git("init", "-q", "-b", "main")
+        self.values = os.path.join(self.tmp, "values.txt")
+        with open(self.values, "w") as fh:
+            fh.write(PLANTED + "\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _git(self, *args, name="Tester", email=NOREPLY):
+        env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
+                   GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
+        subprocess.run(["git", "-C", self.repo, "-c", "commit.gpgsign=false"] + list(args),
+                       check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _commit_file(self, path, content, message="add", **ident):
+        full = os.path.join(self.repo, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(content)
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message, **ident)
+
+    def _run(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = leak_check.main(["--repo", self.repo, "--values", self.values])
+        return rc, out.getvalue()
+
+    def test_clean_repo_passes(self):
+        self._commit_file("README.md", "example %s and %s\n" % (DOC_MAC, DOC_IP))
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("clean", out)
+
+    def test_value_in_content(self):
+        self._commit_file("a.txt", "relay = %s\n" % PLANTED)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn(PLANTED, out, "output must mask the value")
+
+    def test_value_in_file_name(self):
+        self._commit_file("notes/%s.txt" % PLANTED, "nothing\n")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("path", out)
+
+    def test_value_in_commit_message(self):
+        self._commit_file("a.txt", "x\n", message="wake " + PLANTED)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("message", out)
+
+    def test_value_in_author_name(self):
+        self._commit_file("a.txt", "x\n", name=PLANTED)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("author", out)
+
+    def test_non_noreply_email(self):
+        self._commit_file("a.txt", "x\n", email="someone" + "@" + "example.org")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("non-noreply-email", out)
+
+    def test_value_only_in_history(self):
+        self._commit_file("a.txt", "host %s\n" % PLANTED)
+        self._commit_file("a.txt", "host redacted\n")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+
+    def test_generic_private_ip(self):
+        self._commit_file("a.txt", "addr %s\n" % PRIVATE_IP)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(" ip ", out)
+
+    def test_cidr_base_allowed_but_host_with_prefix_flagged(self):
+        base = ".".join(["10", "0", "0", "0"]) + "/8"
+        host = PRIVATE_IP + "/8"
+        self.assertEqual(leak_check.generic_findings("net %s\n" % base), [])
+        self.assertEqual([k for k, _ in leak_check.generic_findings("addr %s\n" % host)], ["ip"])
+
+    def test_generic_real_mac(self):
+        self._commit_file("a.txt", "mac %s\n" % REAL_MAC.upper().replace(":", "-"))
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("mac", out)
+
+    def test_generic_home_path(self):
+        self._commit_file("a.txt", "path %s/.config\n" % HOME_PATH)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("home-path", out)
+
+    def test_untracked_worktree_file(self):
+        self._commit_file("README.md", "ok\n")
+        with open(os.path.join(self.repo, "draft.txt"), "w") as fh:
+            fh.write(PLANTED)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("worktree", out)
+
+    def test_values_from_inventory_json_ignore_keys(self):
+        inv = os.path.join(self.tmp, "inventory.json")
+        with open(inv, "w") as fh:
+            fh.write('{"nodes": {"name": "%s", "kind": "node"}}' % PLANTED)
+        values = leak_check.load_literal_values([inv])
+        self.assertIn(PLANTED, values)
+        self.assertNotIn("name", values)
+        self.assertNotIn("node", values)
+
+
+if __name__ == "__main__":
+    unittest.main()
