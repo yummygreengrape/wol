@@ -170,8 +170,8 @@ def normalize_data(kind, data):
     if kind == "dev":
         _exact_keys(data, ("mac", "net"), ("check",))
         out = {"mac": normalize_mac(data["mac"]), "net": check_name(data["net"], "net")}
-        if "check" in data:
-            out["check"] = check_check(data["check"])
+        if "check" in data and check_check(data["check"]) != "":   # empty check == no check
+            out["check"] = data["check"]
         return out
     if kind == "node":
         _exact_keys(data, ("ssh", "net", "accept", "os"))
@@ -839,6 +839,155 @@ def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, no
 
 
 # ---------------------------------------------------------------------------
+# Editing as a table
+#
+# The inventory is shown as one line per entry in [net]/[dev]/[node]
+# sections; "-" means empty. Saving compares with the copy taken when the
+# editor opened, so only changed lines get a new change time, removed lines
+# become deletions, and changes that sync brought in meanwhile are kept.
+# The lock is taken only for the save, never while the editor is open.
+# ---------------------------------------------------------------------------
+
+TABLE_COLUMNS = {
+    "net": ("gateway_ip", "gateway_mac", "broadcast", "port"),
+    "dev": ("mac", "net", "check"),
+    "node": ("ssh", "net", "accept", "os"),
+}
+TABLE_HEADER = """# wol inventory. One entry per line, columns separated by spaces, "-" = empty.
+# Delete a line to delete that entry. Lines starting with # are ignored.
+"""
+
+
+def _cell(kind, col, value):
+    if col == "accept":
+        return "yes" if value else "no"
+    if value in ("", None):
+        return "-"
+    return str(value)
+
+
+def render_table(inv):
+    out = [TABLE_HEADER]
+    for kind in KINDS:
+        cols = TABLE_COLUMNS[kind]
+        rows = [[name] + [_cell(kind, c, data.get(c)) for c in cols] for name, data in live(inv, kind).items()]
+        head = ["# name"] + list(cols)
+        widths = [max(len(r[i]) for r in rows + [head]) for i in range(len(head))]
+        out.append("\n[%s]\n" % kind)
+        out.append("  ".join(h.ljust(w) for h, w in zip(head, widths)).rstrip() + "\n")
+        for r in rows:
+            out.append("  ".join(v.ljust(w) for v, w in zip(r, widths)).rstrip() + "\n")
+    return "".join(out)
+
+
+def parse_table(text):
+    """{(kind, name): data} from an edited table; InventoryError with line numbers."""
+    result, kind = {}, None
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            kind = line[1:-1].strip()
+            _need(kind in KINDS, "line %d: unknown section [%s]" % (no, kind))
+            continue
+        _need(kind is not None, "line %d: entry before any [net]/[dev]/[node] section" % no)
+        cells = line.split()
+        cols = TABLE_COLUMNS[kind]
+        _need(len(cells) == len(cols) + 1, "line %d: [%s] needs %d columns (name %s), got %d"
+              % (no, kind, len(cols) + 1, " ".join(cols), len(cells)))
+        name = cells[0]
+        data = {}
+        for col, val in zip(cols, cells[1:]):
+            if col == "accept":
+                _need(val in ("yes", "no"), "line %d: accept must be yes or no" % no)
+                data[col] = val == "yes"
+            elif col == "port":
+                if val != "-":
+                    _need(val.isdigit(), "line %d: port must be a number" % no)
+                    data[col] = int(val)
+            elif col == "check":
+                if val != "-":
+                    data[col] = val
+            elif col == "net" and kind == "node":
+                data[col] = "" if val == "-" else val
+            else:
+                data[col] = val
+        try:
+            check_name(name)
+            data = normalize_data(kind, data)
+        except InventoryError as exc:
+            raise InventoryError("line %d: %s" % (no, exc))
+        _need((kind, name) not in result, "line %d: %s %s appears twice" % (no, kind, name))
+        result[(kind, name)] = data
+    return result
+
+
+def table_changes(inv_at_open, edited):
+    """[(op, kind, name, data)] turning the opened copy into the edited table."""
+    before = {(k, n): d for k in KINDS for n, d in live(inv_at_open, k).items()}
+    changes = []
+    for key, data in sorted(edited.items()):
+        if before.get(key) != data:
+            changes.append(("set", key[0], key[1], data))
+    for key in sorted(set(before) - set(edited)):
+        changes.append(("delete", key[0], key[1], None))
+    return changes
+
+
+def save_edit(path, inv_at_open, text, by, now=None, lock_timeout=10.0):
+    """Validate the edited table, then apply only its changes to the current
+    file under the lock. Raises InventoryError (file untouched) on bad input."""
+    changes = table_changes(inv_at_open, parse_table(text))
+    if not changes:
+        return changes
+    with inventory_lock(path, timeout=lock_timeout):
+        current = load_inventory_file(path, now)
+        for op, kind, name, data in changes:
+            if op == "set":
+                current = set_entry(current, kind, name, data, by, now)
+            else:
+                current = delete_entry(current, kind, name, by, now)
+        save_inventory_file(path, current)
+    return changes
+
+
+def default_editor(env=None, platform=None):
+    env = os.environ if env is None else env
+    platform = platform or sys.platform
+    value = env.get("VISUAL") or env.get("EDITOR")
+    if value:
+        import shlex
+        return shlex.split(value, posix=not platform.startswith("win"))
+    return ["notepad"] if platform.startswith("win") else ["vi"]
+
+
+def edit_inventory(path, by, editor=None, run_editor=None, now=None, err=None):
+    """Open the table in an editor and save the changes. Returns (status, changes)."""
+    err = err or sys.stderr
+    editor = editor or default_editor()
+    run_editor = run_editor or (lambda argv: subprocess.run(argv).returncode)
+    inv_at_open = load_inventory_file(path, now)
+    text = render_table(inv_at_open)
+    fd, tmp = tempfile.mkstemp(prefix="wol-edit-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    rc = run_editor(list(editor) + [tmp])
+    with open(tmp, "r", encoding="utf-8") as fh:
+        edited = fh.read()
+    if rc != 0:
+        err.write("wol: editor exited with %s; nothing saved (your text: %s)\n" % (rc, tmp))
+        return EXIT_FAIL, []
+    try:
+        changes = save_edit(path, inv_at_open, edited, by, now)
+    except InventoryError as exc:
+        err.write("wol: %s\nnothing saved; your text is kept in %s\n" % (exc, tmp))
+        return EXIT_USAGE, []
+    os.unlink(tmp)
+    return EXIT_OK, changes
+
+
+# ---------------------------------------------------------------------------
 # Command line
 #
 #   wol <name>                 sync, wake, wait until the device answers its check
@@ -855,6 +1004,7 @@ WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>
        wol -l|--list
+       wol --edit
        wol serve            (run by the restricted wol key)"""
 
 
@@ -885,7 +1035,7 @@ def format_device_list(inv):
 
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
-         sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None):
+         sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -896,15 +1046,18 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     sleep_fn = sleep_fn or time.sleep
     clock = clock or time.monotonic
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
+    edit_fn = edit_fn or (lambda path, me: edit_inventory(path, me, err=stderr))
 
     if argv == ["serve"]:
         stdin = stdin or sys.stdin.buffer
         out = getattr(stdout, "buffer", stdout)
         return serve(env, stdin, out)
 
-    wait, listing, name = True, False, None
+    wait, listing, editing, name = True, False, False, None
     for arg in argv:
-        if arg in ("-n", "--no-wait"):
+        if arg == "--edit":
+            editing = True
+        elif arg in ("-n", "--no-wait"):
             wait = False
         elif arg in ("-l", "--list"):
             listing = True
@@ -919,6 +1072,23 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             return EXIT_USAGE
         else:
             name = arg
+    if editing:
+        if listing or name is not None or not wait:
+            stderr.write(USAGE + "\n")
+            return EXIT_USAGE
+        me = self_name()
+        if me is None:
+            stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
+            return EXIT_FAIL
+        _print_sync_problems(sync_fn(), stderr)
+        status, changes = edit_fn(inventory_path(), me)
+        for op, kind, nm, _ in changes:
+            stdout.write("%s %s %s\n" % (op, kind, nm))
+        if status == EXIT_OK and changes:
+            _print_sync_problems(sync_fn(), stderr)
+        elif status == EXIT_OK:
+            stdout.write("no changes\n")
+        return status
     if listing == (name is not None):
         stderr.write(USAGE + "\n")
         return EXIT_USAGE

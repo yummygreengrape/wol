@@ -1,0 +1,140 @@
+"""QA-7: editing — table round trip, only changed lines get a new change time,
+removed lines become deletions, changes synced in meanwhile survive, a bad
+table is rejected and the file stays byte-for-byte; no lock while editing."""
+
+import io
+import os
+import shutil
+import tempfile
+import unittest
+
+from helpers import NET_HOME, DEV_PC, NODE_MINI, NODE_LAPTOP, NOW, entry, inventory, wol
+
+
+def base_inventory():
+    return wol.validate_inventory(inventory(
+        entry("net", "home", NET_HOME, ts=NOW - 5000),
+        entry("net", "office", dict(NET_HOME, gateway_ip="198.51.100.1", broadcast="198.51.100.255", port=7), ts=NOW - 5000),
+        entry("dev", "pc", DEV_PC, ts=NOW - 5000),
+        entry("dev", "nas", {"mac": "00:00:5e:00:53:20", "net": "home"}, ts=NOW - 5000),
+        entry("node", "mini", NODE_MINI, ts=NOW - 5000),
+        entry("node", "laptop", NODE_LAPTOP, ts=NOW - 5000)), NOW)
+
+
+class EditTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "inventory.json")
+        wol.save_inventory_file(self.path, base_inventory())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def read_bytes(self):
+        with open(self.path, "rb") as fh:
+            return fh.read()
+
+    def test_round_trip_without_changes(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        text = wol.render_table(inv)
+        self.assertEqual(wol.table_changes(inv, wol.parse_table(text)), [])
+        self.assertIn("[dev]", text)
+        self.assertIn("nas", text)
+
+    def test_only_changed_line_gets_new_time(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        text = wol.render_table(inv).replace("192.0.2.255", "192.0.2.127", 1)
+        changes = wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+        self.assertEqual([(c[0], c[1], c[2]) for c in changes], [("set", "net", "home")])
+        after = wol.load_inventory_file(self.path, NOW)["entries"]
+        self.assertEqual(after["net/home"]["ts"], NOW)
+        self.assertEqual(after["net/home"]["by"], "laptop")
+        for key in ("net/office", "dev/pc", "dev/nas", "node/mini"):
+            self.assertEqual(after[key]["ts"], NOW - 5000, key)
+
+    def test_removed_line_becomes_deletion(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        text = "\n".join(l for l in wol.render_table(inv).splitlines() if not l.startswith("nas "))
+        wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+        e = wol.load_inventory_file(self.path, NOW)["entries"]["dev/nas"]
+        self.assertTrue(e["deleted"])
+        self.assertEqual(e["ts"], NOW)
+
+    def test_added_line(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        text = wol.render_table(inv).replace("[node]", "tv  00:00:5e:00:53:30  home  -\n\n[node]")
+        wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+        self.assertEqual(wol.live(wol.load_inventory_file(self.path, NOW), "dev")["tv"],
+                         {"mac": "00:00:5e:00:53:30", "net": "home"})
+
+    def test_changes_synced_in_while_editing_survive(self):
+        inv_at_open = wol.load_inventory_file(self.path, NOW)
+        text = wol.render_table(inv_at_open).replace("192.0.2.255", "192.0.2.127", 1)
+        # meanwhile a sync merges another node's change to a different entry
+        other = wol.validate_inventory(inventory(entry("dev", "pc", dict(DEV_PC, check=""), ts=NOW - 10, by="mini")), NOW)
+        wol.save_inventory_file(self.path, wol.merge(wol.load_inventory_file(self.path, NOW), other))
+        wol.save_edit(self.path, inv_at_open, text, by="laptop", now=NOW)
+        after = wol.load_inventory_file(self.path, NOW)["entries"]
+        self.assertEqual(after["dev/pc"]["by"], "mini")               # not reverted by the stale editor copy
+        self.assertEqual(after["net/home"]["data"]["broadcast"], "192.0.2.127")
+
+    def test_bad_tables_are_rejected_and_file_untouched(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        good = wol.render_table(inv)
+        before = self.read_bytes()
+        bad_tables = [
+            good.replace("00:00:5e:00:53:10", "not-a-mac"),
+            good.replace("[dev]", "[printer]"),
+            good + "pc  00:00:5e:00:53:10  home  -\n",                      # duplicate in [node]? wrong column count
+            good.replace("user@192.0.2.3", "-oProxyCommand=x"),
+            good.replace("mini ", "mi;ni ", 1),
+            "orphan 1 2 3\n" + good,
+            good.replace(" yes ", " maybe ", 1),
+        ]
+        for text in bad_tables:
+            with self.subTest(text=text[-60:]):
+                with self.assertRaises(wol.InventoryError) as cm:
+                    wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+                self.assertIn("line", str(cm.exception))
+                self.assertEqual(self.read_bytes(), before)
+
+    def test_no_lock_is_held_while_the_editor_runs(self):
+        seen = {}
+
+        def editor(argv):
+            lock = self.path + ".lock"
+            seen["locked"] = os.path.exists(lock)
+            with wol.inventory_lock(self.path, timeout=0.2):      # another wol can still sync
+                pass
+            with open(argv[-1], "a", encoding="utf-8") as fh:
+                fh.write("")
+            return 0
+        status, changes = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=editor, now=NOW, err=io.StringIO())
+        self.assertEqual((status, changes, seen["locked"]), (wol.EXIT_OK, [], False))
+
+    def test_editor_failure_or_bad_text_saves_nothing_and_keeps_text(self):
+        before = self.read_bytes()
+        err = io.StringIO()
+
+        def bad_editor(argv):
+            with open(argv[-1], "w", encoding="utf-8") as fh:
+                fh.write("[dev]\npc not-a-mac home -\n")
+            return 0
+        status, _ = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=bad_editor, now=NOW, err=err)
+        self.assertEqual(status, wol.EXIT_USAGE)
+        self.assertEqual(self.read_bytes(), before)
+        kept = err.getvalue().split("kept in ")[-1].strip()
+        self.assertTrue(os.path.exists(kept))
+        os.unlink(kept)
+        status, _ = wol.edit_inventory(self.path, "laptop", editor=["fake"], run_editor=lambda argv: 1, now=NOW, err=io.StringIO())
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(self.read_bytes(), before)
+
+    def test_default_editor(self):
+        self.assertEqual(wol.default_editor({"EDITOR": "code -w"}, "darwin"), ["code", "-w"])
+        self.assertEqual(wol.default_editor({}, "darwin"), ["vi"])
+        self.assertEqual(wol.default_editor({}, "win32"), ["notepad"])
+
+
+if __name__ == "__main__":
+    unittest.main()
