@@ -714,19 +714,79 @@ def ssh_argv(dest, request, key=None, ssh_program="ssh"):
             "--", dest, request]
 
 
+def overlapped_pipe(child_reads):
+    """Windows: (our fd, child fd) of a named pipe whose child end is opened
+    for overlapped I/O (our end is an ordinary synchronous handle). Only this
+    process can take the child end: one instance, a random name, and opening
+    it here right after creating it (if anyone else got it first, the open
+    fails and nothing is sent)."""
+    import _winapi
+    import msvcrt
+    name = r"\\.\pipe\wol-%d-%s" % (os.getpid(), os.urandom(8).hex())
+    access = 0x2 if child_reads else 0x1                  # PIPE_ACCESS_OUTBOUND / PIPE_ACCESS_INBOUND
+    ours = _winapi.CreateNamedPipe(name, access | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE, _winapi.PIPE_WAIT,
+                                   1, 65536, 65536, 0, _winapi.NULL)
+    try:
+        child = _winapi.CreateFile(name, _winapi.GENERIC_READ if child_reads else _winapi.GENERIC_WRITE, 0,
+                                   _winapi.NULL, _winapi.OPEN_EXISTING, _winapi.FILE_FLAG_OVERLAPPED, _winapi.NULL)
+    except OSError:
+        _winapi.CloseHandle(ours)
+        raise
+    return (msvcrt.open_osfhandle(ours, os.O_WRONLY if child_reads else os.O_RDONLY),
+            msvcrt.open_osfhandle(child, os.O_RDONLY if child_reads else os.O_WRONLY))
+
+
 def run_captured(argv, data=None, timeout=None, platform=None):
-    """subprocess.run with stdout and stderr captured. On Windows stdout goes
-    through a temporary file: OpenSSH for Windows (9.5, measured) does not exit
-    after the remote command has ended while its stdout is a pipe."""
+    """subprocess.run with data on stdin and stdout and stderr captured.
+
+    On Windows the child's three standard handles are named pipes opened for
+    overlapped I/O (overlapped_pipe): OpenSSH for Windows reads and writes
+    them with ReadFileEx/WriteFileEx, which need such handles. Given the
+    anonymous pipes subprocess makes, ssh (9.5 and 10.0, measured) never sent
+    a body that was already waiting and did not exit after the remote command
+    had ended while its stdout was a pipe."""
     platform = platform or sys.platform
     if not platform.startswith("win"):
         return subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-    import tempfile
-    with tempfile.TemporaryFile() as out:
-        proc = subprocess.run(argv, input=data, stdout=out, stderr=subprocess.PIPE, timeout=timeout)
-        out.seek(0)
-        proc.stdout = out.read()
-    return proc
+    import threading
+    fds = []
+    try:
+        for child_reads in (True, False, False):
+            fds.append(overlapped_pipe(child_reads))
+        (w_in, c_in), (r_out, c_out), (r_err, c_err) = fds
+        proc = subprocess.Popen(argv, stdin=c_in, stdout=c_out, stderr=c_err)
+    except BaseException:
+        for pair in fds:
+            for fd in pair:
+                os.close(fd)
+        raise
+    for fd in (c_in, c_out, c_err):
+        os.close(fd)                                    # the child has its own copies
+    got = {r_out: [], r_err: []}
+
+    def drain(fd):
+        with open(fd, "rb", buffering=0) as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                got[fd].append(chunk)
+
+    def feed():
+        with open(w_in, "wb", buffering=0) as fh:
+            try:
+                fh.write(data or b"")
+            except OSError:
+                pass                                    # the child exited without reading; its status says why
+    threads = [threading.Thread(target=f, args=a, daemon=True) for f, a in ((drain, (r_out,)), (drain, (r_err,)), (feed, ()))]
+    for t in threads:
+        t.start()
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    for t in threads:
+        t.join(5)
+    return subprocess.CompletedProcess(argv, proc.returncode, b"".join(got[r_out]), b"".join(got[r_err]))
 
 
 def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout=None):

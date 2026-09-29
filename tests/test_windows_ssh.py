@@ -1,8 +1,11 @@
-"""DEV-10 (measured on the desktop): OpenSSH for Windows 9.5 does not exit
-after the remote command has ended while its stdout is a pipe; with stdout in
-a file it exits at once (stderr may stay a pipe). Every ssh that talks to
-another node therefore captures stdout through a temporary file on Windows
-(run_captured)."""
+"""DEV-10 (measured on the desktop): OpenSSH for Windows (9.5 inbox and 10.0)
+reads and writes its standard handles with ReadFileEx/WriteFileEx, which need
+handles opened for overlapped I/O. Given the anonymous pipes subprocess makes
+(not overlapped), ssh never sent a body that was already waiting (a push timed
+out) and did not exit after the remote command had ended while its stdout was
+a pipe. On Windows run_captured therefore gives the child named pipes whose
+child ends are opened for overlapped I/O (overlapped_pipe). These tests check
+the plumbing with ordinary pipes on any OS, and the real pipes on Windows."""
 
 import io
 import os
@@ -16,12 +19,20 @@ from unittest import mock
 
 from helpers import NODE_MINI, NOW, entry, inventory, wol
 
-# Behaves like the measured Windows ssh: never exits while stdout is a pipe.
-FAKE_SSH = ("import os, stat, sys, time\n"
-            "if stat.S_ISFIFO(os.fstat(1).st_mode):\n"
-            "    time.sleep(60)\n"
-            "data = sys.stdin.buffer.read()\n"
-            "sys.stdout.write('OK got %d\\n' % len(data)); sys.stderr.write('note\\n')\n")
+# Writes a lot to stderr before it reads stdin, then echoes the size of stdin
+# and writes a lot to stdout: a runner that does not drain both outputs while
+# it feeds stdin deadlocks here.
+CHILD = ("import sys\n"
+         "n = int(sys.argv[1])\n"
+         "sys.stderr.buffer.write(b'e' * n); sys.stderr.flush()\n"
+         "data = sys.stdin.buffer.read()\n"
+         "sys.stdout.buffer.write(b'%d\\n' % len(data) + b'o' * n)\n")
+
+
+def posix_pipe(child_reads):
+    """Stand-in for overlapped_pipe off Windows: (our fd, child fd)."""
+    r, w = os.pipe()
+    return (w, r) if child_reads else (r, w)
 
 
 class Proc:
@@ -29,19 +40,74 @@ class Proc:
         self.returncode, self.stdout, self.stderr = rc, out, err
 
 
-class RunCapturedTest(unittest.TestCase):
-    def test_windows_capture_does_not_leave_stdout_a_pipe(self):
-        started = time.time()
-        proc = wol.run_captured([sys.executable, "-c", FAKE_SSH], b"abc", timeout=20, platform="win32")
-        self.assertLess(time.time() - started, 15)
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"OK got 3\n")
-        self.assertEqual(proc.stderr, b"note\n")
+class RunCapturedWindowsPathTest(unittest.TestCase):
+    def setUp(self):
+        self.made = []
 
-    def test_the_fake_really_hangs_on_a_pipe(self):
-        """Keeps the test above honest: with a pipe the fake does not finish."""
-        with self.assertRaises(subprocess.TimeoutExpired):
-            wol.run_captured([sys.executable, "-c", FAKE_SSH], b"", timeout=1, platform="darwin")
+        def recording_pipe(child_reads):
+            self.made.append(child_reads)
+            return posix_pipe(child_reads)
+        self.patch = mock.patch.object(wol, "overlapped_pipe", recording_pipe)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+
+    def test_all_three_handles_come_from_the_overlapped_pipe(self):
+        proc = wol.run_captured([sys.executable, "-c", CHILD, "5"], b"abc", timeout=20, platform="win32")
+        self.assertEqual(self.made, [True, False, False])                  # stdin, stdout, stderr
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"3\nooooo", b"eeeee"))
+
+    def test_without_a_body_stdin_is_still_the_overlapped_pipe(self):
+        proc = wol.run_captured([sys.executable, "-c", CHILD, "0"], None, timeout=20, platform="win32")
+        self.assertEqual(self.made, [True, False, False])
+        self.assertEqual(proc.stdout, b"0\n")
+
+    def test_large_body_and_outputs_do_not_deadlock(self):
+        body = b"x" * 300000
+        started = time.time()
+        proc = wol.run_captured([sys.executable, "-c", CHILD, "300000"], body, timeout=20, platform="win32")
+        self.assertLess(time.time() - started, 15)
+        self.assertEqual(proc.stdout, b"300000\n" + b"o" * 300000)
+        self.assertEqual(len(proc.stderr), 300000)
+
+    def test_timeout_kills_the_child_and_raises(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            marker = os.path.join(tmp, "still-running")
+            child = "import time; time.sleep(3); open(%r, 'w').close()" % marker
+            started = time.time()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                wol.run_captured([sys.executable, "-c", child], b"x", timeout=1, platform="win32")
+            self.assertLess(time.time() - started, 10)
+            time.sleep(4)
+            self.assertFalse(os.path.exists(marker), "the child was left running")
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_a_child_that_never_reads_its_body_is_not_an_error(self):
+        import threading
+        seen = []
+        with mock.patch.object(threading, "excepthook", lambda args: seen.append(args.exc_type)):
+            proc = wol.run_captured([sys.executable, "-c", "import sys; sys.exit(7)"], b"x" * 1000000, timeout=20,
+                                    platform="win32")
+        self.assertEqual(proc.returncode, 7)
+        self.assertEqual(seen, [])                                         # no traceback from the feeding thread
+
+    def test_off_windows_it_is_plain_subprocess_run(self):
+        proc = wol.run_captured([sys.executable, "-c", CHILD, "2"], b"ab", timeout=20, platform="darwin")
+        self.assertEqual(self.made, [])
+        self.assertEqual(proc.stdout, b"2\noo")
+
+
+@unittest.skipUnless(sys.platform.startswith("win"), "real named pipes need Windows")
+class RealOverlappedPipeTest(unittest.TestCase):
+    def test_a_child_reads_and_writes_through_the_real_pipes(self):
+        body = b"x" * 200000
+        proc = wol.run_captured([sys.executable, "-c", CHILD, "200000"], body, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(proc.stdout, b"200000\n" + b"o" * 200000)
+        self.assertEqual(len(proc.stderr), 200000)
 
 
 class RemoteSshUsesRunCapturedTest(unittest.TestCase):
