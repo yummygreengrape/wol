@@ -10,7 +10,33 @@ Wake a powered-off machine from anywhere.
 Why broadcast instead of the device IP: a unicast packet needs the sender (or router) to still have an ARP entry for the device.
 A powered-off NIC does not answer ARP, so port-forwarded or unicast WoL stops working once that entry expires.
 
-Status: work in progress. Requires Python 3.9+ (standard library only) and OpenSSH.
+Requires Python 3.9+ (standard library only) and OpenSSH on every node (macOS, Windows, Linux).
+
+## Use
+
+```
+wol <name>              wake a device and wait until it answers (-n: do not wait)
+wol --list              devices that can be woken
+wol --status [<name>]   up / down / no check, without sending anything
+wol --nodes             nodes and what this run's sync did with each
+wol --edit              edit networks, devices and nodes as a table
+```
+
+Every run first syncs the list with the nodes it can reach. A device is woken directly when this node is on the
+device's network (the gateway's MAC matches the recorded one), otherwise through a node on that network.
+
+## Set up a node
+
+```
+wol --install-to <ssh destination> --os macos|windows|linux    copy the program there over your normal ssh
+wol --keygen                                                   on each node: its own wol key
+wol --authorize-key <public key>                               on the receiving node: prints the authorized_keys line
+wol --trust <node>                                             first contact: records and shows the host key
+```
+
+The authorized_keys line limits the key to `wol serve` (`restrict,command=...`). It contains the absolute path of that
+node's Python: after moving or upgrading Python, run `wol --authorize-key` again and replace the line. Give the node
+a name in `~/.config/wol/node` and add it under `[node]` with `wol --edit`.
 
 ## Development
 

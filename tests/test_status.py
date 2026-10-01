@@ -123,6 +123,12 @@ class NodesTest(_Base):
         self.assertRegex(out, r"win\s+home\s+accept\s+windows\s+pushed")
         self.assertEqual(self.events, ["sync"])                            # nothing but the one sync
 
+    def test_a_node_missing_from_the_sync_report_is_not_synced(self):
+        self.report = [("local", "merge skipped: another wol process holds the inventory lock")]
+        _, out, _ = self.run_cli("--nodes")
+        self.assertRegex(out, r"mini\s+home\s+accept\s+macos\s+not synced")
+        self.assertRegex(out, r"win\s+home\s+accept\s+windows\s+not synced")
+
     def test_a_refusal_is_a_failure_with_its_reason(self):
         self.report = [("mini", "version wol/2 on the other side; update this node"), ("win", "pushed")]
         _, out, _ = self.run_cli("--nodes")
@@ -204,6 +210,21 @@ class ResyncAfterWakeTest(_Base):
         status, out, _ = self.run_cli("win")
         self.assertIn("already up", out)
         self.assertEqual(self.events.count("sync"), 1)
+
+    def test_a_failing_second_sync_does_not_change_the_result(self):
+        calls = {"n": 0}
+
+        def sync_fn():
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise wol.InventoryError("local inventory broke meanwhile")
+            return [("win", "in sync")]
+        self.sync_fn = sync_fn
+        status, out, err = self.run_cli("win")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("win is up", out)
+        self.assertIn("sync after waking win", err)
+        self.assertNotIn("Traceback", err)
 
     def test_problems_of_the_second_sync_are_reported(self):
         calls = {"n": 0}

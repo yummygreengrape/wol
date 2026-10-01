@@ -162,10 +162,6 @@ class SshArgvTest(unittest.TestCase):
         self.assertEqual((status, "cannot run ssh" in err), (255, True))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RouteReviewFindingsTest(unittest.TestCase):
     """DEV-4 review 1: ssh never reads user/system config, never forwards,
     never falls back to default keys; remote text is sanitized; a device
@@ -204,3 +200,7 @@ class RouteReviewFindingsTest(unittest.TestCase):
         status, log = wol.wake_device("pc", inv, "laptop", outside, SendRecorder(), transport)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(transport.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

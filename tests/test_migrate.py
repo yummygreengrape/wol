@@ -74,7 +74,10 @@ class ImportCliTest(unittest.TestCase):
         for name, text in (("hosts", HOSTS), ("relay", RELAY), ("node", "laptop\n")):
             with open(os.path.join(self.tmp, name), "w") as fh:
                 fh.write(text)
-        self.before = {n: open(os.path.join(self.tmp, n), "rb").read() for n in ("hosts", "relay")}
+        self.before = {}
+        for name in ("hosts", "relay"):
+            with open(os.path.join(self.tmp, name), "rb") as fh:
+                self.before[name] = fh.read()
 
     def tearDown(self):
         self.env.stop()

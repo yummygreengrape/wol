@@ -92,10 +92,6 @@ class HostileInventoryTest(unittest.TestCase):
         wol.validate_inventory(ok, NOW)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TrailingNewlineAndStrictnessTest(unittest.TestCase):
     """DEV-2 review findings: `$` in Python re also matches before a final newline."""
 
@@ -208,3 +204,7 @@ class InventoryLockTest(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
         self.assertEqual(set(wol.load_inventory_file(self.path, NOW)["entries"]), {"net/home", "dev/pc"})
+
+
+if __name__ == "__main__":
+    unittest.main()

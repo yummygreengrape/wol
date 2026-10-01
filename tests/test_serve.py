@@ -131,10 +131,6 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(wol.parse_request(wol.format_request("pull")), ("pull", None))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ServeReviewFindingsTest(unittest.TestCase):
     """DEV-4 review 1: real-process push timeout, version-first parsing,
     lock contention and local I/O errors keep the OK/ERR contract."""
@@ -220,3 +216,7 @@ class ServeReviewFindingsTest(unittest.TestCase):
             os.chmod(ro, 0o700)
         self.assertEqual(status, wol.EXIT_FAIL, out)
         self.assertTrue(out.startswith("ERR local-io"), out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1378,12 +1378,18 @@ def serve_inventory_path():
 # Command line
 #
 #   wol <name>                 sync, wake, wait until the device answers its check
+#                              (a woken device that is also a node gets one more sync)
 #   wol -n|--no-wait <name>    sync, wake, do not wait
-#   wol -l|--list              sync, list devices
+#   wol -l|--list              sync, list the devices that can be woken
+#   wol --status [<name>]      sync, say up / down / no check; sends nothing
+#   wol --nodes                sync, list the nodes with this run's sync result
+#   wol --edit                 sync, edit the list as a table, sync again
+#   wol --import-legacy, --install-to, --keygen, --authorize-key, --trust   setup (no sync)
 #   wol serve                  what the restricted key runs (no sync)
 #
-# Exit status: 0 ok, 1 waited without an answer, 2 usage/name/format error,
-# 3 configuration/send/relay failure, 4 version mismatch.
+# Exit status: 0 ok, 1 waited without an answer (--status: down), 2 usage/name/format
+# error, 3 configuration/send/relay failure (--status: no check). 4 (version
+# mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
 VERSION = "0.1.0"
@@ -1687,8 +1693,9 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
 
     devs = live(inv, "dev")
     if status and name is None:                   # every device; the exit code says only that the list was read
+        width = max([len(n) for n in devs] or [0])
         for dev_name, dev in sorted(devs.items()):
-            stdout.write(format_status(dev_name, dev.get("check", ""), check_fn)[0])
+            stdout.write(format_status(dev_name.ljust(width), dev.get("check", ""), check_fn)[0])
         return EXIT_OK
     if name not in devs:
         _not_found(name, report, stderr)
