@@ -10,7 +10,7 @@ Wake a powered-off machine from anywhere.
 Why broadcast instead of the device IP: a unicast packet needs the sender (or router) to still have an ARP entry for the device.
 A powered-off NIC does not answer ARP, so port-forwarded or unicast WoL stops working once that entry expires.
 
-Requires Python 3.9+ (standard library only) and OpenSSH on every node (macOS, Windows, Linux).
+Requires Python 3.9+ (standard library only) and OpenSSH on every node. Used on macOS and Windows; Linux is supported in the code but has not been run on a real node.
 
 ## Use
 
@@ -34,7 +34,8 @@ wol --authorize-key <public key>                               on the receiving 
 wol --trust <node>                                             first contact: records and shows the host key
 ```
 
-The authorized_keys line limits the key to `wol serve` (`restrict,command=...`). It contains the absolute path of that
+The wol key has no passphrase (nodes sync without a person present); what protects it is the authorized_keys line,
+which limits the key to `wol serve` (`restrict,command=...`). It contains the absolute path of that
 node's Python: after moving or upgrading Python, run `wol --authorize-key` again and replace the line. Give the node
 a name in `~/.config/wol/node` and add it under `[node]` with `wol --edit`.
 
