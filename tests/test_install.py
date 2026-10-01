@@ -3,6 +3,7 @@ wol key), puts the program at a fixed path and a launcher under the chosen
 name (wol / wol-next), and reports failures."""
 
 import io
+import os
 import unittest
 
 from helpers import wol
@@ -111,6 +112,7 @@ class InstallReviewFindingsTest(unittest.TestCase):
         win = wol.install_steps("User@192.0.2.10", "windows", "wol", source="/s")[2][2][-1]
         self.assertIn("share\\wol\\wol.py", win)
 
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
     def test_existing_launcher_check_really_works_in_sh(self):
         import os, subprocess, tempfile, shutil
         home = tempfile.mkdtemp()

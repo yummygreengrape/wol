@@ -25,6 +25,7 @@ DOC_MAC = "00:00:5e:00:53:01"
 DOC_IP = "192.0.2.10"
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
 class LeakCheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="leaktest-")

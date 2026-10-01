@@ -206,6 +206,8 @@ class ServeReviewFindingsTest(unittest.TestCase):
         self.assertEqual(status, wol.EXIT_FAIL, out)
         self.assertTrue(out.startswith("ERR local-io"), out)
         self.assertNotIn("Traceback", out)
+        if os.name != "posix":                 # chmod cannot make a directory read-only on Windows
+            return
         ro = os.path.join(self.tmp, "ro")
         os.mkdir(ro)
         ro_path = os.path.join(ro, "inventory.json")

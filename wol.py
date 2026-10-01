@@ -716,15 +716,16 @@ def ssh_argv(dest, request, key=None, ssh_program="ssh"):
 
 def overlapped_pipe(child_reads):
     """Windows: (our fd, child fd) of a named pipe whose child end is opened
-    for overlapped I/O (our end is an ordinary synchronous handle). Only this
-    process can take the child end: one instance, a random name, and opening
-    it here right after creating it (if anyone else got it first, the open
-    fails and nothing is sent)."""
+    for overlapped I/O (our end is an ordinary synchronous handle). The pipe
+    has one instance, a random name, refuses remote clients, and its child end
+    is opened here right after it is created: if anyone else connected first,
+    that open fails and nothing is sent."""
     import _winapi
     import msvcrt
     name = r"\\.\pipe\wol-%d-%s" % (os.getpid(), os.urandom(8).hex())
     access = 0x2 if child_reads else 0x1                  # PIPE_ACCESS_OUTBOUND / PIPE_ACCESS_INBOUND
-    ours = _winapi.CreateNamedPipe(name, access | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE, _winapi.PIPE_WAIT,
+    ours = _winapi.CreateNamedPipe(name, access | _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   _winapi.PIPE_WAIT | 0x8,             # PIPE_REJECT_REMOTE_CLIENTS
                                    1, 65536, 65536, 0, _winapi.NULL)
     try:
         child = _winapi.CreateFile(name, _winapi.GENERIC_READ if child_reads else _winapi.GENERIC_WRITE, 0,
@@ -744,7 +745,8 @@ def run_captured(argv, data=None, timeout=None, platform=None):
     them with ReadFileEx/WriteFileEx, which need such handles. Given the
     anonymous pipes subprocess makes, ssh (9.5 and 10.0, measured) never sent
     a body that was already waiting and did not exit after the remote command
-    had ended while its stdout was a pipe."""
+    had ended while its stdout was a pipe. Without data the child's stdin is
+    at end of file there; elsewhere it is this process's stdin (subprocess)."""
     platform = platform or sys.platform
     if not platform.startswith("win"):
         return subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)

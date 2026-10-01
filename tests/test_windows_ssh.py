@@ -100,8 +100,90 @@ class RunCapturedWindowsPathTest(unittest.TestCase):
         self.assertEqual(proc.stdout, b"2\noo")
 
 
+class OverlappedPipeArgumentsTest(unittest.TestCase):
+    """The point of the fix: the child end is opened with FILE_FLAG_OVERLAPPED,
+    our end is not; one instance, first instance only, local clients only.
+    Checked with stand-ins for _winapi and msvcrt, so it runs on any OS."""
+
+    def make(self, child_reads):
+        calls = {}
+
+        class FakeWinapi:
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED = 0x00080000, 0x40000000
+            PIPE_WAIT, GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING, NULL = 0, 0x80000000, 0x40000000, 3, 0
+
+            @staticmethod
+            def CreateNamedPipe(name, open_mode, pipe_mode, max_instances, out_size, in_size, timeout, sa):
+                calls["pipe"] = dict(name=name, open_mode=open_mode, pipe_mode=pipe_mode, max_instances=max_instances)
+                return 101
+
+            @staticmethod
+            def CreateFile(name, access, share, sa, disposition, flags, template):
+                calls["file"] = dict(name=name, access=access, share=share, disposition=disposition, flags=flags)
+                return 202
+
+            @staticmethod
+            def CloseHandle(handle):
+                calls.setdefault("closed", []).append(handle)
+
+        class FakeMsvcrt:
+            @staticmethod
+            def open_osfhandle(handle, flags):
+                calls.setdefault("fds", []).append((handle, flags))
+                return handle + 1000
+
+        with mock.patch.dict(sys.modules, {"_winapi": FakeWinapi, "msvcrt": FakeMsvcrt}):
+            fds = wol.overlapped_pipe(child_reads)
+        return fds, calls, FakeWinapi
+
+    def test_child_end_is_overlapped_and_ours_is_not(self):
+        for child_reads in (True, False):
+            fds, calls, w = self.make(child_reads)
+            self.assertEqual(fds, (1101, 1202))                            # (ours, child)
+            self.assertEqual(calls["file"]["flags"], w.FILE_FLAG_OVERLAPPED)
+            self.assertFalse(calls["pipe"]["open_mode"] & w.FILE_FLAG_OVERLAPPED)
+            self.assertTrue(calls["pipe"]["open_mode"] & w.FILE_FLAG_FIRST_PIPE_INSTANCE)
+            self.assertEqual(calls["pipe"]["max_instances"], 1)
+            self.assertTrue(calls["pipe"]["pipe_mode"] & 0x8)              # PIPE_REJECT_REMOTE_CLIENTS
+            self.assertEqual(calls["file"]["share"], 0)
+            self.assertEqual(calls["file"]["name"], calls["pipe"]["name"])
+            self.assertRegex(calls["pipe"]["name"], r"^\\\\\.\\pipe\\wol-[0-9]+-[0-9a-f]{16}$")
+
+    def test_direction(self):
+        _, calls, w = self.make(True)                                      # the child reads: we write
+        self.assertEqual(calls["pipe"]["open_mode"] & 0x3, 0x2)            # PIPE_ACCESS_OUTBOUND
+        self.assertEqual(calls["file"]["access"], w.GENERIC_READ)
+        self.assertEqual(calls["fds"], [(101, os.O_WRONLY), (202, os.O_RDONLY)])
+        _, calls, w = self.make(False)                                     # the child writes: we read
+        self.assertEqual(calls["pipe"]["open_mode"] & 0x3, 0x1)            # PIPE_ACCESS_INBOUND
+        self.assertEqual(calls["file"]["access"], w.GENERIC_WRITE)
+        self.assertEqual(calls["fds"], [(101, os.O_RDONLY), (202, os.O_WRONLY)])
+
+    def test_our_end_is_closed_when_the_child_end_cannot_be_opened(self):
+        class Failing:
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED = 0x00080000, 0x40000000
+            PIPE_WAIT, GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING, NULL = 0, 0x80000000, 0x40000000, 3, 0
+            closed = []
+            CreateNamedPipe = staticmethod(lambda *a: 101)
+            CloseHandle = staticmethod(lambda h: Failing.closed.append(h))
+
+            @staticmethod
+            def CreateFile(*a):
+                raise OSError("someone else took the pipe")
+        with mock.patch.dict(sys.modules, {"_winapi": Failing, "msvcrt": mock.Mock()}):
+            with self.assertRaises(OSError):
+                wol.overlapped_pipe(True)
+        self.assertEqual(Failing.closed, [101])
+
+
 @unittest.skipUnless(sys.platform.startswith("win"), "real named pipes need Windows")
 class RealOverlappedPipeTest(unittest.TestCase):
+    def test_timeout_with_the_real_pipes(self):
+        started = time.time()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            wol.run_captured([sys.executable, "-c", "import time; time.sleep(60)"], b"x" * 200000, timeout=1)
+        self.assertLess(time.time() - started, 10)
+
     def test_a_child_reads_and_writes_through_the_real_pipes(self):
         body = b"x" * 200000
         proc = wol.run_captured([sys.executable, "-c", CHILD, "200000"], body, timeout=30)
