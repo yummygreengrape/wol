@@ -1389,6 +1389,8 @@ WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>
        wol -l|--list
+       wol --status [<name>]
+       wol --nodes
        wol --edit
        wol --import-legacy --net NAME --gateway IP --gateway-mac MAC [--hosts F] [--relay F] [--relay-os OS]
        wol --install-to DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
@@ -1408,10 +1410,50 @@ def check_up(check, timeout=3.0):
         return False
 
 
+SYNC_OK = ("in sync", "pushed")
+
+
 def _print_sync_problems(report, err):
-    problems = [(n, m) for n, m in report if m not in ("in sync", "pushed")]
+    problems = [(n, m) for n, m in report if m not in SYNC_OK]
     if problems:
-        err.write("sync: %s\n" % "; ".join("%s: %s" % (n, m) for n, m in problems))
+        err.write("sync: %s\n" % "; ".join("%s: %s" % (n, _clean(m)) for n, m in problems))
+
+
+def _not_found(name, report, err):
+    """The device is not in the list; say so, and whether the list may be stale."""
+    failed = [n for n, m in report if m not in SYNC_OK]
+    hint = "; the list may be out of date (sync failed: %s)" % ", ".join(failed) if failed else ""
+    err.write("wol: '%s' is not in the inventory (wol --list)%s\n" % (name, hint))
+
+
+def _table(rows):
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]
+    return "".join("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[-1] + "\n" for r in rows)
+
+
+def format_node_list(inv, report, me):
+    """wol --nodes: each node and what this run's sync did with it."""
+    results = dict(report)
+    rows = []
+    for name, d in sorted(live(inv, "node").items()):
+        if name == me:
+            result = "(this node)"
+        elif not d["accept"]:
+            result = "not accepting"
+        elif name not in results:
+            result = "not synced"
+        elif results[name] in SYNC_OK:
+            result = results[name]
+        else:
+            result = "failed: " + results[name]
+        rows.append((name, d["net"] or "-", "accept" if d["accept"] else "-", d["os"], _clean(result)))
+    return _table(rows) if rows else "(no nodes)\n"
+
+
+def format_status(name, check, check_fn):
+    """(line, state) for wol --status; state is up, down or no check."""
+    state = "no check" if not check else "up" if check_fn(check) else "down"
+    return "%s  %s\n" % (name, state), state
 
 
 def format_device_list(inv):
@@ -1557,9 +1599,14 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         return admin_main(argv, stdout, stderr)
 
     wait, listing, editing, name = True, False, False, None
+    status, nodes = False, False
     for arg in argv:
         if arg == "--edit":
             editing = True
+        elif arg == "--status":
+            status = True
+        elif arg == "--nodes":
+            nodes = True
         elif arg in ("-n", "--no-wait"):
             wait = False
         elif arg in ("-l", "--list"):
@@ -1575,6 +1622,9 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             return EXIT_USAGE
         else:
             name = arg
+    if (status or nodes) and (editing or listing or not wait or (nodes and (status or name is not None))):
+        stderr.write(USAGE + "\n")
+        return EXIT_USAGE
     if editing:
         if listing or name is not None or not wait:
             stderr.write(USAGE + "\n")
@@ -1599,7 +1649,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         elif status == EXIT_OK:
             stdout.write("no changes\n")
         return status
-    if not listing and name is None:
+    if not listing and name is None and not (status or nodes):
         stderr.write(USAGE + "\n")
         return EXIT_USAGE
     if listing:
@@ -1615,8 +1665,10 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     # and local file errors are configuration failures (3). Code 4 exists only
     # between nodes (serve), never as a command-line result.
     try:
-        _print_sync_problems(sync_fn(), stderr)
+        report = sync_fn()
+        _print_sync_problems(report, stderr)
         inv = load_inventory_file(inventory_path())
+        me = self_name() if nodes else None
     except InventoryError as exc:
         stderr.write("wol: local inventory: %s\n" % exc)
         return EXIT_FAIL
@@ -1627,11 +1679,22 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     if listing:
         stdout.write(format_device_list(inv))
         return EXIT_OK
+    if nodes:
+        stdout.write(format_node_list(inv, report, me))
+        return EXIT_OK
 
     devs = live(inv, "dev")
+    if status and name is None:                   # every device; the exit code says only that the list was read
+        for dev_name, dev in sorted(devs.items()):
+            stdout.write(format_status(dev_name, dev.get("check", ""), check_fn)[0])
+        return EXIT_OK
     if name not in devs:
-        stderr.write("wol: '%s' is not in the inventory (wol --list)\n" % name)
+        _not_found(name, report, stderr)
         return EXIT_USAGE
+    if status:
+        line, state = format_status(name, devs[name].get("check", ""), check_fn)
+        stdout.write(line)
+        return {"up": EXIT_OK, "down": EXIT_TIMEOUT}.get(state, EXIT_FAIL)
     check = devs[name].get("check", "")
     if check and check_fn(check):
         stdout.write("%s is already up.\n" % name)
@@ -1652,6 +1715,11 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     while clock() - start < wait_seconds:
         if check_fn(check):
             stdout.write("\n%s is up (%ds).\n" % (name, int(clock() - start)))
+            if name in live(inv, "node"):         # a woken node catches up with what it missed while off
+                try:
+                    _print_sync_problems(sync_fn(), stderr)
+                except (InventoryError, OSError, UnicodeDecodeError) as exc:
+                    stderr.write("wol: sync after waking %s: %s\n" % (name, exc))
             return EXIT_OK
         stdout.write(".")
         stdout.flush()
