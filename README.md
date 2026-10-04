@@ -12,6 +12,28 @@ A powered-off NIC does not answer ARP, so port-forwarded or unicast WoL stops wo
 
 Requires Python 3.9+ (standard library only) and OpenSSH on every node. Used on macOS and Windows; Linux is supported in the code but has not been run on a real node.
 
+## Terms
+
+- **Router (network)**: the default gateway of one LAN, recorded as a `[net]` entry: name, gateway IP, gateway MAC,
+  broadcast address and an optional magic-packet port (default 9). A node counts as *inside* a network only when the
+  gateway IP's ARP entry shows the recorded gateway MAC, so the same addresses behind another router (a café, a
+  hotel) count as outside and nothing is broadcast there. Record one per place; access points and mesh satellites
+  in bridge mode need no entry of their own. After replacing the router, update its MAC.
+- **Device**: a machine that can be woken with a magic packet (wired NIC, Wake-on-LAN enabled). Recorded as a `[dev]`
+  entry: MAC, network, and optionally a check (`tcp:<host>:<port>`) used to wait until it answers.
+- **Node**: a machine that runs wol and accepts requests from other nodes over ssh with the restricted wol key,
+  so it can send the magic packet on its own network on their behalf. Recorded as a `[node]` entry: ssh destination,
+  network (empty for a node that moves around), whether it accepts requests, OS.
+
+| | device | not a device |
+|---|---|---|
+| **node** | wakes others and can be woken; record both entries under the same name (it also gets one more sync right after it is woken) | wakes others from anywhere; cannot be woken (e.g. a laptop on Wi-Fi). With no network it is never asked to relay |
+| **not a node** | woken by the nodes on its network; runs nothing (e.g. a NAS) | cannot take part (e.g. a phone) — but it can ssh to a node with your normal key and run `wol <name>` there |
+
+To run `wol` over ssh as a one-line command (`ssh <node> wol <name>`), `~/.local/bin` must be on the PATH of
+non-login shells too: on macOS put it in `~/.zshenv` (`~/.zprofile` is read by login shells only); on Windows add it
+to the user PATH.
+
 ## Use
 
 ```
