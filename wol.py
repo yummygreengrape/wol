@@ -44,6 +44,11 @@ KINDS = ("net", "dev", "node")
 OS_NAMES = ("macos", "windows", "linux")
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+# The command words. `wol <name>` wakes a device, so an entry may not be given
+# one of these names any more; one that already has such a name (from an older
+# version or another node) keeps working through `wol wake <name>`.
+ACTIONS = ("wake", "list", "status", "nodes", "add", "remove", "edit", "setup", "shutdown", "reboot", "serve", "help",
+           "version")
 USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
 HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 MAC_RE = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
@@ -94,6 +99,14 @@ def _is_str(v):
 def check_name(value, what="name"):
     _need(_is_str(value) and NAME_RE.fullmatch(value) is not None,
           "%s must be 1-63 chars of letters, digits, . _ - and not start with - (got %r)" % (what, value))
+    return value
+
+
+def check_new_name(value, what="name"):
+    """A name for an entry that is being added."""
+    check_name(value, what)
+    _need(value not in ACTIONS, "%s %r is a wol command word; choose another name "
+          "(an existing device with such a name is woken with: wol wake %s)" % (what, value, value))
     return value
 
 
@@ -1072,6 +1085,9 @@ def save_edit(path, inv_at_open, text, by, now=None, lock_timeout=10.0):
     changes = table_changes(inv_at_open, parse_table(text))
     if not changes:
         return changes
+    for op, kind, name, _ in changes:
+        if op == "set" and name not in live(inv_at_open, kind):
+            check_new_name(name, "%s name" % kind)
     with inventory_lock(path, timeout=lock_timeout):
         current = load_inventory_file(path, now)
         for op, kind, name, data in changes:
@@ -1132,7 +1148,7 @@ def edit_inventory(path, by, editor=None, run_editor=None, now=None, err=None):
 
 
 # ---------------------------------------------------------------------------
-# Importing the old bash version's files, and installing on other nodes
+# Installing on other nodes
 # ---------------------------------------------------------------------------
 
 def ssh_alias_target(alias, runner=None):
@@ -1159,49 +1175,6 @@ def ssh_alias_target(alias, runner=None):
     return user, host
 
 
-def import_legacy(inv, hosts_text, relay_text, net_name, gateway_ip, gateway_mac, by,
-                  relay_os="macos", resolve=None, now=None):
-    """Entries from the bash version's files. The files are only read.
-
-    hosts: "name mac ip [send-to]" per line -> dev entries; the device's /24
-    broadcast (or its send-to) becomes the network's broadcast. A device name
-    that was an ssh alias gets check tcp:<host>:22 so waiting keeps working.
-    relay: one ssh alias -> a node that accepts requests, written as user@host
-    so that every node can use it.
-    """
-    resolve = resolve or ssh_alias_target
-    broadcasts = set()
-    for no, raw in enumerate(hosts_text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        cols = line.split()
-        _need(len(cols) in (3, 4), "hosts line %d: expected 'name mac ip [send-to]'" % no)
-        name, mac, ip = cols[0], cols[1], check_ipv4(cols[2], "ip")
-        broadcasts.add(check_ipv4(cols[3], "send-to") if len(cols) == 4 else ip.rsplit(".", 1)[0] + ".255")
-        data = {"mac": mac, "net": net_name}
-        target = resolve(name)
-        if target:
-            data["check"] = "tcp:%s:22" % target[1]
-        inv = set_entry(inv, "dev", name, data, by, now)
-    _need(len(broadcasts) <= 1, "hosts file spans several networks (%s); import them one network at a time"
-          % ", ".join(sorted(broadcasts)))
-    if broadcasts:
-        inv = set_entry(inv, "net", net_name, {"gateway_ip": gateway_ip, "gateway_mac": gateway_mac,
-                                               "broadcast": broadcasts.pop()}, by, now)
-    for raw in (relay_text or "").splitlines():
-        alias = raw.split("#", 1)[0].strip()
-        if not alias:
-            continue
-        target = resolve(alias)
-        _need(target is not None, "relay %r is not an ssh alias on this machine" % alias)
-        user, host = target
-        inv = set_entry(inv, "node", alias, {"ssh": "%s@%s" % (user, host) if user else host,
-                                             "net": net_name, "accept": True, "os": relay_os}, by, now)
-        break
-    return inv
-
-
 PROGRAM_DIR = ".local/share/wol"           # fixed body location, independent of the command name
 INSTALL_NAMES = ("wol", "wol-next")
 
@@ -1210,7 +1183,7 @@ def install_steps(dest, os_name, name="wol", source=None, replace=False):
     """argv lists that install this file on another node over the user's
     normal ssh (not the wol key): body at ~/.local/share/wol/wol.py, and a
     small launcher called <name> that runs it. An existing <name> that is not
-    a wol launcher (e.g. the bash version) is refused, or with replace=True
+    a wol launcher (e.g. an older script of that name) is refused, or with replace=True
     moved to <name>.bash-bak first (an existing backup is never overwritten)."""
     _need(name in INSTALL_NAMES, "install name must be one of %s" % ", ".join(INSTALL_NAMES))
     _need(os_name in OS_NAMES, "os must be one of %s" % ", ".join(OS_NAMES))
@@ -1281,7 +1254,7 @@ def run_install(steps, runner=None, out=None):
 # receiving node:  restrict,command="<python> -I <wol.py> serve" <public key>
 # (sshd(8): the command replaces whatever the client asks, including
 # subsystems; restrict disables forwarding and pty). The receiving node
-# writes that line itself (wol --authorize-key), from its own absolute paths:
+# writes that line itself (wol setup authorize), from its own absolute paths:
 # nothing in it comes from environment variables that an ssh session could
 # set. Registering the line is a security setting and is left to the user.
 # ---------------------------------------------------------------------------
@@ -1335,7 +1308,7 @@ def serve_paths():
     running interpreter and the installed body at its fixed location."""
     body = os.path.realpath(os.path.join(home_dir(), PROGRAM_DIR, "wol.py"))
     if not os.path.isfile(body):
-        raise LocalConfigError("wol is not installed at %s (wol --install-to, or copy wol.py there)" % body)
+        raise LocalConfigError("wol is not installed at %s (wol setup install, or copy wol.py there)" % body)
     python = sys.executable
     if not (python and os.path.isabs(python) and os.path.isfile(python)):
         raise LocalConfigError("cannot tell the absolute path of this python (%r)" % python)
@@ -1377,33 +1350,38 @@ def serve_inventory_path():
 # ---------------------------------------------------------------------------
 # Command line
 #
+# Actions are words, options start with "-":
+#
 #   wol <name>                 sync, wake, wait until the device answers its check
 #                              (a woken device that is also a node gets one more sync)
+#   wol wake <name>            the same; the only way for a name that is a command word
 #   wol -n|--no-wait <name>    sync, wake, do not wait
-#   wol -l|--list              sync, list the devices that can be woken
-#   wol --status [<name>]      sync, say up / down / no check; sends nothing
-#   wol --nodes                sync, list the nodes with this run's sync result
-#   wol --edit                 sync, edit the list as a table, sync again
-#   wol --import-legacy, --install-to, --keygen, --authorize-key, --trust   setup (no sync)
+#   wol list                   sync, list the devices that can be woken
+#   wol status [<name>]        sync, say up / down / no check; sends nothing
+#   wol nodes                  sync, list the nodes with this run's sync result
+#   wol edit                   sync, edit the list as a table, sync again
+#   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
+#   wol help | -h | --help | --version
 #   wol serve                  what the restricted key runs (no sync)
 #
-# Exit status: 0 ok, 1 waited without an answer (--status: down), 2 usage/name/format
-# error, 3 configuration/send/relay failure (--status: no check). 4 (version
+# Exit status: 0 ok, 1 waited without an answer (status: down), 2 usage/name/format
+# error, 3 configuration/send/relay failure (status: no check). 4 (version
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
-USAGE = """usage: wol [-n|--no-wait] <name>
-       wol -l|--list
-       wol --status [<name>]
-       wol --nodes
-       wol --edit
-       wol --import-legacy --net NAME --gateway IP --gateway-mac MAC [--hosts F] [--relay F] [--relay-os OS]
-       wol --install-to DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
-       wol --keygen | --authorize-key PUBLIC-KEY | --trust NODE
-       wol serve            (run by the restricted wol key)"""
+USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
+       wol wake [-n] <name>          the same (needed when the name is a command word)
+       wol list                      devices that can be woken
+       wol status [<name>]           up / down / no check; sends nothing
+       wol nodes                     nodes and what this run's sync did with each
+       wol edit                      edit networks, devices and nodes as a table
+       wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
+       wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE
+       wol help | --version
+       wol serve                     (run by the restricted wol key)"""
 
 
 def check_up(check, timeout=3.0):
@@ -1431,7 +1409,7 @@ def _not_found(name, report, err):
     """The device is not in the list; say so, and whether the list may be stale."""
     failed = [n for n, m in report if m not in SYNC_OK]
     hint = "; the list may be out of date (sync failed: %s)" % ", ".join(failed) if failed else ""
-    err.write("wol: '%s' is not in the inventory (wol --list)%s\n" % (name, hint))
+    err.write("wol: '%s' is not in the inventory (wol list)%s\n" % (name, hint))
 
 
 def _table(rows):
@@ -1440,7 +1418,7 @@ def _table(rows):
 
 
 def format_node_list(inv, report, me):
-    """wol --nodes: each node and what this run's sync did with it."""
+    """wol nodes: each node and what this run's sync did with it."""
     results = dict(report)
     rows = []
     for name, d in sorted(live(inv, "node").items()):
@@ -1459,7 +1437,7 @@ def format_node_list(inv, report, me):
 
 
 def format_status(name, check, check_fn):
-    """(line, state) for wol --status; state is up, down or no check."""
+    """(line, state) for wol status; state is up, down or no check."""
     state = "no check" if not check else "up" if check_fn(check) else "down"
     return "%s  %s\n" % (name, state), state
 
@@ -1472,78 +1450,49 @@ def format_device_list(inv):
     return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
 
 
-def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
-    """wol --import-legacy ... / wol --install-to ...  (setup commands, no sync)."""
+SETUP_STEPS = ("install", "keygen", "authorize", "trust")
+
+
+def admin_main(argv, stdout, stderr, runner=None, now=None):
+    """wol setup <step> ...  (setup steps, no sync). argv starts at the step."""
     import argparse
 
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             raise InventoryError(message)
+    if not argv or argv[0] not in SETUP_STEPS:
+        stderr.write(USAGE + "\n")
+        return EXIT_USAGE
     try:
-        if argv[0] == "--import-legacy":
-            ap = Parser(prog="wol --import-legacy", add_help=False)
-            ap.add_argument("--net", required=True)
-            ap.add_argument("--gateway", required=True)
-            ap.add_argument("--gateway-mac", required=True)
-            ap.add_argument("--hosts", default=os.path.join(config_dir(), "hosts"))
-            ap.add_argument("--relay", default=os.path.join(config_dir(), "relay"))
-            ap.add_argument("--relay-os", default="macos", choices=OS_NAMES)
-            a = ap.parse_args(argv[1:])
-            me = self_name()
-            if me is None:
-                stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
-                return EXIT_FAIL
-            texts = []
-            for path in (a.hosts, a.relay):
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as fh:
-                        texts.append(fh.read())
-                else:
-                    texts.append("")
-            _need(texts[0] or texts[1], "neither %s nor %s exists" % (a.hosts, a.relay))
-            path = inventory_path()
-            with inventory_lock(path):
-                try:
-                    inv = load_inventory_file(path, now)
-                except InventoryError as exc:
-                    stderr.write("wol: local inventory: %s\n" % exc)
-                    return EXIT_FAIL
-                new = import_legacy(inv, texts[0], texts[1], check_name(a.net, "net"), check_ipv4(a.gateway, "gateway"),
-                                    normalize_mac(a.gateway_mac), me, a.relay_os, resolve, now)
-                save_inventory_file(path, new)
-            for op, kind, name, _ in table_changes(inv, {(k, n): d for k in KINDS for n, d in live(new, k).items()}):
-                stdout.write("%s %s %s\n" % (op, kind, name))
-            stdout.write("imported; the old files were left unchanged\n")
-            return EXIT_OK
-        if argv[0] == "--keygen":
-            _need(len(argv) == 1, "usage: wol --keygen")
+        if argv[0] == "keygen":
+            _need(len(argv) == 1, "usage: wol setup keygen")
             existed = os.path.exists(key_path())
             pub = keygen(comment="wol@%s" % (self_name() or "node"),
                          runner=(lambda argv_: runner(argv_, None)) if runner else None)
             stdout.write("wol key: %s (%s)\n" % (key_path(), "already there" if existed else "created"))
             stdout.write("On each node that should accept wol requests from this one, run there:\n\n"
-                         "  wol --authorize-key %s\n\n"
+                         "  wol setup authorize %s\n\n"
                          "and add the line it prints to that node's authorized_keys. Do not add the public key by\n"
                          "itself: without the restrict,command= options in front it would allow a full login.\n" % pub)
             return EXIT_OK
-        if argv[0] == "--authorize-key":
+        if argv[0] == "authorize":
             pubkey = " ".join(argv[1:]).strip()           # quoted as one argument or split by the shell
             _need(PUBKEY_RE.fullmatch(pubkey) is not None,
-                  "usage: wol --authorize-key <the public key line printed by wol --keygen on the other node>")
+                  "usage: wol setup authorize <the public key line printed by wol setup keygen on the other node>")
             python, body = serve_paths()
             stdout.write(authorized_key_line(pubkey, python, body, this_os()) + "\n")
             where = ("C:\\ProgramData\\ssh\\administrators_authorized_keys (administrator accounts) or "
                      "%USERPROFILE%\\.ssh\\authorized_keys" if this_os() == "windows" else "~/.ssh/authorized_keys")
             stderr.write("wol: add the line above to %s on this node; that key can then run only wol serve\n" % where)
             return EXIT_OK
-        if argv[0] == "--trust":
-            ap = Parser(prog="wol --trust", add_help=False)
+        if argv[0] == "trust":
+            ap = Parser(prog="wol setup trust", add_help=False)
             ap.add_argument("node")
             a = ap.parse_args(argv[1:])
             nodes = live(load_inventory_file(inventory_path(), now), "node")
             _need(a.node in nodes, "node %s is not in the inventory" % a.node)
             runner = runner or (lambda argv_, data: run_captured(argv_, data, SSH_REQUEST_TIMEOUT))
-            _need(os.path.isfile(key_path()), "wol key %s not found (wol --keygen)" % key_path())
+            _need(os.path.isfile(key_path()), "wol key %s not found (wol setup keygen)" % key_path())
             dest = nodes[a.node]["ssh"]
             stdout.write("%s: connecting to %s (from the inventory) with the wol key\n" % (a.node, dest))
             proc = runner(trust_argv(dest), b"")
@@ -1564,7 +1513,7 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
                          "  ssh-keygen -l -f C:\\ProgramData\\ssh\\ssh_host_ed25519_key.pub   (Windows)\n"
                          "If they differ, remove it (ssh-keygen -R %s) and find out why before using wol.\n" % (a.node, host))
             return EXIT_OK
-        ap = Parser(prog="wol --install-to", add_help=False)
+        ap = Parser(prog="wol setup install", add_help=False)
         ap.add_argument("dest")
         ap.add_argument("--os", required=True, choices=OS_NAMES)
         ap.add_argument("--name", default="wol", choices=INSTALL_NAMES)
@@ -1585,6 +1534,11 @@ def admin_main(argv, stdout, stderr, resolve=None, runner=None, now=None):
         return EXIT_FAIL
 
 
+# Positional arguments each action takes: (fewest, most).
+_ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0), "edit": (0, 0), "help": (0, 0),
+                "version": (0, 0)}
+
+
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1599,44 +1553,46 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
     edit_fn = edit_fn or (lambda path, me: edit_inventory(path, me, err=stderr))
 
+    def usage():
+        stderr.write(USAGE + "\n")
+        return EXIT_USAGE
+
     if argv == ["serve"]:
         stdin = stdin or sys.stdin.buffer
         out = getattr(stdout, "buffer", stdout)
         return serve(env, stdin, out, serve_inventory_path())
-    if argv and argv[0] in ("--import-legacy", "--install-to", "--keygen", "--authorize-key", "--trust"):
-        return admin_main(argv, stdout, stderr)
+    if argv and argv[0] == "setup":               # its steps have options of their own
+        return admin_main(argv[1:], stdout, stderr)
 
-    wait, listing, editing, name = True, False, False, None
-    status, nodes = False, False
+    wait, words = True, []
     for arg in argv:
-        if arg == "--edit":
-            editing = True
-        elif arg == "--status":
-            status = True
-        elif arg == "--nodes":
-            nodes = True
-        elif arg in ("-n", "--no-wait"):
+        if arg in ("-n", "--no-wait"):
             wait = False
-        elif arg in ("-l", "--list"):
-            listing = True
-        elif arg in ("-h", "--help"):              # like the bash version: usage on stderr, exit 2
-            stderr.write(USAGE + "\n")
-            return EXIT_USAGE
+        elif arg in ("-h", "--help"):              # as before: usage on stderr, exit 2
+            return usage()
         elif arg == "--version":
-            stdout.write("wol %s (inventory format %d, protocol %d)\n" % (VERSION, FORMAT_VERSION, PROTOCOL_VERSION))
-            return EXIT_OK
-        elif arg.startswith("-") or name is not None:
-            stderr.write(USAGE + "\n")
-            return EXIT_USAGE
+            words = ["version"]
+            break
+        elif arg.startswith("-"):                  # includes every flag form of the previous version
+            return usage()
         else:
-            name = arg
-    if (status or nodes) and (editing or listing or not wait or (nodes and (status or name is not None))):
-        stderr.write(USAGE + "\n")
-        return EXIT_USAGE
-    if editing:
-        if listing or name is not None or not wait:
-            stderr.write(USAGE + "\n")
-            return EXIT_USAGE
+            words.append(arg)
+    if not words:
+        return usage()
+    # A command word is an action wherever a name could stand; a device with
+    # such a name is reached through `wol wake <name>`.
+    action, args = (words[0], words[1:]) if words[0] in ACTIONS else ("wake", words)
+    if action not in _ACTION_ARGS or not _ACTION_ARGS[action][0] <= len(args) <= _ACTION_ARGS[action][1]:
+        return usage()
+    if not wait and action != "wake":
+        return usage()
+    if action == "help":
+        stdout.write(USAGE + "\n")
+        return EXIT_OK
+    if action == "version":
+        stdout.write("wol %s (inventory format %d, protocol %d)\n" % (VERSION, FORMAT_VERSION, PROTOCOL_VERSION))
+        return EXIT_OK
+    if action == "edit":
         try:
             me = self_name()
             if me is None:
@@ -1657,11 +1613,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         elif status == EXIT_OK:
             stdout.write("no changes\n")
         return status
-    if not listing and name is None and not (status or nodes):
-        stderr.write(USAGE + "\n")
-        return EXIT_USAGE
-    if listing:
-        name = None                               # like the bash version: --list wins over a name
+    name = args[0] if args else None
     if name is not None:
         try:
             check_name(name, "device name")
@@ -1669,14 +1621,14 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             stderr.write("wol: %s\n" % exc)
             return EXIT_USAGE
 
-    # Exit codes for the user stay 0/1/2/3 (AC-11): a local format mismatch
-    # and local file errors are configuration failures (3). Code 4 exists only
-    # between nodes (serve), never as a command-line result.
+    # Exit codes for the user stay 0/1/2/3: a local format mismatch and local
+    # file errors are configuration failures (3). Code 4 exists only between
+    # nodes (serve), never as a command-line result.
     try:
         report = sync_fn()
         _print_sync_problems(report, stderr)
         inv = load_inventory_file(inventory_path())
-        me = self_name() if nodes else None
+        me = self_name() if action == "nodes" else None
     except InventoryError as exc:
         stderr.write("wol: local inventory: %s\n" % exc)
         return EXIT_FAIL
@@ -1684,15 +1636,15 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
         return EXIT_FAIL
 
-    if listing:
+    if action == "list":
         stdout.write(format_device_list(inv))
         return EXIT_OK
-    if nodes:
+    if action == "nodes":
         stdout.write(format_node_list(inv, report, me))
         return EXIT_OK
 
     devs = live(inv, "dev")
-    if status and name is None:                   # every device; the exit code says only that the list was read
+    if action == "status" and name is None:       # every device; the exit code says only that the list was read
         width = max([len(n) for n in devs] or [0])
         for dev_name, dev in sorted(devs.items()):
             stdout.write(format_status(dev_name.ljust(width), dev.get("check", ""), check_fn)[0])
@@ -1700,7 +1652,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     if name not in devs:
         _not_found(name, report, stderr)
         return EXIT_USAGE
-    if status:
+    if action == "status":
         line, state = format_status(name, devs[name].get("check", ""), check_fn)
         stdout.write(line)
         return {"up": EXIT_OK, "down": EXIT_TIMEOUT}.get(state, EXIT_FAIL)

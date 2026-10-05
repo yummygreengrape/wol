@@ -1,6 +1,6 @@
-"""QA-15: `wol --status [<name>]` (no packet, sync first, exit 0/1/2/3 for one
-device), `wol --nodes` built from this run's sync result (no extra
-connections; `--list` stays the device list), a hint about a failed sync when
+"""QA-1 (was QA-15): `wol status [<name>]` (no packet, sync first, exit 0/1/2/3 for one
+device), `wol nodes` built from this run's sync result (no extra
+connections; `list` stays the device list), a hint about a failed sync when
 a device is not found, and one more sync after waking a device that is also a
 node and is seen up."""
 
@@ -67,39 +67,39 @@ class _Base(unittest.TestCase):
 class StatusTest(_Base):
     def test_one_device_up_down_unknown_and_no_check(self):
         self.up = {"pc"}
-        status, out, _ = self.run_cli("--status", "pc")
+        status, out, _ = self.run_cli("status", "pc")
         self.assertEqual(status, wol.EXIT_OK)
         self.assertRegex(out, r"pc\s+up")
         self.up = set()
-        status, out, _ = self.run_cli("--status", "pc")
+        status, out, _ = self.run_cli("status", "pc")
         self.assertEqual(status, wol.EXIT_TIMEOUT)                         # 1 = down
         self.assertRegex(out, r"pc\s+down")
-        status, _, err = self.run_cli("--status", "nope")
+        status, _, err = self.run_cli("status", "nope")
         self.assertEqual(status, wol.EXIT_USAGE)
         self.assertIn("not in the inventory", err)
-        status, out, _ = self.run_cli("--status", "nocheck")
+        status, out, _ = self.run_cli("status", "nocheck")
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertRegex(out, r"nocheck\s+no check")
 
     def test_all_devices(self):
         self.up = {"win"}
-        status, out, _ = self.run_cli("--status")
+        status, out, _ = self.run_cli("status")
         self.assertEqual(status, wol.EXIT_OK)
         self.assertRegex(out, r"pc\s+down")
         self.assertRegex(out, r"win\s+up")
         self.assertRegex(out, r"nocheck\s+no check")
 
     def test_syncs_first_and_never_sends(self):
-        self.run_cli("--status", "pc")
+        self.run_cli("status", "pc")
         self.assertEqual(self.events[0], "sync")
         self.assertFalse([e for e in self.events if e.startswith("wake:")])
         self.events.clear()
-        self.run_cli("--status")
+        self.run_cli("status")
         self.assertEqual(self.events[0], "sync")
         self.assertFalse([e for e in self.events if e.startswith("wake:")])
 
     def test_bad_combinations_are_usage_errors(self):
-        for argv in (("--status", "pc", "win"), ("--status", "-n", "pc"), ("--status", "-l"), ("--status", "pc;id")):
+        for argv in (("status", "pc", "win"), ("status", "-n", "pc"), ("status", "pc", "list"), ("status", "pc;id")):
             self.events.clear()
             status, _, _ = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_USAGE, argv)
@@ -109,7 +109,7 @@ class StatusTest(_Base):
 class NodesTest(_Base):
     def test_node_table_with_this_runs_sync_result(self):
         self.report = [("mini", "in sync"), ("win", "unreachable (ssh exit 255): timed out after 5s")]
-        status, out, _ = self.run_cli("--nodes")
+        status, out, _ = self.run_cli("nodes")
         self.assertEqual(status, wol.EXIT_OK)
         rows = {line.split()[0]: line for line in out.strip().splitlines()}
         self.assertEqual(set(rows), {"mini", "win", "old", "laptop"})
@@ -119,24 +119,24 @@ class NodesTest(_Base):
         self.assertRegex(rows["laptop"], r"laptop\s+-\s+accept\s+macos\s+\(this node\)")
 
     def test_pushed_and_no_extra_connections(self):
-        status, out, _ = self.run_cli("--nodes")
+        status, out, _ = self.run_cli("nodes")
         self.assertRegex(out, r"win\s+home\s+accept\s+windows\s+pushed")
         self.assertEqual(self.events, ["sync"])                            # nothing but the one sync
 
     def test_a_node_missing_from_the_sync_report_is_not_synced(self):
         self.report = [("local", "merge skipped: another wol process holds the inventory lock")]
-        _, out, _ = self.run_cli("--nodes")
+        _, out, _ = self.run_cli("nodes")
         self.assertRegex(out, r"mini\s+home\s+accept\s+macos\s+not synced")
         self.assertRegex(out, r"win\s+home\s+accept\s+windows\s+not synced")
 
     def test_a_refusal_is_a_failure_with_its_reason(self):
         self.report = [("mini", "version wol/2 on the other side; update this node"), ("win", "pushed")]
-        _, out, _ = self.run_cli("--nodes")
+        _, out, _ = self.run_cli("nodes")
         self.assertRegex(out, r"mini\s+home\s+accept\s+macos\s+failed: version wol/2")
 
     def test_control_characters_from_a_remote_message_are_not_printed(self):
         self.report = [("mini", "unreachable: \x1b[31mred\x07"), ("win", "pushed")]
-        _, out, err = self.run_cli("--nodes")
+        _, out, err = self.run_cli("nodes")
         self.assertNotIn("\x1b", out)
         self.assertNotIn("\x07", out)
         self.assertNotIn("\x1b", err)
@@ -145,12 +145,21 @@ class NodesTest(_Base):
         self.assertNotIn("\x1b", err)
 
     def test_list_is_still_only_the_devices(self):
-        status, out, _ = self.run_cli("--list")
+        status, out, _ = self.run_cli("list")
         self.assertEqual(status, wol.EXIT_OK)
         self.assertEqual(out, wol.format_device_list(wol.load_inventory_file(wol.inventory_path())))
 
+    def test_status_of_a_device_named_like_a_command(self):
+        inv = wol.set_entry(wol.load_inventory_file(wol.inventory_path()), "dev", "list",
+                            dict(DEV_PC, mac="00:00:5e:00:53:13", check="tcp:192.0.2.13:22"), "laptop", NOW)
+        wol.save_inventory_file(wol.inventory_path(), inv)
+        self.up = {"list"}
+        status, out, _ = self.run_cli("status", "list")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertRegex(out, r"list\s+up")
+
     def test_bad_combinations_are_usage_errors(self):
-        for argv in (("--nodes", "pc"), ("--nodes", "-l"), ("--nodes", "--status")):
+        for argv in (("nodes", "pc"), ("nodes", "list"), ("nodes", "status")):
             self.events.clear()
             status, _, _ = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_USAGE, argv)
@@ -163,7 +172,7 @@ class NotFoundHintTest(_Base):
         self.assertEqual(status, wol.EXIT_USAGE)
         self.assertNotIn("out of date", err)
         self.report = [("mini", "in sync"), ("win", "unreachable (ssh exit 255)")]
-        for argv in (("nope",), ("--status", "nope")):
+        for argv in (("nope",), ("status", "nope")):
             status, _, err = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_USAGE, argv)
             self.assertIn("the list may be out of date (sync failed: win)", err, argv)

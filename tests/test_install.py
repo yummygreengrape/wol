@@ -160,13 +160,51 @@ class InstallReviewFindingsTest(unittest.TestCase):
         def slow(argv, data):
             raise subprocess.TimeoutExpired(argv, 60)
         out, err = io.StringIO(), io.StringIO()
-        status = wol.admin_main(["--install-to", "user@192.0.2.3", "--os", "macos"], out, err, runner=slow)
+        status = wol.admin_main(["install", "user@192.0.2.3", "--os", "macos"], out, err, runner=slow)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("timed out", out.getvalue() + err.getvalue())
 
     def test_windows_version_step_quotes_the_path(self):
         last = wol.install_steps("User@192.0.2.10", "windows", "wol", source="/s")[-1][-1]
         self.assertIn('"%USERPROFILE%\\.local\\share\\wol\\wol.py"', last)
+
+
+class SshAliasTest(unittest.TestCase):
+    """An ssh alias of this machine is turned into user@host, which every node can use."""
+
+    class P:
+        def __init__(self, out):
+            self.stdout = out
+
+    def test_ssh_alias_target_reads_ssh_G(self):
+        P = self.P
+        alias = wol.ssh_alias_target("mini", runner=lambda argv: P(b"user me\nhostname 198.51.100.3\nport 22\n"))
+        self.assertEqual(alias, ("me", "198.51.100.3"))
+        self.assertIsNone(wol.ssh_alias_target("plain", runner=lambda argv: P(b"user me\nhostname plain\n")))
+        seen = {}
+        wol.ssh_alias_target("mini", runner=lambda argv: seen.setdefault("argv", argv) and P(b""))
+        self.assertEqual(seen["argv"][-2:], ["--", "mini"])
+
+    def test_alias_resolution_timeout_is_reported_not_raised(self):
+        import subprocess
+
+        def slow(argv):
+            raise subprocess.TimeoutExpired(argv, 10)
+        with self.assertRaises(wol.InventoryError):
+            wol.ssh_alias_target("mini", runner=slow)
+
+    def test_alias_compare_ignores_case_and_rejects_port_or_proxy(self):
+        P = self.P
+        self.assertIsNone(wol.ssh_alias_target("PC", runner=lambda a: P(b"user me\nhostname pc\nport 22\n")))
+        for extra in (b"port 2222\n", b"proxyjump bastion\n"):
+            with self.assertRaises(wol.InventoryError):
+                wol.ssh_alias_target("mini", runner=lambda a, e=extra: P(b"user me\nhostname 198.51.100.3\nport 22\n" + e if b"port" not in e else b"user me\nhostname 198.51.100.3\n" + e))
+
+    def test_setup_without_a_known_step_is_a_usage_error(self):
+        for argv in ([], ["nope"], ["--install-to", "user@192.0.2.3", "--os", "macos"]):
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(wol.admin_main(argv, out, err, runner=lambda *a: self.fail("ran something")), wol.EXIT_USAGE, argv)
+            self.assertIn("usage:", err.getvalue())
 
 
 if __name__ == "__main__":

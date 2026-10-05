@@ -1,6 +1,8 @@
-"""QA-8: command line — same usage and exit codes as the bash version, the
-legacy remote forms, "already up", bounded waiting; every run syncs before
-waking, and `serve` never syncs."""
+"""QA-1: word-form command line — `wol <name>`, `wol wake <name>`, `list`,
+`help`, options -n/--no-wait, -h/--help, --version; "already up", bounded
+waiting; every run syncs before waking, and `serve` never syncs. The old flag
+forms are usage errors that do nothing; a command word is never read as a
+device name."""
 
 import io
 import os
@@ -95,22 +97,27 @@ class CliTest(_CliBase):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("could not wake pc", err)
 
-    def test_list_forms(self):
-        for flag in ("-l", "--list"):
-            self.events.clear()
-            status, out, _ = self.run_cli(flag)
-            self.assertEqual(status, wol.EXIT_OK)
-            self.assertIn("pc", out)
-            self.assertIn("00:00:5e:00:53:10", out)
-            self.assertEqual(self.events, ["sync"])
+    def test_list(self):
+        status, out, _ = self.run_cli("list")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("pc", out)
+        self.assertIn("00:00:5e:00:53:10", out)
+        self.assertEqual(self.events, ["sync"])
 
-    def test_legacy_remote_forms(self):
-        # the bash version on another machine ran: ~/.local/bin/wol --list / ~/.local/bin/wol -n <name>
-        self.assertEqual(self.run_cli("--list")[0], wol.EXIT_OK)
-        self.assertEqual(self.run_cli("-n", "pc")[0], wol.EXIT_OK)
+    def test_wake_word_is_the_same_as_the_bare_name(self):
+        self.up_after = 2
+        status, out, _ = self.run_cli("wake", "pc")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("pc is up", out)
+        self.assertEqual(self.events[:3], ["sync", "check", "wake:pc"])
+        self.events.clear()
+        self.up_after, self.checks = None, 0
+        self.assertEqual(self.run_cli("wake", "-n", "pc")[0], wol.EXIT_OK)
+        self.assertEqual(self.events, ["sync", "check", "wake:pc"])
 
     def test_usage_errors_are_exit_2_and_do_nothing(self):
-        for argv in [(), ("-x",), ("a", "b"), ("pc;id",), ("pc\n",), ("-n",)]:
+        for argv in [(), ("-x",), ("a", "b"), ("pc;id",), ("pc\n",), ("-n",), ("wake",), ("wake", "a", "b"),
+                     ("list", "pc"), ("-n", "list"), ("help", "x"), ("serve", "x"), ("-n", "serve"), ("edit", "x")]:
             self.events.clear()
             status, _, _ = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_USAGE, argv)
@@ -156,24 +163,28 @@ class CliReviewFindingsTest(_CliBase):
     def test_local_format_version_mismatch_is_exit_3(self):
         with open(wol.inventory_path(), "w") as fh:
             fh.write('{"format": %d, "entries": {}}' % (wol.FORMAT_VERSION + 1))
-        for argv in (("pc",), ("-l",)):
+        for argv in (("pc",), ("list",)):
             status, _, err = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_FAIL, argv)
             self.assertIn("update wol", err)
 
-    def test_help_is_usage_on_stderr_exit_2_like_bash(self):
+    def test_help_option_is_usage_on_stderr_exit_2(self):
         for flag in ("-h", "--help"):
             status, out, err = self.run_cli(flag)
             self.assertEqual(status, wol.EXIT_USAGE)
             self.assertIn("usage:", err)
             self.assertEqual(out, "")
 
-    def test_list_takes_precedence_over_a_name_like_bash(self):
-        self.events.clear()
-        status, out, _ = self.run_cli("-l", "pc")
-        self.assertEqual(status, wol.EXIT_OK)
-        self.assertIn("00:00:5e:00:53:10", out)
-        self.assertNotIn("wake:pc", self.events)
+    def test_help_word_prints_usage_and_exits_0(self):
+        status, out, err = self.run_cli("help")
+        self.assertEqual((status, err), (wol.EXIT_OK, ""))
+        self.assertIn("usage:", out)
+        for word in ("wol list", "wol status", "wol nodes", "wol edit", "wol setup install", "wol wake"):
+            self.assertIn(word, out)
+        self.assertEqual(self.events, [])
+
+    def test_version_word(self):
+        self.assertEqual(self.run_cli("version")[1], self.run_cli("--version")[1])
 
     def test_local_os_errors_are_exit_3_without_traceback(self):
         os.remove(wol.inventory_path())
@@ -186,6 +197,85 @@ class CliReviewFindingsTest(_CliBase):
     def test_default_wait_limit_is_180_seconds(self):
         self.assertEqual(wol.WAIT_SECONDS, 180)
         self.assertEqual(wol.WAIT_INTERVAL, 3)
+
+
+OLD_FORMS = [("-l",), ("--list",), ("--status",), ("--status", "pc"), ("--nodes",), ("--edit",),
+             ("--import-legacy", "--net", "home", "--gateway", "192.0.2.1", "--gateway-mac", "00:00:5e:00:53:01"),
+             ("--install-to", "user@192.0.2.3", "--os", "macos"), ("--keygen",),
+             ("--authorize-key", "ssh-ed25519 AAAA"), ("--trust", "mini"), ("-l", "pc"), ("pc", "--list")]
+
+
+class OldFormsAreGoneTest(_CliBase):
+    """AC-1: the flag forms of the previous version are usage errors and do
+    nothing: no sync, no packet, no subprocess, the inventory file untouched."""
+
+    def test_every_old_form_is_exit_2_and_does_nothing(self):
+        with open(wol.inventory_path(), "rb") as fh:
+            before = fh.read()
+        ran = []
+        with mock.patch.object(wol, "run_captured", lambda *a, **k: ran.append(a)), \
+                mock.patch.object(wol.subprocess, "run", lambda *a, **k: ran.append(a)), \
+                mock.patch.object(wol, "edit_inventory", lambda *a, **k: ran.append(a)):
+            for argv in OLD_FORMS:
+                self.events.clear()
+                status, out, err = self.run_cli(*argv)
+                self.assertEqual(status, wol.EXIT_USAGE, argv)
+                self.assertEqual(self.events, [], argv)
+                self.assertEqual(out, "", argv)
+                self.assertIn("usage:", err, argv)
+        self.assertEqual(ran, [])
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["inventory.json"])          # no key, no lock left, nothing new
+        with open(wol.inventory_path(), "rb") as fh:
+            self.assertEqual(fh.read(), before)
+
+    def test_import_legacy_is_removed(self):
+        self.assertFalse(hasattr(wol, "import_legacy"))
+        self.assertNotIn("import-legacy", wol.USAGE)
+        self.assertNotIn("--list", wol.USAGE)
+
+
+class CommandWordsTest(_CliBase):
+    """AC-1: a device whose name is a command word is woken with `wol wake
+    <name>`; `wol <word>` is never read as that device."""
+
+    def setUp(self):
+        _CliBase.setUp(self)
+        inv = wol.load_inventory_file(wol.inventory_path())
+        for word in wol.ACTIONS:
+            inv = wol.set_entry(inv, "dev", word, dict(DEV_PC, check=""), "node-a", NOW)
+        wol.save_inventory_file(wol.inventory_path(), inv)
+
+    def test_the_thirteen_words(self):
+        self.assertEqual(sorted(wol.ACTIONS), sorted(["wake", "list", "status", "nodes", "add", "remove", "edit", "setup",
+                                                      "shutdown", "reboot", "serve", "help", "version"]))
+
+    def test_wake_word_wakes_a_device_named_like_a_command(self):
+        for word in wol.ACTIONS:
+            self.events.clear()
+            status, _, err = self.run_cli("wake", word)
+            self.assertEqual(status, wol.EXIT_OK, (word, err))
+            self.assertIn("wake:" + word, self.events)
+
+    def test_a_bare_command_word_never_sends_a_packet(self):
+        ran = []
+        with mock.patch.object(wol, "serve", lambda *a, **k: ran.append("serve") or 0), \
+                mock.patch.object(wol, "admin_main", lambda *a, **k: ran.append("setup") or 2), \
+                mock.patch.object(wol, "edit_inventory", lambda *a, **k: (0, [])):
+            with open(os.path.join(self.tmp, "node"), "w") as fh:
+                fh.write("laptop\n")
+            for word in wol.ACTIONS:
+                self.events.clear()
+                out, err = io.StringIO(), io.StringIO()
+                wol.main([word], env={}, stdin=io.BytesIO(), stdout=out, stderr=err, sync_fn=self.sync_fn,
+                         wake_fn=self.wake_fn, check_fn=self.check_fn)
+                self.assertFalse([e for e in self.events if e.startswith("wake:")], word)
+
+    def test_words_not_built_yet_are_usage_errors(self):
+        for word in ("add", "remove", "shutdown", "reboot"):
+            self.events.clear()
+            status, _, err = self.run_cli(word, "pc")
+            self.assertEqual(status, wol.EXIT_USAGE, word)
+            self.assertEqual(self.events, [], word)
 
 
 if __name__ == "__main__":

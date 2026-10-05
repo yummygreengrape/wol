@@ -3,7 +3,7 @@ command that runs only `<python> -I <wol.py> serve`, both absolute paths of the
 receiving node, no other options; the public key is one line; serve ignores
 WOL_CONFIG_DIR and HOME; key creation and first contact.
 
-The receiving node makes its own line (`wol --authorize-key <public key>`):
+The receiving node makes its own line (`wol setup authorize <public key>`):
 the paths come from that node itself, never from environment variables that
 the ssh session could set. Paths are limited to characters that need no
 quoting in authorized_keys, sh, cmd or PowerShell, so the line is written
@@ -135,8 +135,8 @@ class KeyToolsTest(unittest.TestCase):
 
 class KeyCliTest(unittest.TestCase):
     """DEV-9 review 1: the receiving node writes its own line from its own
-    absolute paths; --keygen does not hand out a bare key to paste; the
-    comment fits; timeouts are exit 3; --trust shows what it recorded."""
+    absolute paths; keygen does not hand out a bare key to paste; the
+    comment fits; timeouts are exit 3; trust shows what it recorded."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -172,14 +172,14 @@ class KeyCliTest(unittest.TestCase):
     def test_authorize_key_prints_a_line_with_this_nodes_absolute_paths(self):
         body = self.install_body()
         expected = 'restrict,command="%s -I %s serve" %s\n' % (sys.executable, body, PUB)
-        for argv in (["--authorize-key", PUB], ["--authorize-key"] + PUB.split(" ")):      # quoted or not by the shell
+        for argv in (["authorize", PUB], ["authorize"] + PUB.split(" ")):      # quoted or not by the shell
             status, out, err = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_OK, err)
             self.assertEqual(out, expected)                                  # stdout is the line only
             self.assertIn("authorized_keys", err)                            # where to put it goes to stderr
 
     def test_authorize_key_needs_the_installed_body(self):
-        status, out, err = self.run_cli("--authorize-key", PUB)
+        status, out, err = self.run_cli("authorize", PUB)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(out, "")
         self.assertIn("not installed", err)
@@ -190,7 +190,7 @@ class KeyCliTest(unittest.TestCase):
         os.makedirs(os.path.dirname(python))
         shutil.copy(sys.executable, python)
         with mock.patch.object(wol.sys, "executable", python):
-            status, out, err = self.run_cli("--authorize-key", PUB)
+            status, out, err = self.run_cli("authorize", PUB)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(out, "")
         self.assertIn("no spaces", err)
@@ -198,7 +198,7 @@ class KeyCliTest(unittest.TestCase):
     def test_authorize_key_with_a_missing_interpreter_is_exit_3(self):
         self.install_body()
         with mock.patch.object(wol.sys, "executable", os.path.join(self.tmp, "no-such-python")):
-            status, out, err = self.run_cli("--authorize-key", PUB)
+            status, out, err = self.run_cli("authorize", PUB)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(out, "")
 
@@ -207,7 +207,7 @@ class KeyCliTest(unittest.TestCase):
         run code before wol: the line runs python in isolated mode (-I)."""
         body = self.install_body()
         shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "wol.py"), body)
-        status, out, _ = self.run_cli("--authorize-key", PUB)
+        status, out, _ = self.run_cli("authorize", PUB)
         self.assertEqual(status, wol.EXIT_OK)
         command = out[out.index('command="') + 9:out.index('" ')].split(" ")
         inject = os.path.join(self.tmp, "inject")
@@ -222,7 +222,7 @@ class KeyCliTest(unittest.TestCase):
 
     def test_authorize_key_with_a_bad_key_is_exit_2(self):
         self.install_body()
-        for argv in (["--authorize-key"], ["--authorize-key", "no-pty " + PUB], ["--authorize-key", "not", "a", "key"]):
+        for argv in (["authorize"], ["authorize", "no-pty " + PUB], ["authorize", "not", "a", "key"]):
             status, out, _ = self.run_cli(*argv)
             self.assertEqual(status, wol.EXIT_USAGE, argv)
             self.assertEqual(out, "")
@@ -241,16 +241,16 @@ class KeyCliTest(unittest.TestCase):
 
     def test_keygen_tells_how_to_register_instead_of_a_bare_key(self):
         self.write("node", "laptop\n")
-        status, out, err = self.run_cli("--keygen", runner=self.keygen_runner([]))
+        status, out, err = self.run_cli("keygen", runner=self.keygen_runner([]))
         self.assertEqual(status, wol.EXIT_OK, err)
         text = out + err
-        self.assertIn("wol --authorize-key " + PUB, text)
+        self.assertIn("wol setup authorize " + PUB, text)
         self.assertNotIn(PUB, [line.strip() for line in text.splitlines()])  # never a line that is just the key
 
     def test_keygen_comment_fits_for_the_longest_node_name(self):
         self.write("node", "n" * 63 + "\n")
         calls = []
-        status, _, err = self.run_cli("--keygen", runner=self.keygen_runner(calls))
+        status, _, err = self.run_cli("keygen", runner=self.keygen_runner(calls))
         self.assertEqual(status, wol.EXIT_OK, err)
         comment = calls[0][calls[0].index("-C") + 1]
         self.assertLessEqual(len(comment), 64)
@@ -258,18 +258,18 @@ class KeyCliTest(unittest.TestCase):
         with open(wol.key_path() + ".pub") as fh:
             pub = fh.read().strip()
         self.install_body()
-        status, out, err = self.run_cli("--authorize-key", pub)             # its own key is accepted
+        status, out, err = self.run_cli("authorize", pub)             # its own key is accepted
         self.assertEqual(status, wol.EXIT_OK, err)
 
     def test_keygen_and_trust_timeouts_are_exit_3(self):
         def slow(argv, data):
             raise subprocess.TimeoutExpired(argv, 60)
         self.write("node", "laptop\n")
-        status, _, err = self.run_cli("--keygen", runner=slow)
+        status, _, err = self.run_cli("keygen", runner=slow)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("timed out", err)
         self.write_trust_setup()
-        status, _, err = self.run_cli("--trust", "mini", runner=slow)
+        status, _, err = self.run_cli("trust", "mini", runner=slow)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("timed out", err)
 
@@ -287,7 +287,7 @@ class KeyCliTest(unittest.TestCase):
             if argv[0] == "ssh-keygen":
                 return Proc(0, b"# Host 192.0.2.3 found: line 1 \n192.0.2.3 ED25519 SHA256:" + b"x" * 43 + b"\n")
             return Proc(0, b"OK 1\n{}\n")
-        status, out, err = self.run_cli("--trust", "mini", runner=runner)
+        status, out, err = self.run_cli("trust", "mini", runner=runner)
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertIn("user@192.0.2.3", out)
         self.assertIn("ED25519 SHA256:" + "x" * 43, out)

@@ -37,12 +37,17 @@ to the user PATH.
 ## Use
 
 ```
-wol <name>              wake a device and wait until it answers (-n: do not wait)
-wol --list              devices that can be woken
-wol --status [<name>]   up / down / no check, without sending anything
-wol --nodes             nodes and what this run's sync did with each
-wol --edit              edit networks, devices and nodes as a table
+wol <name>            wake a device and wait until it answers (-n: do not wait)
+wol list              devices that can be woken
+wol status [<name>]   up / down / no check, without sending anything
+wol nodes             nodes and what this run's sync did with each
+wol edit              edit networks, devices and nodes as a table
+wol help
 ```
+
+Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`, `--version`). The flag forms of
+version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
+(`list`, `status`, `add`, ...); a device that already has such a name is woken with `wol wake <name>`.
 
 Every run first syncs the list with the nodes it can reach. A device is woken directly when this node is on the
 device's network (the gateway's MAC matches the recorded one), otherwise through a node on that network.
@@ -50,16 +55,16 @@ device's network (the gateway's MAC matches the recorded one), otherwise through
 ## Set up a node
 
 ```
-wol --install-to <ssh destination> --os macos|windows|linux    copy the program there over your normal ssh
-wol --keygen                                                   on each node: its own wol key
-wol --authorize-key <public key>                               on the receiving node: prints the authorized_keys line
-wol --trust <node>                                             first contact: records and shows the host key
+wol setup install <ssh destination> --os macos|windows|linux    copy the program there over your normal ssh
+wol setup keygen                                                on each node: its own wol key
+wol setup authorize <public key>                                on the receiving node: prints the authorized_keys line
+wol setup trust <node>                                          first contact: records and shows the host key
 ```
 
 The wol key has no passphrase (nodes sync without a person present); what protects it is the authorized_keys line,
 which limits the key to `wol serve` (`restrict,command=...`). It contains the absolute path of that
-node's Python: after moving or upgrading Python, run `wol --authorize-key` again and replace the line. Give the node
-a name in `~/.config/wol/node` and add it under `[node]` with `wol --edit`.
+node's Python: after moving or upgrading Python, run `wol setup authorize` again and replace the line. Give the node
+a name in `~/.config/wol/node` and add it under `[node]` with `wol edit`.
 
 ## Development
 

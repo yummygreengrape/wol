@@ -67,6 +67,27 @@ class EditTest(unittest.TestCase):
         self.assertEqual(wol.live(wol.load_inventory_file(self.path, NOW), "dev")["tv"],
                          {"mac": "00:00:5e:00:53:30", "net": "home"})
 
+    def test_a_new_entry_named_like_a_command_is_refused(self):
+        inv = wol.load_inventory_file(self.path, NOW)
+        with open(self.path, "rb") as fh:
+            before = fh.read()
+        for word in wol.ACTIONS:
+            text = wol.render_table(inv).replace("[node]", "%s  00:00:5e:00:53:30  home  -\n\n[node]" % word)
+            with self.assertRaises(wol.InventoryError) as caught:
+                wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+            self.assertIn("wol wake", str(caught.exception))
+            with open(self.path, "rb") as fh:
+                self.assertEqual(fh.read(), before, word)
+
+    def test_an_existing_entry_named_like_a_command_can_still_be_edited(self):
+        inv = wol.set_entry(wol.load_inventory_file(self.path, NOW), "dev", "list", dict(DEV_PC), "mini", NOW - 5)
+        wol.save_inventory_file(self.path, inv)
+        text = wol.render_table(inv).replace("192.0.2.255", "192.0.2.127", 1)            # change something else
+        wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+        after = wol.load_inventory_file(self.path, NOW)
+        self.assertIn("list", wol.live(after, "dev"))
+        self.assertEqual(wol.live(after, "net")["home"]["broadcast"], "192.0.2.127")
+
     def test_changes_synced_in_while_editing_survive(self):
         inv_at_open = wol.load_inventory_file(self.path, NOW)
         text = wol.render_table(inv_at_open).replace("192.0.2.255", "192.0.2.127", 1)
@@ -142,7 +163,7 @@ class EditTest(unittest.TestCase):
 
 
 class EditReviewFindingsTest(unittest.TestCase):
-    """DEV-7 review 1: --edit error paths keep exit codes and tell where the
+    """DEV-7 review 1: edit error paths keep exit codes and tell where the
     text is; empty check round-trips; non-ASCII digits; BOM; Windows quotes."""
 
     def setUp(self):
@@ -220,7 +241,7 @@ class EditReviewFindingsTest(unittest.TestCase):
             with open(os.path.join(self.tmp, "node"), "w") as fh:
                 fh.write("laptop\n")
             out, err = io.StringIO(), io.StringIO()
-            status = wol.main(["--edit"], stdout=out, stderr=err, sync_fn=lambda: [])
+            status = wol.main(["edit"], stdout=out, stderr=err, sync_fn=lambda: [])
         self.assertEqual(status, wol.EXIT_FAIL, err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
 
@@ -229,7 +250,7 @@ class EditReviewFindingsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp}):
             with open(os.path.join(self.tmp, "node"), "wb") as fh:
                 fh.write(b"\xff\xfe")
-            status = wol.main(["--edit"], stdout=io.StringIO(), stderr=io.StringIO(), sync_fn=lambda: [])
+            status = wol.main(["edit"], stdout=io.StringIO(), stderr=io.StringIO(), sync_fn=lambda: [])
         self.assertEqual(status, wol.EXIT_FAIL)
 
 
