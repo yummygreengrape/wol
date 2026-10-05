@@ -1605,8 +1605,8 @@ def serve_inventory_path():
 # one step, with owner and mode as they were. On Windows that step is
 # ReplaceFileW (os.replace would give the file the folder's inherited ACL,
 # and sshd refuses an administrators_authorized_keys others can read), and
-# owner, group and ACL are compared before and after: see
-# _replace_keeping_acl. A file that is a symbolic link is not touched; on
+# owner and ACL are compared before and after: see _replace_keeping_acl.
+# (The file's primary group is not kept there; nothing uses it for access.) A file that is a symbolic link is not touched; on
 # Windows a file that does not exist is not created (its ACL would be ours
 # to invent), and one whose owner is not the owner this account's new files
 # get is left alone.
@@ -1754,9 +1754,17 @@ def _sddl_owner(sddl):
     return m.group(1) if m else ""
 
 
-def _sddl_owner_group(sddl):
-    """The owner and group part of an SDDL string (what comes before the ACL)."""
-    return re.split(r"(?=[DS]:)", sddl, 1)[0]
+def _sddl_key(sddl):
+    """What has to be the same before and after a replacement: the owner,
+    whether the ACL is protected from inheritance, and the ACL entries.
+    Not compared: the primary group (ReplaceFileW gives the file the group
+    of the replacement; Windows and sshd do not use it for access) and the
+    auto-inherited flag (it appears on a file with inherited entries when it
+    is replaced; the entries stay the same) - both measured, POC-2."""
+    m = re.match(r"O:(?P<owner>.*?)(?:G:(?P<group>.*?))?D:(?P<flags>[A-Z]*)(?P<entries>(?:\([^)]*\))*)\Z", sddl)
+    if not m:
+        return ("unreadable", sddl)
+    return (m.group("owner"), "P" in m.group("flags"), m.group("entries"))
 
 
 def _replace_file(path, tmp, old_name):
@@ -1778,23 +1786,23 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None):
     ReplaceFileW keeps the DACL of the replaced file but the result has the
     owner of the replacement (measured; the documentation lists DACLs among
     what is preserved and does not list the owner). So: refuse beforehand if
-    a file made by this account has another owner or group than path; give a backup
+    a file made by this account has another owner than path; give a backup
     name, with which a failed call leaves the replaced file under its name
     or under the backup name, never gone (Microsoft Learn, ReplaceFileW,
-    Return value); and compare owner, group and ACL afterwards, moving the
-    old file back if anything differs."""
+    Return value); and compare owner and ACL afterwards (_sddl_key), moving
+    the old file back if they differ."""
     security, replace_file = security or _win_security, replace_file or _replace_file
     before = security(path)
-    if _sddl_owner_group(security(tmp)) != _sddl_owner_group(before):
-        raise LocalConfigError("%s has another owner or group than a file this account creates; replacing it would "
-                               "change them. Change the file by hand" % path)
+    if _sddl_owner(security(tmp)) != _sddl_owner(before):
+        raise LocalConfigError("%s has another owner than a file this account creates; replacing it would change "
+                               "the owner. Change the file by hand" % path)
     old_name = os.path.join(os.path.dirname(path), ".wol-authkeys-old-%s" % os.urandom(6).hex())
     ok, error = replace_file(path, tmp, old_name)
     if not ok:
         if not os.path.exists(path) and os.path.exists(old_name):
             os.rename(old_name, path)             # error 1177: the replaced file was left under the backup name
         raise OSError("ReplaceFileW failed (error %d); %s is as it was" % (error, path))
-    if security(path) != before:
+    if _sddl_key(security(path)) != _sddl_key(before):
         os.replace(old_name, path)                # a moved file keeps its own owner and ACL
         raise LocalConfigError("owner or ACL of %s changed with the replacement; the old file was put back" % path)
     with contextlib.suppress(OSError):            # the change is in place and checked; a left-over copy of the old

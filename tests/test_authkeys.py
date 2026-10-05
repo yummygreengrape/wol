@@ -598,13 +598,26 @@ class WindowsBranchTest(_Base):
         self.assertEqual(self.read(), b"old\n")
         self.assertEqual(sorted(n for n in os.listdir(self.ssh) if n != ".wol-authkeys-tmp"), ["authorized_keys"])
 
-    def test_another_group_is_refused_before_anything_is_replaced(self):
-        def security(p):
-            return "O:BAG:SYD:P(A;;FA;;;SY)" if p == self.path else "O:BAG:DUD:AI(A;ID;FA;;;SY)"
-        with self.assertRaises(wol.LocalConfigError) as caught:
-            self.replace(security, lambda *a: self.fail("replaced"))
-        self.assertIn("group", str(caught.exception))
-        self.assertEqual(self.read(), b"old\n")
+    def test_what_is_compared_before_and_after(self):
+        # measured on Windows 11 (POC-2): the group becomes the replacement's, and "AI" appears on inherited ACLs
+        same = [("O:BAG:BUD:PAI(A;;FA;;;SY)(A;;FA;;;BA)", "O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)(A;;FA;;;BA)"),
+                ("O:BAG:DUD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)", "O:BAG:DUD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+                ("O:BAD:P(A;;FA;;;SY)", "O:BAG:DUD:PAR(A;;FA;;;SY)")]
+        different = [("O:SYG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:P(A;;FA;;;SY)"),                    # the owner
+                     ("O:BAG:DUD:PAI(A;;FA;;;SY)", "O:BAG:DUD:AI(A;;FA;;;SY)"),                  # no longer protected
+                     ("O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:P(A;;FA;;;SY)(A;;FR;;;AU)"),         # one more entry
+                     ("O:BAG:DUD:P(A;;FA;;;SY)(A;;FA;;;BA)", "O:BAG:DUD:P(A;;FA;;;SY)(A;;FR;;;BA)"),
+                     ("O:BAG:DUD:P(A;;FA;;;SY)", "not an sddl string")]
+        for a, b in same:
+            self.assertEqual(wol._sddl_key(a), wol._sddl_key(b), (a, b))
+        for a, b in different:
+            self.assertNotEqual(wol._sddl_key(a), wol._sddl_key(b), (a, b))
+
+    def test_a_group_or_auto_inherit_flag_that_changes_is_not_a_failure(self):
+        answers = iter(["O:BAG:BUD:(A;ID;FA;;;SY)", "O:BAG:DUD:(A;ID;FA;;;SY)", "O:BAG:DUD:AI(A;ID;FA;;;SY)"])   # path, tmp, after
+        self.replace(lambda p: next(answers), self.fake_replace([]))
+        self.assertEqual(self.read(), b"new\n")
+        self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])
 
     def test_an_old_file_that_cannot_be_removed_afterwards_is_not_a_failure(self):
         real_unlink = os.unlink
@@ -649,9 +662,6 @@ class WindowsBranchTest(_Base):
         self.assertEqual(wol._sddl_owner("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:(A;;FA;;;SY)"), "S-1-5-21-1-2-3-1001")
         self.assertEqual(wol._sddl_owner("O:SYD:P"), "SY")
         self.assertEqual(wol._sddl_owner("D:P"), "")
-        self.assertEqual(wol._sddl_owner_group("O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)"), "O:BAG:S-1-5-21-1-2-3-513")
-        self.assertEqual(wol._sddl_owner_group("O:BAG:DUS:(AU;SA;FA;;;WD)"), "O:BAG:DU")
-        self.assertEqual(wol._sddl_owner_group("D:P"), "")
 
 
 @unittest.skipUnless(sys.platform.startswith("win"), "the real ACL needs Windows")
@@ -728,8 +738,9 @@ class RealWindowsAclTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn("put back", str(caught.exception))
         self.assertEqual((self.sddl(), self.content()), (before, old))          # the old file, with its own owner and ACL
-        os.remove(tmp) if os.path.exists(tmp) else None
-        self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        self.assertEqual([n for n in sorted(os.listdir(self.tmp)) if n != "conf"], ["administrators_authorized_keys"])
 
     def test_a_file_that_is_held_open_is_left_as_it_was(self):
         before, old = self.sddl(), self.content()
@@ -738,6 +749,19 @@ class RealWindowsAclTest(unittest.TestCase):
                 self.apply("add")
         self.assertEqual((self.sddl(), self.content()), (before, old))
         self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])
+
+    def test_an_ordinary_file_with_an_inherited_acl_can_be_changed_too(self):
+        plain = os.path.join(self.tmp, "plain_authorized_keys")
+        with open(plain, "wb") as fh:
+            fh.write((LOGIN + "\r\n").encode())
+        before = wol._win_security(plain)
+        self.assertIn("ID;", before)                                            # inherited entries
+        line = wol.authorized_key_line(KEY_A, "C:\\Python\\python.exe", "C:\\wol\\wol.py", "windows")
+        status = wol.apply_authorized_keys("add", KEY_A, io.StringIO(), None, path=plain, line=line,
+                                           backup_dir=os.path.join(self.tmp, "conf", "backup"))
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(wol._sddl_key(wol._win_security(plain)), wol._sddl_key(before))
+        os.remove(plain)
 
     def test_acl_and_owner_survive_add_remove_and_put_back(self):
         before, old = self.sddl(), self.content()

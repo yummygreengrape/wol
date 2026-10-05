@@ -177,10 +177,10 @@ class _Base(unittest.TestCase):
         self.source = os.path.join(self.tmp, "wol-source.py")
         with open(self.source, "w") as fh:
             fh.write("# this version\n")
+        here = ("C:\\Python\\python.exe", "C:\\wol\\wol.py") if wol.this_os() == "windows" else ("/usr/bin/python3", "/opt/wol/wol.py")
         self.patches = [mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.conf}),
-                        mock.patch.object(wol, "serve_paths", lambda: ("/usr/bin/python3", "/opt/wol/wol.py")),
-                        mock.patch.object(wol, "authorized_keys_path", lambda *a, **k: self.authkeys),
-                        mock.patch.object(wol, "this_os", lambda platform=None: "macos")]
+                        mock.patch.object(wol, "serve_paths", lambda: here),                 # this node's own paths,
+                        mock.patch.object(wol, "authorized_keys_path", lambda *a, **k: self.authkeys)]   # never its real file
         for p in self.patches:
             p.start()
         with open(os.path.join(self.conf, "node"), "w") as fh:
