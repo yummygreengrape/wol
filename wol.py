@@ -765,10 +765,13 @@ def wake_here(name, inv, in_network_fn=None, send_fn=None):
 
 # ---- who is logged in, shutdown, reboot (what serve runs on its own machine) ----
 #
-# serve starts other programs only here. Each is started by its absolute path
-# and with an environment made here: nothing of it comes from the session
-# (PATH, SystemRoot, ... of an ssh session must not be able to choose the
-# program or steer it). Nothing is passed to a shell.
+# The programs serve starts for who, shutdown and reboot are started only
+# here, each by its absolute path and with an environment made here: nothing
+# of it comes from the session (PATH, SystemRoot, ... of an ssh session must
+# not be able to choose the program or steer it). Nothing is passed to a
+# shell. (The one other program serve starts is older: wake looks up the
+# gateway with `arp` or `ip`, found through PATH with the session's
+# environment, see read_arp. With sshd's defaults a session cannot set PATH.)
 
 QUERY_TIMEOUT = 5.0          # who / quser
 POWER_RUN_TIMEOUT = 10.0     # how long the program that schedules the shutdown may take to return
@@ -788,8 +791,10 @@ def _win_values():
         buf = ctypes.create_unicode_buffer(260)
         n = getattr(k32, function)(buf, 260)
         return buf.value if 0 < n < 260 else ""
+    # ComputerNamePhysicalNetBIOS (4): the name of this machine itself. GetComputerNameW can be made to answer
+    # with another name through the environment (the cluster "network name" mechanism it documents).
     buf, size = ctypes.create_unicode_buffer(64), ctypes.c_uint32(64)
-    name = buf.value if k32.GetComputerNameW(buf, ctypes.byref(size)) else ""
+    name = buf.value if k32.GetComputerNameExW(4, buf, ctypes.byref(size)) else ""
     return folder("GetSystemDirectoryW"), folder("GetSystemWindowsDirectoryW"), name
 
 
@@ -926,8 +931,10 @@ def power_here(op, os_name=None, power=None, programs=None):
     if status is None:
         raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether the %s is going to happen "
                            "is not known" % (POWER_RUN_TIMEOUT, op), EXIT_FAIL)
-    if status != 0:
-        raise RequestError("power-failed", "shutdown.exe exited %d; nothing was scheduled" % status, EXIT_FAIL)
+    if status != 0:                               # 1190 / 1115: Windows system error codes (shutdown.exe exits with them)
+        why = {1190: " (a shutdown was already scheduled there)", 1115: " (a shutdown is already in progress there)"}
+        raise RequestError("power-failed", "shutdown.exe exited %d%s; this request scheduled nothing"
+                           % (status, why.get(status, "")), EXIT_FAIL)
     return "%s in %d seconds" % (op, POWER_DELAY)
 
 

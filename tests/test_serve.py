@@ -1,4 +1,5 @@
-"""QA-5: serve (what the restricted key runs) — only wake/pull/push, version
+"""QA-5: serve (what the restricted key runs) — wake, pull and push (who,
+shutdown and reboot are in test_power.py), nothing else; version
 errors say what to update, rejected pushes leave the inventory file
 byte-for-byte, stdin is read only for push."""
 

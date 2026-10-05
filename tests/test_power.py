@@ -115,7 +115,7 @@ class WhoTest(_Base):
     def test_nobody_on_macos_is_exit_0_with_nothing_printed_and_a_failed_who_is_an_error(self):
         self.query_answer = (0, b"", b"")
         self.assertEqual(self.serve("wol/1 who")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0"))
-        self.query_answer = (1, b"", b"who: /var/run/utmpx: No such file or directory\n")
+        self.query_answer = (1, b"", b"who: /var/run/utmpx: No such file or directory\n")     # made up, not real output
         status, first, body = self.serve("wol/1 who")
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertTrue(first.startswith("ERR query-failed"), first)
@@ -208,10 +208,14 @@ class PowerTest(_Base):
             self.assertEqual(len(argv), 6)                                      # nothing else (no /m: only this machine)
 
     def test_a_program_that_fails_or_does_not_come_back(self):
-        self.power_answer = 1190                                                # e.g. a shutdown is already scheduled
+        self.power_answer = 1190                                                # ERROR_SHUTDOWN_IS_SCHEDULED
         status, first, body = self.serve("wol/1 shutdown", "windows")
         self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertTrue(first.startswith("ERR power-failed shutdown.exe exited 1190"), first)
+        self.assertEqual(first, "ERR power-failed shutdown.exe exited 1190 (a shutdown was already scheduled there); "
+                                "this request scheduled nothing")
+        self.power_answer = 5                                                   # any other code: said as it is, no guess
+        self.assertEqual(self.serve("wol/1 shutdown", "windows")[1],
+                         "ERR power-failed shutdown.exe exited 5; this request scheduled nothing")
         self.power_answer = None                                                # not ended in time: neither yes nor no
         status, first, body = self.serve("wol/1 reboot", "windows")
         self.assertEqual(status, wol.EXIT_FAIL)
@@ -242,14 +246,56 @@ class RunnersTest(unittest.TestCase):
         self.assertEqual((status, out, err), (3, b"given|-", b"e"))
 
     def test_query_kills_a_program_that_does_not_end_in_time(self):
+        beat = os.path.join(tempfile.mkdtemp(), "beat")
+        self.addCleanup(shutil.rmtree, os.path.dirname(beat), True)
+        code = ("import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('.')\n    time.sleep(0.05)\n")
         started = time.monotonic()
         with self.assertRaises(wol.RequestError) as caught:
-            wol.run_query([sys.executable, "-c", "import time; time.sleep(30)"], self.env(), timeout=0.5)
-        self.assertLess(time.monotonic() - started, 10)
+            wol.run_query([sys.executable, "-c", code, beat], self.env(), timeout=3)
+        self.assertLess(time.monotonic() - started, 12)
         self.assertEqual((caught.exception.code, caught.exception.status), ("query-failed", wol.EXIT_FAIL))
+        time.sleep(0.3)
+        size = os.path.getsize(beat)
+        self.assertGreater(size, 0)                                             # it had started ...
+        time.sleep(0.6)
+        self.assertEqual(os.path.getsize(beat), size)                           # ... and it is not running any more
         with self.assertRaises(wol.RequestError) as caught:
             wol.run_query([os.path.join(os.sep, "nonexistent", "who")], {})
         self.assertIn("cannot run who", str(caught.exception))
+
+    def test_power_gives_the_program_only_the_environment_passed(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        seen = os.path.join(folder, "seen")
+        code = ("import os, sys; open(sys.argv[1], 'w').write(os.environ.get('WOL_TEST_MARK', '') + '|' + "
+                "os.environ.get('WOL_TEST_TRAP', '-'))")
+        with mock.patch.dict(os.environ, {"WOL_TEST_TRAP": "inherited"}):
+            self.assertEqual(wol.run_power([sys.executable, "-c", code, seen], self.env()), 0)
+        with open(seen) as fh:
+            self.assertEqual(fh.read(), "given|-")                              # nothing of this process's environment
+
+    @unittest.skipIf(os.name == "nt", "replaces file descriptor 0 of this process")
+    def test_neither_runner_lets_the_program_read_this_process_standard_input(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        seen = os.path.join(folder, "seen")
+        read_end, write_end = os.pipe()
+        os.write(write_end, b"a line someone sent on standard input\n")
+        os.close(write_end)
+        saved = os.dup(0)
+        os.dup2(read_end, 0)                                                    # what a child would inherit as its input
+        try:
+            status, out, err = wol.run_query([sys.executable, "-c", "import sys; sys.stdout.write(str(len(sys.stdin.read())))"],
+                                             self.env())
+            wol.run_power([sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write(str(len(sys.stdin.read())))", seen],
+                          self.env())
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(read_end)
+        self.assertEqual((status, out), (0, b"0"))
+        with open(seen) as fh:
+            self.assertEqual(fh.read(), "0")
 
     def test_power_returns_the_exit_status_and_does_not_wait_for_what_the_program_leaves_behind(self):
         self.assertEqual(wol.run_power([sys.executable, "-c", "import sys; sys.exit(7)"], self.env()), 7)
