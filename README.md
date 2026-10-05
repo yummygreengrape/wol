@@ -128,6 +128,15 @@ which limits the key to `wol serve` (`restrict,command=...`). It contains the ab
 node's Python: after moving or upgrading Python, run `wol setup authorize` again and replace the line. Give the node
 a name in `~/.config/wol/node` and add it under `[node]` with `wol edit`.
 
+What a holder of a node's wol key can ask another node for, and nothing else: wake a device on that node's network,
+read the list, send a list to be merged, be told who is logged in there (names and kinds of session only), and
+shut that node down or restart it. Shutdown and restart are answered by Windows nodes only, without a password; a
+macOS or Linux node refuses them in this version. Anyone who gets hold of a wol key can therefore turn a Windows
+node off. The programs a node runs for these requests (`who`, on Windows `quser.exe` and `shutdown.exe`) are
+started by their absolute path with an environment the node makes itself, never through a shell. A Windows edition
+without `quser.exe`, or one that does not answer in English, cannot say that nobody is logged in; wol treats that
+as "cannot tell".
+
 ## Development
 
 ```bash

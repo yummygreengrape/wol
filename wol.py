@@ -644,6 +644,12 @@ def self_name():
 #   wol/1 pull            receiver prints its inventory
 #   wol/1 push            receiver reads an inventory from stdin (bounded)
 #                         and merges it
+#   wol/1 who             receiver says who is logged in on it (name and kind
+#                         of session, nothing else)
+#   wol/1 shutdown        receiver shuts itself down / restarts (Windows; a
+#   wol/1 reboot          macOS or Linux node answers "ERR unsupported")
+#
+# An older wol answers the last three with "ERR bad-request not a wol request".
 #
 # Response: first stdout line "OK <text>" or "ERR <code> <text>", then an
 # optional body (pull). Exit status mirrors it.
@@ -659,7 +665,7 @@ SSH_REQUEST_TIMEOUT = 30
 EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
 
 _REQ_VERSION_RE = re.compile(r"wol/([0-9]{1,3})(?: |\Z)")
-_REQ_RE = re.compile(r"wol/1 (wake|pull|push)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
+_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
 
 
 class RequestError(Exception):
@@ -683,7 +689,7 @@ def parse_request(text):
         raise RequestError("bad-request", "not a wol request")
     op, arg = m.group(1), m.group(2)
     if (op == "wake") != (arg is not None):
-        raise RequestError("bad-request", "wake needs exactly one device name; pull/push take none")
+        raise RequestError("bad-request", "wake needs exactly one device name; the other requests take none")
     return op, arg
 
 
@@ -757,7 +763,176 @@ def wake_here(name, inv, in_network_fn=None, send_fn=None):
     return "sent %s (%s) -> %s:%d" % (name, dev["mac"], net["broadcast"], net.get("port", WOL_PORT))
 
 
-def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None):
+# ---- who is logged in, shutdown, reboot (what serve runs on its own machine) ----
+#
+# serve starts other programs only here. Each is started by its absolute path
+# and with an environment made here: nothing of it comes from the session
+# (PATH, SystemRoot, ... of an ssh session must not be able to choose the
+# program or steer it). Nothing is passed to a shell.
+
+QUERY_TIMEOUT = 5.0          # who / quser
+POWER_RUN_TIMEOUT = 10.0     # how long the program that schedules the shutdown may take to return
+POWER_DELAY = 5              # seconds Windows waits before it goes down, so that the answer gets back first
+POWER_OPS = ("shutdown", "reboot")
+WHO_KINDS = ("console", "remote", "terminal", "disconnected", "other")
+POSIX_PROGRAM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+
+
+def _win_values():
+    """(system folder, Windows folder, computer name) as Windows itself gives
+    them; "" for one it does not give."""
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def folder(function):
+        buf = ctypes.create_unicode_buffer(260)
+        n = getattr(k32, function)(buf, 260)
+        return buf.value if 0 < n < 260 else ""
+    buf, size = ctypes.create_unicode_buffer(64), ctypes.c_uint32(64)
+    name = buf.value if k32.GetComputerNameW(buf, ctypes.byref(size)) else ""
+    return folder("GetSystemDirectoryW"), folder("GetSystemWindowsDirectoryW"), name
+
+
+def system_programs(os_name=None, win_values=None):
+    """({what: absolute path of the program}, the environment it gets).
+    Windows: shutdown.exe ends with error 203 without COMPUTERNAME in its
+    environment (measured); the values are the ones the API gives."""
+    os_name = os_name or this_os()
+    if os_name != "windows":
+        return {"who": "/usr/bin/who"}, dict(POSIX_PROGRAM_ENV)
+    system, windows, computer = (win_values or _win_values)()
+    if not (system and windows and computer):     # never a path like "\\quser.exe"
+        raise RequestError("local-setup", "Windows did not say where its system folder is or what the computer is called",
+                           EXIT_FAIL)
+    return ({"who": system + "\\quser.exe", "power": system + "\\shutdown.exe"},
+            {"SystemRoot": windows, "windir": windows, "PATH": system, "COMPUTERNAME": computer})
+
+
+def run_query(argv, env, timeout=None):
+    """Run a program whose output is wanted: (exit status, stdout, stderr).
+    One that does not end in time is killed, and that is an error."""
+    timeout = QUERY_TIMEOUT if timeout is None else timeout
+    what = argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    except OSError as exc:
+        raise RequestError("query-failed", "cannot run %s (%s)" % (what, type(exc).__name__), EXIT_FAIL)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2)
+        raise RequestError("query-failed", "%s did not answer within %.0fs" % (what, timeout), EXIT_FAIL)
+    return proc.returncode, out[:65536], err[:4096]
+
+
+def run_power(argv, env, timeout=None):
+    """Run the program that shuts the machine down. Its output is not read
+    and it gets no pipe, so a process it leaves behind cannot keep this call
+    waiting. Returns its exit status, or None if it has not ended within
+    timeout: it is left alone then, and whether it took effect is not known."""
+    timeout = POWER_RUN_TIMEOUT if timeout is None else timeout
+    what = argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    except OSError as exc:
+        raise RequestError("power-failed", "cannot run %s (%s)" % (what, type(exc).__name__), EXIT_FAIL)
+    try:
+        return proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _login_name(text):
+    """True for a name that can go into an answer as it is: no blank, no
+    control character, nothing that could not be decoded, at most 64."""
+    return 0 < len(text) <= 64 and text.isprintable() and not any(ch.isspace() for ch in text) and "\ufffd" not in text
+
+
+def parse_who(text):
+    """([(name, kind)], sessions that could not be read) from `who` on macOS
+    or Linux (LC_ALL=C): name, line, time, and the remote host in brackets
+    when there is one. Only the name and the kind of line leave this node."""
+    users, unparsed = [], 0
+    for row in text.splitlines():
+        if not row.strip():
+            continue
+        parts = row.split()
+        if row[:1].isspace() or len(parts) < 3 or not _login_name(parts[0]):
+            unparsed += 1
+            continue
+        line, last = parts[1], parts[-1]
+        if line == "console" or re.fullmatch(r"tty[0-9]+", line):
+            kind = "console"
+        elif re.fullmatch(r"\(.+\)", last) and not last.startswith("(:"):
+            kind = "remote"
+        else:
+            kind = "terminal"
+        users.append((parts[0], kind))
+    return users, unparsed
+
+
+def parse_quser(text):
+    """The same from Windows `quser`: a header line, then one line per
+    session: [>]name, session name (none when disconnected), id, state, ..."""
+    rows = [row for row in text.splitlines() if row.strip()]
+    users, unparsed = [], 0
+    for row in rows[1:]:
+        parts = row.strip().lstrip(">").split()
+        session = None if len(parts) > 1 and parts[1].isdigit() else parts[1] if len(parts) > 1 else ""
+        rest = parts[1:] if session is None else parts[2:]
+        if not parts or not _login_name(parts[0]) or session == "" or len(rest) < 2 or not rest[0].isdigit():
+            unparsed += 1
+            continue
+        kind = ("disconnected" if session is None else "console" if session.lower().startswith("console")
+                else "remote" if session.lower().startswith("rdp") else "other")
+        users.append((parts[0], kind))
+    return users, unparsed
+
+
+def who_here(os_name=None, query=None, programs=None):
+    """Who is logged in on this machine: ([(name, kind)], unreadable sessions).
+    "Nobody" is said only when the program said so in the form that is known;
+    anything else that cannot be read is an error, never "nobody"."""
+    os_name = os_name or this_os()
+    paths, env = (programs or system_programs)(os_name)
+    status, out, err = (query or run_query)([paths["who"]], env)
+    text = out.decode("utf-8", "replace")
+    if os_name == "windows":
+        if not text.strip():                      # measured: exit 1, nothing on stdout, this on stderr
+            if status == 1 and b"No User exists for" in err:
+                return [], 0
+            raise RequestError("query-failed", "quser listed nothing and did not say that nobody is logged in (exit %d)"
+                               % status, EXIT_FAIL)
+        users, unparsed = parse_quser(text)
+        if not users and not unparsed:
+            raise RequestError("query-failed", "quser printed something that is not a list of sessions", EXIT_FAIL)
+        return users, unparsed
+    if status != 0:
+        raise RequestError("query-failed", "who exited %d" % status, EXIT_FAIL)
+    return parse_who(text)
+
+
+def power_here(op, os_name=None, power=None, programs=None):
+    """Shut this machine down or restart it. Returns the text of the answer."""
+    os_name = os_name or this_os()
+    if os_name != "windows":                      # needs the administrator's password there: not in this version
+        raise RequestError("unsupported", "%s of a %s node is not in this version of wol" % (op, os_name), EXIT_FAIL)
+    paths, env = (programs or system_programs)(os_name)
+    argv = [paths["power"], "/s" if op == "shutdown" else "/r", "/t", "%d" % POWER_DELAY,
+            "/c", "wol: %s asked for by a wol node" % op]
+    status = (power or run_power)(argv, env)
+    if status is None:
+        raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether the %s is going to happen "
+                           "is not known" % (POWER_RUN_TIMEOUT, op), EXIT_FAIL)
+    if status != 0:
+        raise RequestError("power-failed", "shutdown.exe exited %d; nothing was scheduled" % status, EXIT_FAIL)
+    return "%s in %d seconds" % (op, POWER_DELAY)
+
+
+def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None,
+          os_name=None, query=None, power=None, programs=None):
     """Entry point for the restricted key. Returns the exit status."""
     inv_path = inv_path or inventory_path()
 
@@ -770,6 +945,12 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
             reply("OK " + wake_here(arg, load_inventory_file(inv_path, now), in_network_fn, send_fn))
         elif op == "pull":
             reply("OK inventory", dump_inventory(load_inventory_file(inv_path, now)))
+        elif op == "who":
+            users, unparsed = who_here(os_name, query, programs)
+            reply("OK who users %d unparsed %d" % (len(users), unparsed),
+                  "".join("user %s %s\n" % user for user in users).encode("utf-8"))
+        elif op in POWER_OPS:
+            reply("OK " + power_here(op, os_name, power, programs))
         else:  # push
             data = _read_limited(stdin, MAX_INVENTORY_BYTES, PUSH_READ_TIMEOUT)
             try:
