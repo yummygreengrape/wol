@@ -66,7 +66,10 @@ there is one more `y/N`, default no: Windows closes programs without asking afte
 unsaved work is lost. The request goes to the machine itself with the wol key. Afterwards wol waits until the
 machine's check has stopped answering (twice in a row, not before the 5 seconds are over) and, for `reboot`,
 answers again; up to 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
-watched, and wol says so instead of waiting. It never does this to the node it runs on, and a macOS or Linux node is
+watched, and wol says so instead of waiting. A restart that keeps the machine away for less than two checks in a
+row can be missed; wol then says that it does not know whether it restarted. On Windows a person who is only
+connected over ssh is not among "who is logged in": `quser` lists the sessions at the screen and over Remote
+Desktop. It never does this to the node it runs on, and a macOS or Linux node is
 not asked who is logged in, to shut down or to restart in this version (the usual sync of the list at the start of
 every command still runs).
 
@@ -95,7 +98,8 @@ turned into `user@host`, which is what the other nodes use), the OS and the rout
   registered with,
 - (d) registers the keys both ways. Every `restrict,command=...` line is shown first and added only after `y`; the
   node whose file it is makes the line and changes its own `authorized_keys` (a backup goes to
-  `~/.config/wol/backup/`; owner, group and mode stay, on Windows owner, group and ACL). That connection stays open
+  `~/.config/wol/backup/`; owner, group and mode stay, on Windows owner, group and ACL; on macOS and Linux ACL
+  entries, extended attributes and hard links of that file are not carried over to the new file). That connection stays open
   while wol waits until the node says the file was replaced and then opens a new login, which has to succeed: sshd
   reads the file when a login starts, so only a login begun after the change shows that the changed file still lets
   you in. If none does within 30 seconds, the node undoes the change by itself. wol goes by what the node says about
@@ -112,10 +116,12 @@ Steps that are already done are skipped, so the same command can be run again: a
 that could not be reached (it says what is left to do by hand). It does not touch an `authorized_keys` that is a
 symbolic link, on Windows one that does not exist yet or belongs to another owner, or a line it was not asked to add;
 such a node becomes a to-do with the reason. If the key also has another line in that file (with or without
-options), it says so, also when the wol line was already there: sshd goes by the first line that accepts a key.
+options), it says so when the wol line is added and when it was already there (not where you declined the line or
+the node refused to change its file): sshd goes by the first line that accepts a key.
 `wol remove node <name>` takes the entry out of the list and, if you say so, the node's key line out of the other
-nodes' `authorized_keys`: only `restrict,command=... serve` lines with that node's key, each shown first, with the
-same login check on the other nodes (not for this node's own file: you are in front of it). If a change had to be
+nodes' `authorized_keys`: only `restrict,command=... serve` lines with that node's key (a line that gives the
+same key a plain login is not wol's and stays; nothing points it out here), each shown first, with the same login
+check on the other nodes (not for this node's own file: you are in front of it). If a change had to be
 put back or it is not known what happened to a file, the entry stays in the list and the command can be run again.
 If the key cannot be read from the node any more, a node's single line with the comment `wol@<name>` is offered
 instead; with none or several, nothing is removed there and it says what to look at.
@@ -147,8 +153,8 @@ shut that node down or restart it. Shutdown and restart are answered by Windows 
 macOS or Linux node refuses them in this version. Anyone who gets hold of a wol key can therefore turn a Windows
 node off. The programs a node runs to answer who is logged in and to shut down or restart (`who`, on Windows
 `quser.exe` and `shutdown.exe`) are started by their absolute path with an environment the node makes itself,
-never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before; with sshd's defaults
-a session cannot set `PATH`.) A Windows edition
+never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before;
+with sshd's defaults a session cannot set `PATH`.) A Windows edition
 without `quser.exe`, or one that does not answer in English, cannot say that nobody is logged in; wol treats that
 as "cannot tell".
 

@@ -69,7 +69,8 @@ class HostilePowerRequestTest(unittest.TestCase):
         self.assertEqual(status, wol.EXIT_OK)
         self.assertLess(len(body), 100000)
 
-    def test_the_real_runner_reads_a_bounded_amount(self):
+    def test_the_real_runner_returns_a_bounded_amount(self):
+        # (all of the output is read, which costs memory; what is passed on is cut. The programs are who and quser.)
         import sys
         keep = {k: os.environ[k] for k in ("SystemRoot", "SYSTEMROOT", "PATH") if os.name == "nt" and k in os.environ}
         status, out, err = wol.run_query([sys.executable, "-c", "import sys; sys.stdout.write('x' * 300000); sys.stderr.write('e' * 300000)"], keep)

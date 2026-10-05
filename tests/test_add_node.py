@@ -72,6 +72,8 @@ class Fleet:
         self.host_key_changed = set()         # destinations whose host key is not the one recorded
         self.plain = {}                       # machine name -> key blobs that also have a line that is not wol's
         self.denied_on_stdout = set()         # destinations that answer the wol key with "Permission denied" themselves
+        self.odd_denial = {}                  # destination -> (status, stdout, stderr) of the wol-key connection
+        self.check_status = {}                # machine name -> exit status of authorize --check (the answer stays)
 
     def add(self, dest, machine):
         self.machines[machine.name] = machine
@@ -106,6 +108,8 @@ class Fleet:
             self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
             target = self.by_dest.get(dest)
             registered = target is None or key_of("laptop").split()[1] in target.lines
+            if dest in self.odd_denial:
+                return Proc(*self.odd_denial[dest])
             if dest in self.denied_on_stdout:      # authenticated, and the other side writes those words itself
                 return Proc(1, "ERR Permission denied (publickey).\n")
             if dest in self.host_key_changed:
@@ -180,7 +184,7 @@ class Fleet:
         blob = pubkey.split()[1] if len(pubkey.split()) > 1 else ""
         if step == "authorize --check":
             if m.name in self.check_says:
-                return Proc(0, self.check_says[m.name])
+                return Proc(self.check_status.get(m.name, 0), self.check_says[m.name])
             if m.name in self.differs:
                 return Proc(0, "differs\n")
             return Proc(0, ("present" if blob in m.lines else "absent") + "\n"
@@ -627,6 +631,37 @@ class RerunTest(_Base):
         self.assertIn("first contact with nas using the wol key failed", err)
         self.assertNotIn("run here: wol setup trust nas", out)
         self.assertEqual(self.mini.trusted, set())
+
+    def test_only_sshs_own_denial_is_the_key_is_not_let_in_yet(self):
+        denied = "admin@192.0.2.9: Permission denied (publickey)."
+        for answer in ((1, "", denied),                                         # those words, but not ssh's own exit status
+                       (255, "something on standard output\n", denied)):        # ... or the other side had already answered
+            self.fleet.calls.clear()
+            self.fleet.odd_denial["admin@192.0.2.9"] = answer
+            status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5)
+            self.assertEqual(status, wol.EXIT_FAIL, answer)
+            self.assertIn("first contact with nas using the wol key failed", err)
+            self.assertNotIn("run here: wol setup trust nas", out)
+
+    def test_a_key_under_another_command_with_another_line_gets_the_warning_too(self):
+        blob = key_of("nas", "x").split()[1]
+        self.fleet.differs.add("mini")
+        self.fleet.check_says["mini"] = "differs\n%s\n" % wol.OTHER_LINES_WORD
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 3 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("mini: WARNING: the key of nas also has a line", out)
+        self.assertIn("mini: the key of nas already has a wol line with another command there", out)
+        self.assertNotIn(blob, self.mini.lines)
+
+    def test_a_check_that_did_not_end_well_is_not_an_answer_whatever_it_printed(self):
+        self.fleet.check_says["mini"] = "present\n"
+        self.fleet.check_status["mini"] = 3
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertNotIn("mini: the line for nas's key is there", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on mini, add the wol line for nas's key")
 
     def test_a_node_that_does_not_accept_requests_gets_no_keys_registered_on_it(self):
         status, out, err = self.run_add(["old", "y", "y", "n"])                 # it is in the list: its key on this node and mini
