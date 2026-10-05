@@ -1605,8 +1605,7 @@ def serve_inventory_path():
 # one step, with owner and mode as they were. On Windows that step is
 # ReplaceFileW (os.replace would give the file the folder's inherited ACL,
 # and sshd refuses an administrators_authorized_keys others can read), and
-# owner and ACL are compared before and after: see _replace_keeping_acl.
-# (The file's primary group is not kept there; nothing uses it for access.) A file that is a symbolic link is not touched; on
+# owner, group and ACL are compared before and after: see _replace_keeping_acl. A file that is a symbolic link is not touched; on
 # Windows a file that does not exist is not created (its ACL would be ours
 # to invent), and one whose owner is not the owner this account's new files
 # get is left alone.
@@ -1754,17 +1753,41 @@ def _sddl_owner(sddl):
     return m.group(1) if m else ""
 
 
+def _win_copy_group(source, target):
+    """Windows: give `target` the primary group that `source` has."""
+    import ctypes
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi.GetNamedSecurityInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p,
+                                             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p,
+                                             ctypes.POINTER(ctypes.c_void_p)]
+    advapi.GetNamedSecurityInfoW.restype = ctypes.c_uint32
+    advapi.SetNamedSecurityInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+                                             ctypes.c_void_p, ctypes.c_void_p]
+    advapi.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    group, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    error = advapi.GetNamedSecurityInfoW(source, 1, 0x2, None, ctypes.byref(group), None, None, ctypes.byref(descriptor))
+    if error:                                     # 1 = SE_FILE_OBJECT, 0x2 = GROUP_SECURITY_INFORMATION
+        raise OSError("cannot read the group of %s (error %d)" % (source, error))
+    try:
+        error = advapi.SetNamedSecurityInfoW(target, 1, 0x2, None, group, None, None)
+        if error:
+            raise OSError("cannot set the group of %s (error %d)" % (target, error))
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def _sddl_key(sddl):
-    """What has to be the same before and after a replacement: the owner,
-    whether the ACL is protected from inheritance, and the ACL entries.
-    Not compared: the primary group (ReplaceFileW gives the file the group
-    of the replacement; Windows and sshd do not use it for access) and the
-    auto-inherited flag (it appears on a file with inherited entries when it
-    is replaced; the entries stay the same) - both measured, POC-2."""
+    """What has to be the same before and after a replacement: owner,
+    group, whether the ACL is protected from inheritance, and the ACL
+    entries. Not compared: the auto-inherited flag, which appears on a file
+    with inherited entries when it is replaced while the entries stay the
+    same (measured, POC-2)."""
     m = re.match(r"O:(?P<owner>.*?)(?:G:(?P<group>.*?))?D:(?P<flags>[A-Z]*)(?P<entries>(?:\([^)]*\))*)\Z", sddl)
     if not m:
         return ("unreadable", sddl)
-    return (m.group("owner"), "P" in m.group("flags"), m.group("entries"))
+    return (m.group("owner"), m.group("group") or "", "P" in m.group("flags"), m.group("entries"))
 
 
 def _replace_file(path, tmp, old_name):
@@ -1779,23 +1802,28 @@ def _replace_file(path, tmp, old_name):
     return ok, ctypes.get_last_error()
 
 
-def _replace_keeping_acl(tmp, path, security=None, replace_file=None):
+def _replace_keeping_acl(tmp, path, security=None, replace_file=None, copy_group=None):
     """Windows: put tmp in place of path so that owner, group and ACL of path
     are what they were, or leave path as it was and raise.
 
-    ReplaceFileW keeps the DACL of the replaced file but the result has the
-    owner of the replacement (measured; the documentation lists DACLs among
-    what is preserved and does not list the owner). So: refuse beforehand if
-    a file made by this account has another owner than path; give a backup
+    ReplaceFileW keeps the DACL of the replaced file, but the result has the
+    owner and the primary group of the replacement (measured, POC-2; the
+    documentation lists DACLs among what is preserved, not owner or group).
+    So: refuse beforehand if a file made by this account has another owner
+    than path; give the replacement the group of path first; give a backup
     name, with which a failed call leaves the replaced file under its name
     or under the backup name, never gone (Microsoft Learn, ReplaceFileW,
-    Return value); and compare owner and ACL afterwards (_sddl_key), moving
-    the old file back if they differ."""
+    Return value); and compare afterwards (_sddl_key), moving the old file
+    back if anything differs."""
     security, replace_file = security or _win_security, replace_file or _replace_file
     before = security(path)
     if _sddl_owner(security(tmp)) != _sddl_owner(before):
         raise LocalConfigError("%s has another owner than a file this account creates; replacing it would change "
                                "the owner. Change the file by hand" % path)
+    try:
+        (copy_group or _win_copy_group)(path, tmp)
+    except OSError as exc:
+        raise LocalConfigError("%s: %s; replacing it would change its group. Change the file by hand" % (path, exc))
     old_name = os.path.join(os.path.dirname(path), ".wol-authkeys-old-%s" % os.urandom(6).hex())
     ok, error = replace_file(path, tmp, old_name)
     if not ok:

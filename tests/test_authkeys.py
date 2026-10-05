@@ -541,14 +541,16 @@ class WindowsBranchTest(_Base):
         self.assertEqual(os.listdir(self.ssh), [])
         self.assertEqual(sorted(os.listdir(self.backup)), backups)              # refused before a backup was written
 
-    def replace(self, security, replace_file):
+    def replace(self, security, replace_file, copy_group=None):
         """_replace_keeping_acl on two real files, with stand-ins for the Windows calls."""
         self.write(b"old\n")
         tmp = os.path.join(self.ssh, ".wol-authkeys-tmp")
         with open(tmp, "wb") as fh:
             fh.write(b"new\n")
+        self.group_calls = []
         try:
-            return wol._replace_keeping_acl(tmp, self.path, security, replace_file)
+            return wol._replace_keeping_acl(tmp, self.path, security, replace_file,
+                                            copy_group or (lambda source, target: self.group_calls.append((source, target))))
         finally:
             self.tmp_left = os.path.exists(tmp)
 
@@ -599,11 +601,11 @@ class WindowsBranchTest(_Base):
         self.assertEqual(sorted(n for n in os.listdir(self.ssh) if n != ".wol-authkeys-tmp"), ["authorized_keys"])
 
     def test_what_is_compared_before_and_after(self):
-        # measured on Windows 11 (POC-2): the group becomes the replacement's, and "AI" appears on inherited ACLs
-        same = [("O:BAG:BUD:PAI(A;;FA;;;SY)(A;;FA;;;BA)", "O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)(A;;FA;;;BA)"),
-                ("O:BAG:DUD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)", "O:BAG:DUD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
-                ("O:BAD:P(A;;FA;;;SY)", "O:BAG:DUD:PAR(A;;FA;;;SY)")]
+        # measured on Windows 11 (POC-2): "AI" appears on a file with inherited entries when it is replaced
+        same = [("O:BAG:DUD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)", "O:BAG:DUD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+                ("O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:PAR(A;;FA;;;SY)")]
         different = [("O:SYG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:P(A;;FA;;;SY)"),                    # the owner
+                     ("O:BAG:BUD:PAI(A;;FA;;;SY)", "O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)"),  # the group
                      ("O:BAG:DUD:PAI(A;;FA;;;SY)", "O:BAG:DUD:AI(A;;FA;;;SY)"),                  # no longer protected
                      ("O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:P(A;;FA;;;SY)(A;;FR;;;AU)"),         # one more entry
                      ("O:BAG:DUD:P(A;;FA;;;SY)(A;;FA;;;BA)", "O:BAG:DUD:P(A;;FA;;;SY)(A;;FR;;;BA)"),
@@ -613,11 +615,40 @@ class WindowsBranchTest(_Base):
         for a, b in different:
             self.assertNotEqual(wol._sddl_key(a), wol._sddl_key(b), (a, b))
 
-    def test_a_group_or_auto_inherit_flag_that_changes_is_not_a_failure(self):
-        answers = iter(["O:BAG:BUD:(A;ID;FA;;;SY)", "O:BAG:DUD:(A;ID;FA;;;SY)", "O:BAG:DUD:AI(A;ID;FA;;;SY)"])   # path, tmp, after
+    def test_the_replacement_gets_the_files_group_before_the_replace(self):
+        order = []
+        answers = iter(["O:BAG:BUD:P(A;;FA;;;SY)", "O:BAG:DUD:AI(A;ID;FA;;;SY)", "O:BAG:BUD:P(A;;FA;;;SY)"])   # path, tmp, after
+        real = self.fake_replace([])
+
+        def replace_file(path, tmp, old_name):
+            order.append("replace")
+            return real(path, tmp, old_name)
+        self.replace(lambda p: next(answers), replace_file, lambda source, target: order.append(("group", source, target)))
+        self.assertEqual(order[0][:2], ("group", self.path))                    # from the file ...
+        self.assertTrue(order[0][2].endswith(".wol-authkeys-tmp"))              # ... to the replacement,
+        self.assertEqual(order[1], "replace")                                   # before the replace
+        self.assertEqual(self.read(), b"new\n")
+
+    def test_a_group_that_cannot_be_given_is_refused_before_anything_is_replaced(self):
+        def refuse(source, target):
+            raise OSError("cannot set the group (error 1307)")
+        with self.assertRaises(wol.LocalConfigError) as caught:
+            self.replace(lambda p: "O:BAG:BUD:P(A;;FA;;;SY)", lambda *a: self.fail("replaced"), refuse)
+        self.assertIn("group", str(caught.exception))
+        self.assertEqual(self.read(), b"old\n")
+
+    def test_a_group_that_changed_all_the_same_puts_the_old_file_back(self):
+        answers = iter(["O:BAG:BUD:P(A;;FA;;;SY)", "O:BAG:DUD:AI(A;ID;FA;;;SY)", "O:BAG:DUD:P(A;;FA;;;SY)"])
+        with self.assertRaises(wol.LocalConfigError):
+            self.replace(lambda p: next(answers), self.fake_replace([]))
+        self.assertEqual(self.read(), b"old\n")
+
+    def test_an_auto_inherit_flag_that_appears_is_not_a_failure(self):
+        answers = iter(["O:BAG:DUD:(A;ID;FA;;;SY)", "O:BAG:DUD:(A;ID;FA;;;SY)", "O:BAG:DUD:AI(A;ID;FA;;;SY)"])
         self.replace(lambda p: next(answers), self.fake_replace([]))
         self.assertEqual(self.read(), b"new\n")
         self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])
+        self.assertEqual(len(self.group_calls), 1)
 
     def test_an_old_file_that_cannot_be_removed_afterwards_is_not_a_failure(self):
         real_unlink = os.unlink
@@ -749,6 +780,17 @@ class RealWindowsAclTest(unittest.TestCase):
                 self.apply("add")
         self.assertEqual((self.sddl(), self.content()), (before, old))
         self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])
+
+    def test_a_group_other_than_the_default_is_kept(self):
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        "$acl = Get-Acl -LiteralPath '%s'; $acl.SetGroup([System.Security.Principal.SecurityIdentifier]'S-1-5-32-545');"
+                        " Set-Acl -LiteralPath '%s' -AclObject $acl" % (self.path, self.path)], check=True, stdout=subprocess.PIPE)
+        before, old = wol._win_security(self.path), self.content()
+        self.assertIn("G:BU", before)                                           # not the group a new file here gets
+        self.assertEqual(self.apply("add"), wol.EXIT_OK)
+        self.assertEqual(wol._win_security(self.path), before)                  # owner, group and ACL, the whole descriptor
+        self.assertEqual(self.apply("remove"), wol.EXIT_OK)
+        self.assertEqual((wol._win_security(self.path), self.content()), (before, old))
 
     def test_an_ordinary_file_with_an_inherited_acl_can_be_changed_too(self):
         plain = os.path.join(self.tmp, "plain_authorized_keys")
