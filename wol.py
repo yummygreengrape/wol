@@ -1348,8 +1348,8 @@ def run_install(steps, runner=None, out=None):
             err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
             out.write("install failed at: %s\n  %s\n" % (" ".join(step[:3]), _clean(err[-1]) if err else "exit %s" % proc.returncode))
             if item is steps[-1]:
-                out.write("  the files are in place, but a one-line ssh command does not find the command: is ~/.local/bin\n"
-                          "  on the PATH of non-login shells there? (wol setup path on that node says what it did)\n")
+                out.write("  the earlier steps were done. If the message above says the command was not found, ~/.local/bin is\n"
+                          "  not on the PATH of non-login shells there (wol setup path on that node says what it did)\n")
             return EXIT_FAIL
     last = (proc.stdout or b"").decode("utf-8", "replace").strip()
     if not last.startswith("wol %s " % VERSION):
@@ -1418,7 +1418,8 @@ def zsh_path_entries(home, runner=None):
         return None
     if proc.returncode != 0:
         return None
-    return (proc.stdout or b"").decode("utf-8", "replace").strip().split(":")
+    lines = (proc.stdout or b"").decode("utf-8", "replace").strip().splitlines()      # a .zshenv may print something first
+    return [entry if entry == "/" else entry.rstrip("/") for entry in (lines[-1] if lines else "").split(":")]
 
 
 def _win_dir_key(text, env=None):
@@ -2894,8 +2895,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                     status = EXIT_FAIL
                 else:
                     stdout.write("PATH: %s\n" % ("already set in %s" % where if result == "already" else
-                                                 "added to %s (programs started from now on get it; a terminal that is "
-                                                 "already open has to be closed first)" % where))
+                                                 "added to %s (a shell or terminal that is already open keeps the old "
+                                                 "PATH until it is closed)" % where))
             return status
         if argv[0] == "probe":
             _need(len(argv) == 1, "usage: wol setup probe")
@@ -3060,7 +3061,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             return usage()
         else:
             words.append(arg)
-    if version:                                    # as before: wins over whatever else was given
+    if version:                                    # as before it wins over a name or -n (not over -h or an unknown option)
         wait, words = True, ["version"]
     if not words:
         return usage()

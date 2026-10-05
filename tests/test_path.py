@@ -62,6 +62,7 @@ class StartupFileTest(unittest.TestCase):
                '  export PATH=$PATH:$HOME/.local/bin   # mine\n']
         no = ['export PATH="$HOME/.local/bin/sub:$PATH"\n', 'export MANPATH="$HOME/.local/bin:$MANPATH"\n',
               'export EDITOR=vi # PATH has ~/.local/bin elsewhere\n', 'export PATH="$HOME/.local/binx:$PATH"\n',
+              'export EDITOR=vi # PATH=$PATH:$HOME/.local/bin\n',            # the assignment is only in the comment
               'alias p="echo $HOME/.local/bin"\n']
         for text in yes:
             path = self.write(".profile", text.encode())
@@ -98,6 +99,42 @@ class StartupFileTest(unittest.TestCase):
         self.assertEqual(wol.ensure_path("macos", self.home, entries(None)), [(path, "added")])      # nobody to ask: read the file
         self.assertEqual(wol.ensure_path("macos", self.home, entries(None)), [(path, "already")])
         self.assertEqual(set(asked), {self.home})
+
+    def test_macos_cases_where_the_shell_cannot_be_asked_or_says_something_odd(self):
+        wanted, path = os.path.join(self.home, ".local", "bin"), os.path.join(self.home, ".zshenv")
+
+        def entries(*answers):
+            answers = list(answers)
+            return lambda home: answers.pop(0)
+        # nobody to ask, but the file has a line that sets it: the file decides ("already", untouched)
+        self.write(".zshenv", b'export PATH="$HOME/.local/bin:$PATH"\n')
+        self.assertEqual(wol.ensure_path("macos", self.home, entries(None)), [(path, "already")])
+        self.assertEqual(self.read(path), b'export PATH="$HOME/.local/bin:$PATH"\n')
+        # the shell says it is not there although the file looks like it: the shell decides (line added)
+        self.assertEqual(wol.ensure_path("macos", self.home, entries(["/usr/bin"], ["/usr/bin", wanted])), [(path, "added")])
+        # after adding, the shell cannot be asked any more: not claimed as seen
+        os.remove(path)
+        self.assertEqual(wol.ensure_path("macos", self.home, entries(["/usr/bin"], None)), [(path, "not seen")])
+
+    def test_zsh_output_with_a_trailing_slash_or_printed_lines(self):
+        class Out:
+            returncode = 0
+
+            def __init__(self, text):
+                self.stdout = text.encode()
+        self.assertEqual(wol.zsh_path_entries(self.home, lambda argv: Out("/usr/bin:%s/.local/bin/:/bin\n" % self.home)),
+                         ["/usr/bin", self.home + "/.local/bin", "/bin"])        # a trailing slash is the same folder
+        self.assertEqual(wol.zsh_path_entries(self.home, lambda argv: Out("hello from .zshenv\n%s/.local/bin:/usr/bin\n" % self.home)),
+                         [self.home + "/.local/bin", "/usr/bin"])               # only the last line is the PATH
+        self.assertEqual(wol.zsh_path_entries(self.home, lambda argv: Out("")), [""])
+
+    @unittest.skipUnless(os.path.exists("/bin/zsh"), "needs zsh")
+    def test_a_real_zshenv_that_prints_and_uses_a_trailing_slash(self):
+        path = os.path.join(self.home, ".zshenv")
+        text = b'echo hello\nexport PATH="$HOME/.local/bin/:$PATH"\n'
+        self.write(".zshenv", text)
+        self.assertEqual(wol.ensure_path("macos", self.home), [(path, "already")])
+        self.assertEqual(self.read(path), text)
 
     def test_not_seen_is_reported_as_a_failure(self):
         out, err = io.StringIO(), io.StringIO()
@@ -272,6 +309,12 @@ class WindowsPathTest(unittest.TestCase):
         for home in ("%USERPROFILE%", "Users\\Example", "\\\\server\\share"):     # (an empty home means "this account's")
             with self.assertRaises(wol.LocalConfigError):
                 wol.ensure_path("windows", home, windows_path=lambda entry: self.fail("wrote %r" % entry))
+
+    def test_ensure_path_uses_the_real_writer_when_none_is_given(self):
+        got = []
+        with mock.patch.object(wol, "ensure_windows_path", lambda entry: got.append(entry) or "added"):
+            self.assertEqual(wol.ensure_path("windows", PROFILE), [("the user PATH (%s)" % ENTRY, "added")])
+        self.assertEqual(got, [ENTRY])
 
     def test_without_a_notify_function_the_real_one_is_called_once(self):
         calls = []

@@ -11,7 +11,7 @@ from unittest import mock
 
 from helpers import DEV_PC, NET_HOME, NODE_LAPTOP, NODE_MINI, NOW, entry, inventory, wol
 
-# What the commands print on a MacBook (addresses replaced with documentation values).
+# What the commands print on a MacBook (macOS, 2026-10-05; addresses replaced with documentation values).
 ROUTE_GET_DEFAULT = """   route to: default
 destination: default
        mask: default
@@ -27,6 +27,7 @@ IFCONFIG_EN0 = """en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> 
 	status: active
 """
 ARP_N = "? (198.51.100.1) at 0:0:5e:0:53:2 on en0 ifscope [ethernet]\n"
+# Linux: made up from memory of what `ip` prints, NOT from a real machine (no Linux node to take it from).
 IP_ROUTE = "default via 198.51.100.1 dev eth0 proto dhcp metric 100 \n"
 IP_ADDR = """2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000
     inet 198.51.100.23/24 brd 198.51.100.255 scope global dynamic noprefixroute eth0
@@ -69,7 +70,8 @@ Persistent Routes:
   None
 """
 # Made up, NOT from a real machine: a second interface whose rows come first and whose default route costs more,
-# so that the interface of the cheapest default route has to be picked. The Korean variant in the test replaces
+# so that the interface of the cheapest default route has to be picked, and a static route through that interface
+# to another network before its own subnet row. The Korean variant in the test replaces
 # the words on the assumption that a display language changes only those; only the numeric columns are read.
 ROUTE_PRINT = """===========================================================================
 Interface List
@@ -81,11 +83,11 @@ IPv4 Route Table
 ===========================================================================
 Active Routes:
 Network Destination        Netmask          Gateway       Interface  Metric
-          0.0.0.0          0.0.0.0     198.51.100.1    198.51.100.10     25
           0.0.0.0          0.0.0.0      203.0.113.1     203.0.113.40     90
+          0.0.0.0          0.0.0.0     198.51.100.1    198.51.100.10     25
         127.0.0.0        255.0.0.0         On-link         127.0.0.1    331
       203.0.113.0    255.255.255.0         On-link      203.0.113.40    291
-        224.0.0.0        240.0.0.0         On-link     198.51.100.10    281
+        192.0.2.0    255.255.255.0     198.51.100.1    198.51.100.10     26
      198.51.100.0    255.255.255.0         On-link     198.51.100.10    281
     198.51.100.10  255.255.255.255         On-link     198.51.100.10    281
    198.51.100.255  255.255.255.255         On-link     198.51.100.10    281
@@ -95,6 +97,7 @@ Network Destination        Netmask          Gateway       Interface  Metric
 Persistent Routes:
   None
 """
+# Windows `arp -a` in the shape the previous task's tests use; not taken from a machine in this task.
 ARP_A = """
 Interface: 198.51.100.10 --- 0xc
   Internet Address      Physical Address      Type

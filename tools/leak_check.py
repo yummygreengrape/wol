@@ -32,7 +32,11 @@ DEFAULT_VALUE_SOURCES = [
     os.path.join(CONFIG_DIR, "leak-patterns.txt"),
 ]
 
-MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
+# Six pairs with one separator throughout: ":" or "-", or a blank as in `route print` on Windows.
+# Blank-separated pairs are a MAC only when there are exactly six: a longer run is a hex dump.
+MAC_RE = re.compile(r"(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{2}:){5}|(?:[0-9A-Fa-f]{2}-){5}|"
+                    r"(?<![^0-9A-Za-z][0-9A-Fa-f]{2} )(?<!\A[0-9A-Fa-f]{2} )(?:[0-9A-Fa-f]{2} ){5}(?![0-9A-Fa-f]{2} [0-9A-Fa-f]{2}(?![0-9A-Fa-f])))"
+                    r"[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
 IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 HOME_PATH_RE = re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\\\?Users\\\\?)[A-Za-z0-9._-]+", re.IGNORECASE)
 NOREPLY_RE = re.compile(r"^[A-Za-z0-9._+-]+@users\.noreply\.github\.com$")

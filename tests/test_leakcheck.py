@@ -175,6 +175,18 @@ class LeakCheckTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("mac", out)
 
+    def test_generic_real_mac_with_blanks_as_route_print_shows_it(self):
+        self._commit_file("a.txt", " 15...%s ......Some Ethernet Controller\n" % REAL_MAC.replace(":", " "))
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("mac", out)
+
+    def test_documentation_mac_with_blanks_and_ordinary_hex_words_pass(self):
+        self._commit_file("a.txt", " 15...00 00 5e 00 53 b1 ......Controller\nff ff ff ff ff ff\n"
+                                   "be ad de ed fa ce d0\n12 34 56 78 9a\naa:bb-cc:dd-ee:ff\n")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+
     def test_generic_home_path(self):
         self._commit_file("a.txt", "path %s/.config\n" % HOME_PATH)
         rc, out = self._run()
