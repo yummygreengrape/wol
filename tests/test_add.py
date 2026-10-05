@@ -33,7 +33,10 @@ IP_ADDR = """2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel 
        valid_lft 80000sec preferred_lft 80000sec
 """
 IP_NEIGH = "198.51.100.1 dev eth0 lladdr 00:00:5e:00:53:02 REACHABLE\n"
-# `route print -4` keeps this shape in every display language: only the numeric columns are read.
+# `route print -4` as remembered, NOT taken from a real machine yet (to be replaced with the desktop's real output,
+# addresses changed, once POC-2 has it). Only the numeric columns are read, on the assumption that the words
+# (headers, "On-link") are what a display language changes; the Korean variant below is made the same way.
+# A second interface's rows come first here so that the interface of the default route has to be picked.
 ROUTE_PRINT = """===========================================================================
 Interface List
  12...00 00 5e 00 53 bb ......Intel(R) Ethernet Controller
@@ -45,7 +48,10 @@ IPv4 Route Table
 Active Routes:
 Network Destination        Netmask          Gateway       Interface  Metric
           0.0.0.0          0.0.0.0     198.51.100.1    198.51.100.10     25
+          0.0.0.0          0.0.0.0      203.0.113.1     203.0.113.40     90
         127.0.0.0        255.0.0.0         On-link         127.0.0.1    331
+      203.0.113.0    255.255.255.0         On-link      203.0.113.40    291
+        224.0.0.0        240.0.0.0         On-link     198.51.100.10    281
      198.51.100.0    255.255.255.0         On-link     198.51.100.10    281
     198.51.100.10  255.255.255.255         On-link     198.51.100.10    281
    198.51.100.255  255.255.255.255         On-link     198.51.100.10    281
@@ -264,6 +270,35 @@ class AddRouterTest(_Base):
             self.assertEqual((self.events, prompts), ([], []), argv)
         self.assertEqual(self.file_bytes(), before)
         self.assertIn("wol add router|device", wol.USAGE)
+
+
+class LocalFileProblemsTest(_Base):
+    """A local file that cannot be used is a configuration failure (3), as
+    for list and edit; only what the user asked for wrongly is 2."""
+
+    def test_broken_inventory_is_exit_3(self):
+        for text in ("{broken", '{"format": %d, "entries": {}}' % (wol.FORMAT_VERSION + 1)):
+            with open(wol.inventory_path(), "w") as fh:
+                fh.write(text)
+            for argv in (["add", "router"], ["add", "device"], ["remove", "device", "pc"], ["remove", "router", "home"]):
+                status, _, err, prompts = self.run_cli(argv, ["x", "y"])
+                self.assertEqual(status, wol.EXIT_FAIL, (argv, text))
+                self.assertIn("local inventory", err, (argv, text))
+                self.assertEqual(prompts, [], (argv, text))
+
+    def test_bad_node_name_file_is_exit_3(self):
+        with open(os.path.join(self.tmp, "node"), "w") as fh:
+            fh.write("bad name\n")
+        for argv in (["add", "router"], ["remove", "device", "pc"]):
+            status, _, err, prompts = self.run_cli(argv, ["x"])
+            self.assertEqual((status, prompts), (wol.EXIT_FAIL, []), argv)
+            self.assertIn("local inventory", err)
+
+    def test_what_was_asked_wrongly_is_still_exit_2(self):
+        self.assertEqual(self.run_cli(["add", "router"], ["home"])[0], wol.EXIT_USAGE)
+        self.assertEqual(self.run_cli(["add", "device"], ["pc"])[0], wol.EXIT_USAGE)
+        self.assertEqual(self.run_cli(["remove", "device", "nope"], [])[0], wol.EXIT_USAGE)
+        self.assertEqual(self.run_cli(["remove", "node", "laptop"], [])[0], wol.EXIT_USAGE)
 
 
 class AddDeviceTest(_Base):

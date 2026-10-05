@@ -99,6 +99,39 @@ class RemoveTest(unittest.TestCase):
         self.assertNotIn("mini", wol.live(self.inv(), "node"))
         self.assertNotIn("mini", wol.live(self.inv(), "dev"))
 
+    def run_with_change_during_the_question(self, argv, change):
+        """Answer yes, but before answering let a sync merge something in."""
+        def ask(prompt):
+            wol.save_inventory_file(wol.inventory_path(), change(self.inv()))
+            return "y"
+        out, err = io.StringIO(), io.StringIO()
+        status = wol.main(list(argv), stdout=out, stderr=err, ask_fn=ask, sync_fn=lambda: [])
+        return status, out.getvalue(), err.getvalue()
+
+    def test_what_a_sync_merged_in_during_the_question_is_kept(self):
+        status, _, err = self.run_with_change_during_the_question(
+            ["remove", "device", "pc"],
+            lambda inv: wol.set_entry(inv, "dev", "tv", dict(DEV_PC, mac="00:00:5e:00:53:30"), "mini", NOW + 10))
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertNotIn("pc", wol.live(self.inv(), "dev"))
+        self.assertIn("tv", wol.live(self.inv(), "dev"))                      # not overwritten by the copy read before asking
+
+    def test_a_router_that_got_a_device_during_the_question_is_not_removed(self):
+        status, out, err = self.run_with_change_during_the_question(
+            ["remove", "router", "empty"],
+            lambda inv: wol.set_entry(inv, "dev", "tv", dict(DEV_PC, mac="00:00:5e:00:53:30", net="empty"), "mini", NOW + 10))
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("device tv", err)
+        self.assertIn("empty", wol.live(self.inv(), "net"))
+        self.assertNotIn("removed", out)
+
+    def test_an_entry_removed_elsewhere_during_the_question(self):
+        status, out, err = self.run_with_change_during_the_question(
+            ["remove", "device", "pc"], lambda inv: wol.delete_entry(inv, "dev", "pc", "mini", NOW + 10))
+        self.assertEqual(status, wol.EXIT_USAGE)
+        self.assertIn("not in the inventory", err)
+        self.assertEqual(self.inv()["entries"]["dev/pc"]["by"], "mini")       # the other node's deletion mark stands
+
     def test_this_node_is_never_removed(self):
         before = self.file_bytes()
         status, _, err, prompts = self.run_cli(["remove", "node", "laptop"], ["y"])

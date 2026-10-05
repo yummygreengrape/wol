@@ -69,6 +69,11 @@ class LockBusy(InventoryError):
     """Another wol process holds the inventory lock."""
 
 
+class Refused(InventoryError):
+    """What was asked for cannot be done as asked (the name exists, is not
+    there, is this node): exit 2, unlike a broken local file (exit 3)."""
+
+
 class LocalConfigError(InventoryError):
     """This node's own setup is missing or unusable (exit 3, not a usage error)."""
 
@@ -1581,11 +1586,16 @@ def _check_port_text(text):
     return check_port(int(text))
 
 
+def _refuse_if(cond, msg):
+    if cond:
+        raise Refused(msg)
+
+
 def _save_new_entry(path, kind, name, data, by, now=None):
     """Add under the lock; the name is checked again against the file as it is now."""
     with inventory_lock(path):
         inv = load_inventory_file(path, now)
-        _need(name not in live(inv, kind), "%s %s is already in the inventory" % (KIND_NAMES[kind], name))
+        _refuse_if(name in live(inv, kind), "%s %s is already in the inventory" % (KIND_NAMES[kind], name))
         save_inventory_file(path, set_entry(inv, kind, name, data, by, now))
 
 
@@ -1599,7 +1609,7 @@ def add_router(path, by, ask, out, detect=None, now=None):
     input ends."""
     inv = load_inventory_file(path, now)
     name = _ask_new_name(ask, out, "net")
-    _need(name not in live(inv, "net"), "router %s is already in the inventory (wol edit changes it)" % name)
+    _refuse_if(name in live(inv, "net"), "router %s is already in the inventory (wol edit changes it)" % name)
     found = (detect or current_network)()
     if found:
         out.write("  (defaults are read from the network this node is on now)\n")
@@ -1621,7 +1631,7 @@ def add_device(path, by, ask, out, now=None):
     if not nets:
         raise LocalConfigError("no router in the inventory yet; add one first (wol add router)")
     name = _ask_new_name(ask, out, "dev")
-    _need(name not in live(inv, "dev"), "device %s is already in the inventory (wol edit changes it)" % name)
+    _refuse_if(name in live(inv, "dev"), "device %s is already in the inventory (wol edit changes it)" % name)
     data = {"mac": _ask_value(ask, out, "MAC", normalize_mac)}
 
     def known_net(value):
@@ -1643,17 +1653,26 @@ def describe_entry(inv, kind, name):
     return "%s %s  %s" % (KIND_NAMES[kind], name, "  ".join(cells))
 
 
+def _router_members(inv, name):
+    members = ["device %s" % n for n, d in live(inv, "dev").items() if d["net"] == name]
+    return members + ["node %s" % n for n, d in live(inv, "node").items() if d["net"] == name]
+
+
+def _check_removable(inv, kind, name, by):
+    _refuse_if(name not in live(inv, kind), "%s %s is not in the inventory" % (KIND_NAMES[kind], name))
+    _refuse_if(kind == "node" and name == by, "%s is this node; a node is removed from another node" % name)
+    members = _router_members(inv, name) if kind == "net" else []
+    if members:
+        raise LocalConfigError("router %s is still used by: %s; remove or move those first" % (name, ", ".join(members)))
+
+
 def remove_entry(path, by, kind, name, ask, out, now=None):
     """Show the entry, ask, mark it deleted. Returns the kinds removed (may
-    be empty). Raises InventoryError / LocalConfigError when it must not go."""
+    be empty). Raises Refused / LocalConfigError when it must not go. What
+    was checked before asking is checked again under the lock, against the
+    file as it is then (a sync may have merged something in meanwhile)."""
     inv = load_inventory_file(path, now)
-    _need(name in live(inv, kind), "%s %s is not in the inventory" % (KIND_NAMES[kind], name))
-    if kind == "net":
-        members = ["device %s" % n for n, d in live(inv, "dev").items() if d["net"] == name]
-        members += ["node %s" % n for n, d in live(inv, "node").items() if d["net"] == name]
-        if members:
-            raise LocalConfigError("router %s is still used by: %s; remove or move those first" % (name, ", ".join(members)))
-    _need(not (kind == "node" and name == by), "%s is this node; a node is removed from another node" % name)
+    _check_removable(inv, kind, name, by)
     out.write(describe_entry(inv, kind, name) + "\n")
     if not _ask_yes(ask, "Remove %s %s?" % (KIND_NAMES[kind], name)):
         return []
@@ -1664,6 +1683,7 @@ def remove_entry(path, by, kind, name, ask, out, now=None):
             kinds.append("dev")
     with inventory_lock(path):
         inv = load_inventory_file(path, now)
+        _check_removable(inv, kind, name, by)
         for k in kinds:
             if name in live(inv, k):
                 inv = delete_entry(inv, k, name, by, now)
@@ -1962,9 +1982,13 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         if args[0] not in KIND_WORDS:
             return usage()
         kind = KIND_WORDS[args[0]]
-        try:
-            if action == "remove":
+        if action == "remove":
+            try:
                 check_name(args[1], "name")
+            except InventoryError as exc:
+                stderr.write("wol: %s\n" % exc)
+                return EXIT_USAGE
+        try:
             me = self_name()
             if me is None:
                 stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
@@ -1990,12 +2014,15 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             if changed:
                 _print_sync_problems(sync_fn(), stderr)
             return add_node_fn(changed) if also_node else EXIT_OK
+        except Refused as exc:                    # the name exists / is not there / is this node
+            stderr.write("wol: %s\n" % exc)
+            return EXIT_USAGE
         except (LockBusy, LocalConfigError) as exc:
             stderr.write("wol: %s\n" % exc)
             return EXIT_FAIL
-        except InventoryError as exc:
-            stderr.write("wol: %s\n" % exc)
-            return EXIT_USAGE
+        except InventoryError as exc:             # as for list and edit: a local file that cannot be used is 3
+            stderr.write("wol: local inventory: %s\n" % exc)
+            return EXIT_FAIL
         except (OSError, UnicodeDecodeError) as exc:
             stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
             return EXIT_FAIL
