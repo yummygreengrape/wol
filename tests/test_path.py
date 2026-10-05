@@ -116,6 +116,7 @@ class StartupFileTest(unittest.TestCase):
         os.remove(path)
         self.assertEqual(wol.ensure_path("macos", self.home, entries(["/usr/bin"], None)), [(path, "not seen")])
 
+    @unittest.skipIf(sys.platform.startswith("win"), "a PATH with : separators (a Windows temp folder has a : in it)")
     def test_zsh_output_with_a_trailing_slash_or_printed_lines(self):
         class Out:
             returncode = 0
