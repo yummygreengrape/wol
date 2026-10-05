@@ -504,6 +504,82 @@ def in_network(net, runner=None, platform=None, toucher=None):
     return False, "gateway %s has a different MAC (another network with the same addresses)" % net["gateway_ip"]
 
 
+def _command_text(runner, argv):
+    try:
+        proc = runner(argv)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    out = proc.stdout
+    return out.decode("utf-8", "replace") if isinstance(out, bytes) else (out or "")
+
+
+def _ipv4_or_none(text):
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+_IFACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+
+
+def current_network(runner=None, platform=None, toucher=None):
+    """What can be read about the network this node's default route uses:
+    {"gateway_ip", "gateway_mac", "broadcast"}, each only if it was found.
+    Offered as defaults by `wol add router`; nothing here is trusted further.
+
+    macOS: route -n get default, ifconfig <interface>. Linux: ip -4 route show
+    default, ip -4 addr show dev <interface>. Windows: route print -4, of
+    which only the numeric columns are read (the words are translated)."""
+    platform = platform or sys.platform
+    runner = runner or (lambda cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5))
+    gateway = broadcast = None
+    if platform.startswith("win"):
+        rows = []
+        for line in _command_text(runner, ["route", "print", "-4"]).splitlines():
+            cells = line.split()
+            if len(cells) >= 5 and all(_ipv4_or_none(c) for c in (cells[0], cells[1], cells[-2])) and cells[-1].isdigit():
+                rows.append(cells)
+        defaults = sorted((int(c[-1]), c) for c in rows if c[0] == c[1] == "0.0.0.0" and _ipv4_or_none(c[2]))
+        if defaults:
+            cells = defaults[0][1]
+            gateway, iface = cells[2], ipaddress.IPv4Address(cells[-2])
+            for c in rows:
+                if c[-2] != str(iface) or c[1] in ("0.0.0.0", "255.255.255.255"):
+                    continue
+                try:
+                    net = ipaddress.IPv4Network("%s/%s" % (c[0], c[1]))
+                except ValueError:
+                    continue
+                if iface in net and not net.is_multicast:
+                    broadcast = str(net.broadcast_address)
+                    break
+    else:
+        linux = platform.startswith("linux")
+        text = _command_text(runner, ["ip", "-4", "route", "show", "default"] if linux else ["route", "-n", "get", "default"])
+        if linux:
+            m = re.search(r"^default via (\S+) dev (\S+)", text, re.M)
+            found = m.groups() if m else (None, None)
+        else:
+            g, i = re.search(r"^\s*gateway:\s*(\S+)", text, re.M), re.search(r"^\s*interface:\s*(\S+)", text, re.M)
+            found = (g.group(1) if g else None, i.group(1) if i else None)
+        gateway = _ipv4_or_none(found[0] or "")
+        if gateway and found[1] and _IFACE_RE.fullmatch(found[1]):
+            text = _command_text(runner, ["ip", "-4", "addr", "show", "dev", found[1]] if linux else ["ifconfig", found[1]])
+            m = re.search(r"\binet \S+ (?:.*? )?(?:brd|broadcast) (\S+)", text)
+            broadcast = _ipv4_or_none(m.group(1)) if m else None
+    result = {}
+    if gateway:
+        result["gateway_ip"] = gateway
+        (toucher or touch_host)(gateway)
+        macs, _ = read_arp(gateway, runner, platform)
+        if len(macs) == 1:
+            result["gateway_mac"] = macs.pop()
+        if broadcast:
+            result["broadcast"] = broadcast
+    return result
+
+
 def magic_packet(mac):
     return b"\xff" * 6 + bytes.fromhex(normalize_mac(mac).replace(":", "")) * 16
 
@@ -1348,6 +1424,150 @@ def serve_inventory_path():
 
 
 # ---------------------------------------------------------------------------
+# Adding and removing entries by answering questions
+#
+# `wol add router|device` asks for one value at a time and asks again after
+# an answer that does not pass the format check; an empty answer takes the
+# default shown in [brackets]. End of input cancels and changes nothing.
+# `wol remove <kind> <name>` shows the entry and asks y/N (default no).
+# Entries are saved under the lock with this node as the changing node, so
+# they spread with the next sync like any other edit.
+# ---------------------------------------------------------------------------
+
+KIND_WORDS = {"router": "net", "node": "node", "device": "dev"}
+KIND_NAMES = {kind: word for word, kind in KIND_WORDS.items()}
+
+
+def _ask_value(ask, out, label, check, default=None, note=""):
+    """One checked answer. default=None: an answer is required; default="":
+    an empty answer means "none"."""
+    shown = " [%s]" % default if default else " %s" % note if note else ""
+    while True:
+        answer = ask("%s%s: " % (label, shown)).strip()
+        if not answer:
+            if default is None:
+                out.write("  a value is needed\n")
+                continue
+            if default == "":
+                return ""
+            answer = default
+        try:
+            return check(answer)
+        except InventoryError as exc:
+            out.write("  %s\n" % _clean(str(exc)))
+
+
+def _ask_yes(ask, question):
+    """y/N, default no. End of input is a no."""
+    try:
+        return ask("%s [y/N]: " % question).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _check_port_text(text):
+    _need(re.fullmatch(r"[0-9]{1,5}", text) is not None, "port must be a number 1-65535 (got %r)" % text)
+    return check_port(int(text))
+
+
+def _save_new_entry(path, kind, name, data, by, now=None):
+    """Add under the lock; the name is checked again against the file as it is now."""
+    with inventory_lock(path):
+        inv = load_inventory_file(path, now)
+        _need(name not in live(inv, kind), "%s %s is already in the inventory" % (KIND_NAMES[kind], name))
+        save_inventory_file(path, set_entry(inv, kind, name, data, by, now))
+
+
+def _ask_new_name(ask, out, kind):
+    return _ask_value(ask, out, "%s name" % KIND_NAMES[kind], lambda v: check_new_name(v, "name"))
+
+
+def add_router(path, by, ask, out, detect=None, now=None):
+    """Ask for a network entry and save it. Returns its name. Raises
+    InventoryError (nothing saved) for a name that exists, EOFError when the
+    input ends."""
+    inv = load_inventory_file(path, now)
+    name = _ask_new_name(ask, out, "net")
+    _need(name not in live(inv, "net"), "router %s is already in the inventory (wol edit changes it)" % name)
+    found = (detect or current_network)()
+    if found:
+        out.write("  (defaults are read from the network this node is on now)\n")
+    data = {"gateway_ip": _ask_value(ask, out, "gateway IP", lambda v: check_ipv4(v, "gateway"), found.get("gateway_ip")),
+            "gateway_mac": _ask_value(ask, out, "gateway MAC", normalize_mac, found.get("gateway_mac")),
+            "broadcast": _ask_value(ask, out, "broadcast address", lambda v: check_ipv4(v, "broadcast"), found.get("broadcast"))}
+    port = _ask_value(ask, out, "magic packet port", _check_port_text, "", "(empty = %d)" % WOL_PORT)
+    if port != "":
+        data["port"] = port
+    _save_new_entry(path, "net", name, data, by, now)
+    out.write("added router %s\n" % name)
+    return name
+
+
+def add_device(path, by, ask, out, now=None):
+    """Ask for a device entry and save it. Returns its name."""
+    inv = load_inventory_file(path, now)
+    nets = list(live(inv, "net"))
+    if not nets:
+        raise LocalConfigError("no router in the inventory yet; add one first (wol add router)")
+    name = _ask_new_name(ask, out, "dev")
+    _need(name not in live(inv, "dev"), "device %s is already in the inventory (wol edit changes it)" % name)
+    data = {"mac": _ask_value(ask, out, "MAC", normalize_mac)}
+
+    def known_net(value):
+        _need(value in nets, "no router named %r (routers: %s)" % (value, ", ".join(nets)))
+        return value
+    data["net"] = _ask_value(ask, out, "router", known_net, nets[0] if len(nets) == 1 else None,
+                             "(%s)" % ", ".join(nets))
+    host = _ask_value(ask, out, "address to check that it is up", lambda v: check_host(v, "check host"), "",
+                      "(empty = do not wait for it)")
+    if host:
+        data["check"] = "tcp:%s:%d" % (host, _ask_value(ask, out, "port to check", _check_port_text, "22"))
+    _save_new_entry(path, "dev", name, data, by, now)
+    out.write("added device %s\n" % name)
+    return name
+
+
+def describe_entry(inv, kind, name):
+    cells = [_cell(kind, col, live(inv, kind)[name].get(col)) for col in TABLE_COLUMNS[kind]]
+    return "%s %s  %s" % (KIND_NAMES[kind], name, "  ".join(cells))
+
+
+def remove_entry(path, by, kind, name, ask, out, now=None):
+    """Show the entry, ask, mark it deleted. Returns the kinds removed (may
+    be empty). Raises InventoryError / LocalConfigError when it must not go."""
+    inv = load_inventory_file(path, now)
+    _need(name in live(inv, kind), "%s %s is not in the inventory" % (KIND_NAMES[kind], name))
+    if kind == "net":
+        members = ["device %s" % n for n, d in live(inv, "dev").items() if d["net"] == name]
+        members += ["node %s" % n for n, d in live(inv, "node").items() if d["net"] == name]
+        if members:
+            raise LocalConfigError("router %s is still used by: %s; remove or move those first" % (name, ", ".join(members)))
+    _need(not (kind == "node" and name == by), "%s is this node; a node is removed from another node" % name)
+    out.write(describe_entry(inv, kind, name) + "\n")
+    if not _ask_yes(ask, "Remove %s %s?" % (KIND_NAMES[kind], name)):
+        return []
+    kinds = [kind]
+    if kind == "node" and name in live(inv, "dev"):
+        out.write(describe_entry(inv, "dev", name) + "\n")
+        if _ask_yes(ask, "Also remove the device %s (it could then no longer be woken)?" % name):
+            kinds.append("dev")
+    with inventory_lock(path):
+        inv = load_inventory_file(path, now)
+        for k in kinds:
+            if name in live(inv, k):
+                inv = delete_entry(inv, k, name, by, now)
+        save_inventory_file(path, inv)
+    for k in kinds:
+        out.write("removed %s %s\n" % (KIND_NAMES[k], name))
+    return kinds
+
+
+def _add_node_not_yet(name, err):
+    err.write("wol: adding a node is not available in this build yet\n")
+    return EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
 # Command line
 #
 # Actions are words, options start with "-":
@@ -1360,6 +1580,8 @@ def serve_inventory_path():
 #   wol status [<name>]        sync, say up / down / no check; sends nothing
 #   wol nodes                  sync, list the nodes with this run's sync result
 #   wol edit                   sync, edit the list as a table, sync again
+#   wol add router|device      sync, ask for the values, save, sync again
+#   wol remove <kind> <name>   sync, show the entry, ask y/N, mark deleted, sync again
 #   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
 #   wol help | -h | --help | --version
 #   wol serve                  what the restricted key runs (no sync)
@@ -1378,6 +1600,8 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol status [<name>]           up / down / no check; sends nothing
        wol nodes                     nodes and what this run's sync did with each
        wol edit                      edit networks, devices and nodes as a table
+       wol add router|device         add an entry by answering questions
+       wol remove router|node|device <name>
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE
        wol help | --version
@@ -1536,11 +1760,12 @@ def admin_main(argv, stdout, stderr, runner=None, now=None):
 
 # Positional arguments each action takes: (fewest, most).
 _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0), "edit": (0, 0), "help": (0, 0),
-                "version": (0, 0)}
+                "version": (0, 0), "add": (1, 1), "remove": (2, 2)}
 
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
-         sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None):
+         sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
+         ask_fn=None, detect_fn=None, add_node_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -1552,6 +1777,8 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     clock = clock or time.monotonic
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
     edit_fn = edit_fn or (lambda path, me: edit_inventory(path, me, err=stderr))
+    ask_fn = ask_fn or input
+    add_node_fn = add_node_fn or (lambda name: _add_node_not_yet(name, stderr))
 
     def usage():
         stderr.write(USAGE + "\n")
@@ -1614,6 +1841,47 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         elif status == EXIT_OK:
             stdout.write("no changes\n")
         return status
+    if action in ("add", "remove"):
+        if args[0] not in KIND_WORDS:
+            return usage()
+        kind = KIND_WORDS[args[0]]
+        try:
+            if action == "remove":
+                check_name(args[1], "name")
+            me = self_name()
+            if me is None:
+                stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
+                return EXIT_FAIL
+            if action == "add" and kind == "node":
+                return add_node_fn(None)
+            _print_sync_problems(sync_fn(), stderr)
+            path, also_node = inventory_path(), False
+            try:
+                if action == "remove":
+                    changed = remove_entry(path, me, kind, args[1], ask_fn, stdout)
+                    if not changed:
+                        stdout.write("nothing changed\n")
+                elif kind == "net":
+                    changed = add_router(path, me, ask_fn, stdout, detect_fn)
+                else:
+                    changed = add_device(path, me, ask_fn, stdout)
+                    also_node = changed not in live(load_inventory_file(path), "node") and _ask_yes(
+                        ask_fn, "Also set %s up as a node (it could then wake others on its network)?" % changed)
+            except EOFError:
+                stdout.write("\ncancelled; nothing changed\n")
+                return EXIT_OK
+            if changed:
+                _print_sync_problems(sync_fn(), stderr)
+            return add_node_fn(changed) if also_node else EXIT_OK
+        except (LockBusy, LocalConfigError) as exc:
+            stderr.write("wol: %s\n" % exc)
+            return EXIT_FAIL
+        except InventoryError as exc:
+            stderr.write("wol: %s\n" % exc)
+            return EXIT_USAGE
+        except (OSError, UnicodeDecodeError) as exc:
+            stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
+            return EXIT_FAIL
     name = args[0] if args else None
     if name is not None:
         try:

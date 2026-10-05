@@ -42,8 +42,16 @@ wol list              devices that can be woken
 wol status [<name>]   up / down / no check, without sending anything
 wol nodes             nodes and what this run's sync did with each
 wol edit              edit networks, devices and nodes as a table
+wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port
+wol add device        add a device: asks for its name, MAC, router and what to check to see that it is up
+wol remove router|node|device <name>
 wol help
 ```
+
+`wol add` asks one question at a time, asks again when an answer is not well formed, and takes the value shown in
+`[brackets]` on an empty answer. `add router` offers what it can read from the network this node is on now (default
+route, that interface's broadcast address, the gateway's ARP entry). `wol remove` shows the entry and asks `y/N`
+(default no); a router that still has devices or nodes is not removed, and a node is never removed from itself.
 
 Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`, `--version`). The flag forms of
 version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
