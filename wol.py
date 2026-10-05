@@ -17,6 +17,7 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1782,6 +1783,16 @@ def _win_copy_group(source, target):
         kernel.LocalFree(descriptor)
 
 
+def _stat_or_none(path, look=None):
+    """The stat result of path, or None when there is no such file. Every
+    other failure is raised: "cannot tell" must never be read as "no file"
+    (os.path.exists and os.path.islink answer False for any error)."""
+    try:
+        return (look or os.stat)(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def _sddl_key(sddl):
     """What has to be the same before and after a replacement: owner,
     group, whether the ACL is protected from inheritance, and the ACL
@@ -1830,13 +1841,22 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None, copy_group
         raise LocalConfigError("%s: %s; replacing it would change its group. Change the file by hand" % (path, exc))
     old_name = os.path.join(os.path.dirname(path), ".wol-authkeys-old-%s" % os.urandom(6).hex())
     ok, error = replace_file(path, tmp, old_name)
-    if not ok:
-        if not os.path.exists(path) and os.path.exists(old_name):
+    if not ok:                                    # where the file is now is looked at, not assumed
+        try:
+            there, aside = _stat_or_none(path) is not None, _stat_or_none(old_name) is not None
+        except OSError as exc:
+            raise ChangeNotUndone("ReplaceFileW failed (error %d) and it cannot be seen where the file is now (%s: %s); "
+                                  "look for %s and %s" % (error, type(exc).__name__, exc, path, old_name))
+        if aside and not there:
             try:
                 os.rename(old_name, path)         # error 1177: the replaced file was left under the backup name
             except OSError as exc:
-                raise ChangeNotUndone("ReplaceFileW failed (error %d) and left the file as %s; moving it back failed "
-                                      "(%s). Rename it to %s by hand" % (error, old_name, exc, path))
+                raise ChangeNotUndone("ReplaceFileW failed (error %d) and left the file that was being replaced as %s, "
+                                      "with nothing under %s; moving it back failed (%s)" % (error, old_name, path, exc))
+        elif aside or not there:                  # not a state the documentation of ReplaceFileW describes
+            raise ChangeNotUndone("ReplaceFileW failed (error %d) and %s; look at the folder of %s (the file that was "
+                                  "being replaced may be %s)" % (error, "the file is under neither name" if not there
+                                                                 else "left files under both names", path, old_name))
         raise OSError("ReplaceFileW failed (error %d); %s is as it was" % (error, path))
     try:
         same = _sddl_key(security(path)) == _sddl_key(before)
@@ -1854,13 +1874,19 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None, copy_group
         os.unlink(old_name)                       # file (same ACL as the file had) is not a reason to fail
 
 
-def write_in_place_of(path, data, os_name=None, replace=None):
+_LOOK = object()
+
+
+def write_in_place_of(path, data, os_name=None, replace=None, old=_LOOK):
     """Put data in place of path in one step (never a half-written file):
     temporary file in the same folder, then replace. An existing file keeps
-    its owner and mode (Windows: owner and ACL); a new one is 0600."""
+    its owner and mode (Windows: owner and ACL); a new one is 0600. `old` is
+    the stat result of the file as the caller saw it (None: there was none);
+    its owner, group and mode are the ones the result gets."""
     os_name = os_name or this_os()
     folder = os.path.dirname(path)
-    old = os.stat(path) if os.path.exists(path) else None
+    if old is _LOOK:
+        old = _stat_or_none(path)
     if old is None:
         if os_name == "windows":
             raise LocalConfigError("%s does not exist; create it by hand with the right owner and ACL, then run "
@@ -1886,58 +1912,73 @@ def write_in_place_of(path, data, os_name=None, replace=None):
                                                "would change the group. Change the file by hand" % path)
                 os.chmod(tmp, old.st_mode & 0o7777)
             (replace or os.replace)(tmp, path)
-    finally:
-        if os.path.exists(tmp):
+    finally:                                      # a temporary file left over is never what the caller hears about
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
 
 
 def edit_authorized_keys(path, change, backup_dir, os_name=None, replace=None):
     """Apply change() to the file. Returns (what happened, old bytes, backup
-    path or None when nothing was changed, new bytes or None). The old
-    content is in backup_dir before anything is replaced.
+    path or None when nothing was changed, new bytes or None, the stat
+    result of the file before or None if there was none). The old content is
+    in backup_dir before anything is replaced. Whether the file is there is
+    looked at once, and that one answer is used throughout.
 
     What it raises says where the file stands: LocalConfigError = the file
     is as it was (also every file error up to and including the replacement
     itself, which either happens or does not); ChangeNotUndone = it was
     changed or moved aside and could not be put back."""
-    if os.path.islink(path):
-        raise LocalConfigError("%s is a symbolic link; change the file it points to by hand" % path)
     try:
+        link = _stat_or_none(path, os.lstat)
+        if link is not None and stat.S_ISLNK(link.st_mode):
+            raise LocalConfigError("%s is a symbolic link; change the file it points to by hand" % path)
+        before = _stat_or_none(path)
         old = b""
-        if os.path.exists(path):
-            if os.path.getsize(path) > AUTHKEYS_MAX_BYTES:
+        if before is not None:
+            if before.st_size > AUTHKEYS_MAX_BYTES:
                 raise LocalConfigError("%s is larger than %d bytes; change it by hand" % (path, AUTHKEYS_MAX_BYTES))
             with open(path, "rb") as fh:
                 old = fh.read()
         new, what = change(old)
         if new is None:
-            return what, old, None, None
-        if not os.path.exists(path) and (os_name or this_os()) == "windows":
+            return what, old, None, None, before
+        if before is None and (os_name or this_os()) == "windows":
             raise LocalConfigError("%s does not exist; create it by hand with the right owner and ACL, then run this "
                                    "again" % path)
         os.makedirs(backup_dir, mode=0o700, exist_ok=True)
         backup = os.path.join(backup_dir, "authorized_keys-%d-%s" % (now_ms(), os.urandom(3).hex()))
         with open(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as fh:
             fh.write(old)
-        before = os.stat(path) if os.path.exists(path) else None
-        write_in_place_of(path, new, os_name, replace)
     except OSError as exc:
         raise LocalConfigError("%s could not be changed (%s: %s)" % (path, type(exc).__name__, exc))
     try:
-        after = os.stat(path)
-        same = (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid) \
-            if before is not None else True
-    except OSError:
-        same = False                              # cannot tell: treat it as changed
-    if before is not None and (os_name or this_os()) != "windows" and not same:
+        write_in_place_of(path, new, os_name, replace, before)
+    except ChangeNotUndone as exc:
+        raise ChangeNotUndone("%s; the content before the change is also in %s" % (exc, backup))
+    except OSError as exc:
+        raise LocalConfigError("%s could not be changed (%s: %s)" % (path, type(exc).__name__, exc))
+
+    def same_as_before():
         try:
-            write_in_place_of(path, old, os_name, replace)
+            after = os.stat(path)
+        except OSError:
+            return False                          # cannot tell: treat it as changed
+        return (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid)
+    if before is not None and (os_name or this_os()) != "windows" and not same_as_before():
+        try:                                      # the old content, with the owner, group and mode from before the edit
+            write_in_place_of(path, old, os_name, replace, before)
+            undone = same_as_before()
+            why = "owner, group or mode are still not what they were"
+        except ChangeNotUndone:
+            raise
         except (OSError, InventoryError) as exc:
-            raise ChangeNotUndone("owner or mode of %s changed with the edit and the old content could not be put back "
-                                  "(%s); a copy of it is %s" % (path, exc, backup))
-        raise LocalConfigError("owner or mode of %s changed with the edit; the old content was put back (copy: %s)"
-                               % (path, backup))
-    return what, old, backup, new
+            undone, why = False, "%s" % exc
+        if not undone:
+            raise ChangeNotUndone("owner or mode of %s changed with the edit and it could not be made what it was "
+                                  "(%s); a copy of the content before is %s" % (path, why, backup))
+        raise LocalConfigError("owner or mode of %s changed with the edit, so the edit was undone: content, owner and "
+                               "mode are what they were (copy: %s)" % (path, backup))
+    return what, old, backup, new, before
 
 
 def _marker(pending_dir, kind, token):
@@ -1991,16 +2032,20 @@ def other_lines_of_key(data, pubkey):
             if not row.lstrip().startswith("#") and _serve_key(row) is None and wanted.search(row.strip("\r\n"))]
 
 
-def _undo_change(path, action, pubkey, old, written, existed, os_name, replace):
+def _undo_change(path, action, pubkey, old, written, before, os_name, replace):
     """Put back what the change did. If the file is still what was written,
     that is the old content exactly; if someone changed it meanwhile, only
     the change itself is undone (our line taken out, or the removed lines
-    appended again) and their edit stays."""
+    appended again) and their edit stays. `before` is the stat result from
+    before the change (None: the file was not there): its owner, group and
+    mode are what the file gets, and nothing here asks again whether the
+    file exists. A file that is gone or unreadable now raises, which is
+    reported as not put back."""
     with open(path, "rb") as fh:
         current = fh.read()
     if current == written:
-        if existed:
-            write_in_place_of(path, old, os_name, replace)
+        if before is not None:
+            write_in_place_of(path, old, os_name, replace, before)
         else:
             os.unlink(path)
         return
@@ -2014,7 +2059,7 @@ def _undo_change(path, action, pubkey, old, written, existed, os_name, replace):
         undone = (text + (eol if text and not text.endswith("\n") else "") + "".join(row + eol for row in removed)
                   ).encode("utf-8", "surrogateescape")
     if undone is not None:
-        write_in_place_of(path, undone, os_name, replace)
+        write_in_place_of(path, undone, os_name, replace, before if before is not None else os.stat(path))
 
 
 def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir=None, pending_dir=None, line=None,
@@ -2049,7 +2094,7 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
     if token is not None:
         try:
             import signal
-            for name in ("SIGTERM", "SIGHUP"):
+            for name in ("SIGTERM", "SIGHUP", "SIGINT"):
                 if hasattr(signal, name):
                     handlers[getattr(signal, name)] = signal.signal(getattr(signal, name), lambda *a: stopped.append(1))
         except ValueError:
@@ -2061,20 +2106,19 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                 for kind in MARKER_KINDS:
                     if os.path.exists(_marker(pending_dir, kind, token)):
                         raise LocalConfigError("a change with this confirmation token was already started; use a new token")
-            existed = os.path.exists(path)
-            what, old, backup, written = edit_authorized_keys(path, serve_line_change(action, pubkey, line), backup_dir,
-                                                              os_name, replace)
+            what, old, backup, written, before = edit_authorized_keys(
+                path, serve_line_change(action, pubkey, line), backup_dir, os_name, replace)
             if what == "differs":
                 say("%s: %s: this key already has a wol line with another command; remove that line first"
                     % (path, UNCHANGED_TEXT))
                 return EXIT_FAIL
-            if backup is None:
-                say("%s: %s" % (path, what))
-                return EXIT_OK
-            if action == "add" and other_lines_of_key(written, pubkey):
+            if action == "add" and other_lines_of_key(old if backup is None else written, pubkey):
                 say("%s: WARNING: this key also has a line in this file that is not the wol line. sshd goes by the first "
                     "line that accepts a key, so that line may give this key more than wol requests (even a full login); "
                     "remove it if it is not meant to be there" % path)
+            if backup is None:
+                say("%s: %s" % (path, what))
+                return EXIT_OK
             if token is None:
                 say("%s: %s (the content before is in %s)" % (path, what, backup))
                 return EXIT_OK
@@ -2098,8 +2142,8 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                 problem = None
                 if not confirmed:                 # first the file, then anything else
                     try:
-                        _undo_change(path, action, pubkey, old, written, existed, os_name, replace)
-                    except (OSError, InventoryError) as exc:
+                        _undo_change(path, action, pubkey, old, written, before, os_name, replace)
+                    except (OSError, InventoryError, ChangeNotUndone) as exc:
                         problem = exc
                 for kind in MARKER_KINDS:
                     with contextlib.suppress(OSError):
@@ -2122,9 +2166,10 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
 def _read_authkeys_text(path):
     """The file as text for the read-only questions (a symbolic link is read
     like any file; only changing it is refused). "" if there is none."""
-    if not os.path.exists(path):
+    there = _stat_or_none(path)                   # a look that fails is an error, not "no lines"
+    if there is None:
         return ""
-    if os.path.getsize(path) > AUTHKEYS_MAX_BYTES:
+    if there.st_size > AUTHKEYS_MAX_BYTES:
         raise LocalConfigError("%s is larger than %d bytes; look at it by hand" % (path, AUTHKEYS_MAX_BYTES))
     with open(path, "rb") as fh:
         return fh.read().decode("utf-8", "surrogateescape")

@@ -5,6 +5,7 @@ a failure while writing leaves the old file; and a change asked for by
 another node is kept only if a new login confirms it after the file was
 replaced, otherwise the old content is put back."""
 
+import errno
 import io
 import os
 import shutil
@@ -213,14 +214,76 @@ class AppendTest(_Base):
     def test_a_mode_that_changed_with_the_replacement_is_caught_and_undone(self):
         old = (LOGIN + "\n").encode()
         self.write(old, 0o600)
+        calls = []
 
-        def replace(tmp, path):                  # something (an odd file system, another tool) leaves another mode
+        def replace(tmp, path):                  # something (an odd file system, another tool) leaves another mode, once
             os.replace(tmp, path)
-            os.chmod(path, 0o644)
+            calls.append(path)
+            if len(calls) == 1:
+                os.chmod(path, 0o644)
         with self.assertRaises(wol.LocalConfigError) as caught:
             self.apply("add", KEY_A, replace=replace)
         self.assertIn("owner or mode", str(caught.exception))
-        self.assertEqual(self.read(), old)                                      # the old content was put back
+        self.assertNotIn(wol.PUT_BACK_TEXT, str(caught.exception))              # "not changed" is its own answer
+        self.assertEqual(self.read(), old)                                      # the old content is back ...
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)       # ... with the mode from before the edit
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
+    def test_a_mode_that_cannot_be_made_what_it_was_is_not_called_unchanged(self):
+        old = (LOGIN + "\n").encode()
+        self.write(old, 0o600)
+
+        def always(tmp, path):                    # the mode comes out wrong every time
+            os.replace(tmp, path)
+            os.chmod(path, 0o644)
+        with self.assertRaises(wol.ChangeNotUndone) as caught:
+            self.apply("add", KEY_A, replace=always)
+        self.assertIn("still not what they were", str(caught.exception))
+        self.assertIn(os.path.join(self.backup, os.listdir(self.backup)[0]), str(caught.exception))
+        calls = []
+
+        def once_then_fails(tmp, path):           # ... or the old content cannot be written back at all
+            calls.append(path)
+            if len(calls) > 1:
+                raise OSError("disk full")
+            os.replace(tmp, path)
+            os.chmod(path, 0o644)
+        self.write(old, 0o600)
+        with self.assertRaises(wol.ChangeNotUndone) as caught:
+            self.apply("add", KEY_A, replace=once_then_fails)
+        self.assertIn("disk full", str(caught.exception))
+        self.assertIn(line_for(KEY_A).encode(), self.read())                    # it says so because the change is still there
+
+    def test_a_temporary_file_that_cannot_be_removed_hides_nothing(self):
+        self.write((LOGIN + "\n").encode())
+
+        def not_undone(tmp, path):
+            raise wol.ChangeNotUndone("moved aside")
+        real_unlink = os.unlink
+
+        def unlink(path, *a, **k):
+            if os.path.basename(path).startswith(".wol-authkeys-"):
+                raise PermissionError("temporary file in use")
+            return real_unlink(path, *a, **k)
+        with mock.patch.object(wol.os, "unlink", unlink):
+            with self.assertRaises(wol.ChangeNotUndone) as caught:               # not "could not be changed (PermissionError ...)"
+                self.apply("add", KEY_A, replace=not_undone)
+        self.assertIn("moved aside", str(caught.exception))
+        self.assertIn("the content before the change is also in", str(caught.exception))
+        for name in os.listdir(self.ssh):
+            if name != "authorized_keys":
+                real_unlink(os.path.join(self.ssh, name))
+
+    def test_already_there_still_points_out_another_line_of_the_same_key(self):
+        self.write((KEY_A + "\n" + line_for(KEY_A) + "\n").encode())
+        status, out = self.apply("add", KEY_A)
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("already", out)
+        self.assertIn("WARNING", out)
+        self.write((line_for(KEY_A) + "\n").encode())
+        self.assertNotIn("WARNING", self.apply("add", KEY_A)[1])
+        self.write((KEY_A + "\n").encode())
+        self.assertNotIn("WARNING", self.apply("remove", KEY_A)[1])               # remove: "not there", nothing to warn about
 
     def test_reading_back_is_not_needed_after_the_replacement(self):
         # (what was written is known; nothing is read again outside the part that undoes the change on failure)
@@ -524,30 +587,48 @@ class ConfirmTest(_Base):
         with mock.patch.object(wol.os, "stat", stat_fails_once_after):
             with self.assertRaises(wol.LocalConfigError) as caught:
                 self.apply("add", KEY_A)
-        self.assertIn("put back", str(caught.exception))
+        self.assertIn("the edit was undone", str(caught.exception))
         self.assertEqual((seen, self.read()), ([1], old))
+
+    def test_a_put_back_that_leaves_the_file_aside_is_reported_with_the_backup_and_no_marker(self):
+        self.write((LOGIN + "\n").encode())
+        calls = []
+
+        def replace(tmp, path):                   # as the Windows replacement does when it cannot move the file back
+            calls.append(path)
+            if len(calls) > 1:
+                raise wol.ChangeNotUndone("left the file that was being replaced as .wol-authkeys-old-x")
+            os.replace(tmp, path)
+        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, replace=replace)
+        self.assertEqual(status, wol.EXIT_FAIL)                                 # reported, not an exception past the report
+        self.assertIn(wol.NOT_PUT_BACK_TEXT, out)
+        self.assertIn(".wol-authkeys-old-x", out)
+        self.assertIn(os.path.join(self.backup, os.listdir(self.backup)[0]), out)
+        self.assertEqual(os.listdir(self.pending), [])
 
     @unittest.skipIf(sys.platform.startswith("win"), "POSIX signals")
     def test_a_signal_while_the_file_is_being_replaced_puts_it_back(self):
         import signal
         old = (LOGIN + "\n").encode()
-        self.write(old)
-        calls = []
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.write(old)
+            calls = []
 
-        def replace(tmp, path):
-            os.replace(tmp, path)
-            calls.append(path)
-            if len(calls) == 1:
-                os.kill(os.getpid(), signal.SIGTERM)                            # arrives before the wait has started
-        before = signal.getsignal(signal.SIGTERM)
-        slept = []
-        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=30, sleep=slept.append, replace=replace)
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("stopped by a signal", out)
-        self.assertEqual(self.read(), old)
-        self.assertEqual(slept, [])                                             # it did not wait 30 s first
-        self.assertEqual(os.listdir(self.pending), [])
-        self.assertIs(signal.getsignal(signal.SIGTERM), before)                 # our handler is gone again
+            def replace(tmp, path):
+                os.replace(tmp, path)
+                calls.append(path)
+                if len(calls) == 1:
+                    os.kill(os.getpid(), signum)                                # arrives before the wait has started
+            before = signal.getsignal(signum)
+            slept = []
+            status, out = self.apply("add", KEY_A, os.urandom(16).hex(), wait_seconds=30, sleep=slept.append, replace=replace)
+            self.assertEqual(status, wol.EXIT_FAIL, signum)
+            self.assertIn("stopped by a signal", out)
+            self.assertIn(wol.PUT_BACK_TEXT, out)
+            self.assertEqual(self.read(), old)
+            self.assertEqual(slept, [])                                         # it did not wait 30 s first
+            self.assertEqual(os.listdir(self.pending), [])
+            self.assertIs(signal.getsignal(signum), before)                     # our handler is gone again
 
     def test_markers_left_from_before_refuse_the_change(self):
         self.write((LOGIN + "\n").encode())
@@ -692,6 +773,12 @@ class CommandTest(_Base):
         self.assertIn("not known", out)
         self.assertNotIn(wol.UNCHANGED_TEXT, out)
         self.assertNotIn(wol.PUT_BACK_TEXT, out)
+        for refusal in (wol.LocalConfigError("x is a symbolic link"), wol.LockBusy("locked")):
+            with mock.patch.object(wol, "apply_authorized_keys", side_effect=refusal):
+                status, out, err = self.run_cli(["authorize", "--apply"], KEY_A.encode())
+            self.assertIn(wol.UNCHANGED_TEXT, out)                               # one answer per line, never two at once
+            self.assertNotIn(wol.PUT_BACK_TEXT, out)
+            self.assertNotIn(wol.NOT_PUT_BACK_TEXT, out)
         status, out, err = self.run_cli(["authorize", "--apply"], b"not a key")   # a usage error says neither
         self.assertEqual((status, out), (wol.EXIT_USAGE, ""))
 
@@ -738,6 +825,95 @@ class CommandTest(_Base):
         self.assertEqual(result.get("status"), wol.EXIT_OK)
         self.assertTrue(answers[-1])
         self.assertIn(line_for(KEY_A).encode(), self.read())
+
+
+class OneFailedLookTest(_Base):
+    """A look at the file that fails once with an I/O error is not "there is no
+    file": whatever is said afterwards, the file is what it was or what was
+    asked for, never empty or gone, and no backup holds anything but the old
+    content."""
+
+    def run_failing(self, call, n, action, wait, old):
+        self.write(old)
+        real, seen = getattr(os, call), []
+
+        def failing(path, *a, **k):
+            if path == self.path:
+                seen.append(1)
+                if len(seen) == n:
+                    raise OSError(errno.EIO, "Input/output error")
+            return real(path, *a, **k)
+        t = {"now": 0.0}
+        kw = dict(wait_seconds=1, clock=lambda: t["now"], sleep=lambda s: t.__setitem__("now", t["now"] + s)) if wait else {}
+        with mock.patch.object(wol.os, call, failing):
+            try:
+                status, out = self.apply(action, KEY_A, TOKEN if wait else None, **kw)
+            except (wol.InventoryError, wol.ChangeNotUndone, OSError) as exc:
+                status, out = type(exc).__name__, str(exc)
+        return len(seen) >= n, status, out
+
+    def check(self, action, old, new):
+        for call in ("stat", "lstat"):
+            for wait in (False, True):
+                n = 1
+                while True:
+                    for folder in (self.backup, self.pending):
+                        shutil.rmtree(folder, ignore_errors=True)
+                    reached, status, out = self.run_failing(call, n, action, wait, old)
+                    if not reached:
+                        break
+                    where = "%s #%d, %s, wait=%s: %s %s" % (call, n, action, wait, status, out)
+                    self.assertTrue(os.path.isfile(self.path), where)
+                    changed = status == wol.EXIT_OK or status == "ChangeNotUndone" or wol.NOT_PUT_BACK_TEXT in out
+                    self.assertEqual(self.read(), new if changed else old, where)
+                    if status == wol.EXIT_OK:
+                        self.assertFalse(wait, where)                       # nothing confirmed the change
+                    elif status == "LocalConfigError":
+                        self.assertNotIn(wol.PUT_BACK_TEXT, out, where)     # "not changed" and "put back" are two answers
+                    for name in os.listdir(self.backup) if os.path.isdir(self.backup) else []:
+                        with open(os.path.join(self.backup, name), "rb") as fh:
+                            self.assertEqual(fh.read(), old, where)
+                    n += 1
+                self.assertGreater(n, 1, call)                               # the file was looked at at all
+
+    def test_adding(self):
+        old = (LOGIN + "\n").encode()
+        self.check("add", old, old + line_for(KEY_A).encode() + b"\n")
+
+    def test_removing(self):
+        rows = [LOGIN, line_for(KEY_A), line_for(KEY_B)]
+        self.check("remove", ("\n".join(rows) + "\n").encode(), ("\n".join([LOGIN, line_for(KEY_B)]) + "\n").encode())
+
+    @unittest.skipIf(sys.platform.startswith("win"), "symbolic links need a privilege on Windows")
+    def test_a_link_whose_look_fails_once_is_not_replaced_by_a_file(self):
+        target = os.path.join(self.tmp, "elsewhere")
+        with open(target, "wb") as fh:
+            fh.write((LOGIN + "\n").encode())
+        os.symlink(target, self.path)
+        real, seen = os.lstat, []
+
+        def failing(path, *a, **k):
+            if path == self.path and not seen:
+                seen.append(1)
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *a, **k)
+        with mock.patch.object(wol.os, "lstat", failing):
+            with self.assertRaises(wol.LocalConfigError):
+                self.apply("add", KEY_A)
+        self.assertEqual(seen, [1])
+        self.assertTrue(os.path.islink(self.path))
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), (LOGIN + "\n").encode())
+
+    def test_the_read_only_questions_do_not_answer_no_line_when_the_look_fails(self):
+        self.write((line_for(KEY_A) + "\n").encode())
+        with mock.patch.object(wol.os, "stat", side_effect=OSError(errno.EIO, "Input/output error")):
+            for ask in (lambda: wol.serve_lines_of(KEY_A, self.path), lambda: wol.serve_line_candidates("wol@mini", self.path),
+                        lambda: wol.serve_line_state(KEY_A, line_for(KEY_A), self.path)):
+                with self.assertRaises((OSError, wol.LocalConfigError)):
+                    ask()
+        os.remove(self.path)                                                 # a file that is not there is still "no lines"
+        self.assertEqual(wol.serve_lines_of(KEY_A, self.path), [])
 
 
 class WindowsBranchTest(_Base):
@@ -845,7 +1021,35 @@ class WindowsBranchTest(_Base):
             with self.assertRaises(wol.ChangeNotUndone) as caught:              # not "nothing was changed"
                 self.replace(lambda p: "O:BAG:DUD:P", left_under_the_backup_name)
         self.assertIn(".wol-authkeys-old-", str(caught.exception))              # says where the file is now
-        self.assertIn("by hand", str(caught.exception))
+        self.assertIn("with nothing under %s" % self.path, str(caught.exception))
+
+    def test_as_it_was_is_said_only_after_the_file_was_seen_under_its_name(self):
+        def gone(path, tmp, old_name):                                          # not a state the documentation describes
+            os.remove(path)
+            return 0, 1175
+        with self.assertRaises(wol.ChangeNotUndone) as caught:
+            self.replace(lambda p: "O:BAG:DUD:P", gone)
+        self.assertIn("under neither name", str(caught.exception))
+
+        def both(path, tmp, old_name):
+            shutil.copy(path, old_name)
+            return 0, 1175
+        with self.assertRaises(wol.ChangeNotUndone) as caught:
+            self.replace(lambda p: "O:BAG:DUD:P", both)
+        self.assertIn("both names", str(caught.exception))
+        for name in os.listdir(self.ssh):
+            if "old" in name:
+                os.remove(os.path.join(self.ssh, name))
+        real = os.stat
+
+        def cannot_look(path, *a, **k):
+            if path == self.path:
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *a, **k)
+        with mock.patch.object(wol.os, "stat", cannot_look):
+            with self.assertRaises(wol.ChangeNotUndone) as caught:
+                self.replace(lambda p: "O:BAG:DUD:P", lambda path, tmp, old_name: (0, 32))
+        self.assertIn("cannot be seen", str(caught.exception))
 
     def test_a_mismatch_that_cannot_be_undone_is_not_reported_as_unchanged(self):
         answers = iter(["O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:AI", "O:BAG:DUD:AI(A;ID;FA;;;AU)"])
