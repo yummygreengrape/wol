@@ -1564,19 +1564,20 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     if argv and argv[0] == "setup":               # its steps have options of their own
         return admin_main(argv[1:], stdout, stderr)
 
-    wait, words = True, []
+    wait, version, words = True, False, []
     for arg in argv:
         if arg in ("-n", "--no-wait"):
             wait = False
         elif arg in ("-h", "--help"):              # as before: usage on stderr, exit 2
             return usage()
         elif arg == "--version":
-            words = ["version"]
-            break
+            version = True
         elif arg.startswith("-"):                  # includes every flag form of the previous version
             return usage()
         else:
             words.append(arg)
+    if version:                                    # as before: wins over whatever else was given
+        wait, words = True, ["version"]
     if not words:
         return usage()
     # A command word is an action wherever a name could stand; a device with

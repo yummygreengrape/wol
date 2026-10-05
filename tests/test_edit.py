@@ -82,11 +82,15 @@ class EditTest(unittest.TestCase):
     def test_an_existing_entry_named_like_a_command_can_still_be_edited(self):
         inv = wol.set_entry(wol.load_inventory_file(self.path, NOW), "dev", "list", dict(DEV_PC), "mini", NOW - 5)
         wol.save_inventory_file(self.path, inv)
-        text = wol.render_table(inv).replace("192.0.2.255", "192.0.2.127", 1)            # change something else
-        wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
+        self.assertIn(DEV_PC["mac"], wol.render_table(inv))
+        lines = wol.render_table(inv).splitlines(True)
+        row = [i for i, line in enumerate(lines) if line.split()[:1] == ["list"]]
+        self.assertEqual(len(row), 1)
+        lines[row[0]] = lines[row[0]].replace(DEV_PC["mac"], "00:00:5e:00:53:77")       # change that very entry
+        changes = wol.save_edit(self.path, inv, "".join(lines), by="laptop", now=NOW)
+        self.assertEqual([(op, kind, name) for op, kind, name, _ in changes], [("set", "dev", "list")])
         after = wol.load_inventory_file(self.path, NOW)
-        self.assertIn("list", wol.live(after, "dev"))
-        self.assertEqual(wol.live(after, "net")["home"]["broadcast"], "192.0.2.127")
+        self.assertEqual(wol.live(after, "dev")["list"]["mac"], "00:00:5e:00:53:77")
 
     def test_changes_synced_in_while_editing_survive(self):
         inv_at_open = wol.load_inventory_file(self.path, NOW)

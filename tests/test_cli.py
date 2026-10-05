@@ -186,6 +186,16 @@ class CliReviewFindingsTest(_CliBase):
     def test_version_word(self):
         self.assertEqual(self.run_cli("version")[1], self.run_cli("--version")[1])
 
+    def test_version_option_does_not_hide_an_unknown_option(self):
+        for argv in (("--version", "--list"), ("--list", "--version"), ("--version", "-x")):
+            status, out, err = self.run_cli(*argv)
+            self.assertEqual((status, out), (wol.EXIT_USAGE, ""), argv)
+        for argv in (("-n", "--version"), ("--version", "-n"), ("pc", "--version")):       # as in the previous version
+            status, out, _ = self.run_cli(*argv)
+            self.assertEqual(status, wol.EXIT_OK, argv)
+            self.assertIn("wol %s" % wol.VERSION, out)
+        self.assertEqual(self.events, [])
+
     def test_local_os_errors_are_exit_3_without_traceback(self):
         os.remove(wol.inventory_path())
         os.mkdir(wol.inventory_path())
@@ -276,6 +286,81 @@ class CommandWordsTest(_CliBase):
             status, _, err = self.run_cli(word, "pc")
             self.assertEqual(status, wol.EXIT_USAGE, word)
             self.assertEqual(self.events, [], word)
+
+PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMgaXMgbm90IGEgcmVhbCBrZXkgYXQgYWxs wol@mini"
+
+
+class SetupThroughMainTest(_CliBase):
+    """`wol setup <step> ...` reaches the setup steps through main(), with the
+    step name first; setup never syncs."""
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=self.sync_fn, wake_fn=self.wake_fn,
+                          check_fn=self.check_fn)
+        return status, out.getvalue(), err.getvalue()
+
+    def test_unknown_or_missing_step_is_usage(self):
+        for argv in (("setup",), ("setup", "nope"), ("setup", "--keygen"), ("setup", "setup", "keygen")):
+            status, out, err = self.run_main(*argv)
+            self.assertEqual((status, out), (wol.EXIT_USAGE, ""), argv)
+            self.assertIn("usage:", err)
+        self.assertEqual(self.events, [])
+
+    def test_a_step_gets_its_own_arguments(self):
+        status, _, err = self.run_main("setup", "authorize", "not", "a", "key")
+        self.assertEqual(status, wol.EXIT_USAGE)
+        self.assertIn("usage: wol setup authorize", err)                      # the step's own message, not the general usage
+        self.assertNotIn("wol list", err)
+        status, _, err = self.run_main("setup", "trust", "nope")
+        self.assertEqual(status, wol.EXIT_USAGE)
+        self.assertIn("node nope is not in the inventory", err)
+        status, _, err = self.run_main("setup", "install", "user@192.0.2.3")           # --os missing
+        self.assertEqual(status, wol.EXIT_USAGE)
+        self.assertIn("--os", err)
+        self.assertEqual(self.events, [])
+
+    def test_authorize_through_main_prints_the_line(self):
+        home = os.path.join(self.tmp, "home")
+        body = os.path.join(home, ".local", "share", "wol", "wol.py")
+        os.makedirs(os.path.dirname(body))
+        with open(body, "w") as fh:
+            fh.write("# body\n")
+        with mock.patch.object(wol, "home_dir", lambda: home):
+            status, out, _ = self.run_main("setup", "authorize", PUB)
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertTrue(out.startswith('restrict,command="'), out)
+        self.assertTrue(out.rstrip().endswith(PUB), out)
+
+
+class MessagesNameTheNewCommandsTest(unittest.TestCase):
+    """The old flag forms have no alias, so nothing wol prints may point at them."""
+
+    def test_no_old_flag_form_is_left_in_the_program_text(self):
+        with open(wol.__file__, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        for old in ("--list", "--status", "--nodes", "--edit", "--import-legacy", "--install-to", "--keygen",
+                    "--authorize-key", "--trust", "wol -l"):
+            self.assertNotIn(old, text, old)
+
+    def test_hints_use_the_word_forms(self):
+        err = io.StringIO()
+        wol._not_found("nope", [], err)
+        self.assertIn("(wol list)", err.getvalue())
+        tmp = tempfile.mkdtemp()
+        try:
+            with mock.patch.object(wol, "home_dir", lambda: tmp):
+                with self.assertRaises(wol.LocalConfigError) as caught:
+                    wol.serve_paths()
+            self.assertIn("wol setup install", str(caught.exception))
+            with mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": tmp}):
+                wol.save_inventory_file(wol.inventory_path(), inventory(entry("node", "mini", NODE_MINI)))
+                err = io.StringIO()
+                status = wol.admin_main(["trust", "mini"], io.StringIO(), err, now=NOW)
+            self.assertEqual(status, wol.EXIT_USAGE)
+            self.assertIn("(wol setup keygen)", err.getvalue())
+        finally:
+            shutil.rmtree(tmp)
 
 
 if __name__ == "__main__":
