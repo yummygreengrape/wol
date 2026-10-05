@@ -57,13 +57,11 @@ class _Base(unittest.TestCase):
 
     def apply(self, action, key, token=None, **kw):
         out = io.StringIO()
-        kw.setdefault("os_name", "macos")
         status = wol.apply_authorized_keys(action, key, out, token, path=self.path, backup_dir=self.backup,
                                            pending_dir=self.pending, line=line_for(key) if action == "add" else None, **kw)
         return status, out.getvalue()
 
 
-@unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
 class AppendTest(_Base):
     def test_append_keeps_every_existing_byte(self):
         old = (LOGIN + "\n# a comment\n\n").encode()
@@ -95,6 +93,18 @@ class AppendTest(_Base):
         self.assertEqual((self.read(), os.stat(self.path).st_mtime_ns), (after, when))
         self.assertEqual(sorted(os.listdir(self.backup)), backups)             # no write, no new backup
 
+    def test_a_line_that_differs_only_in_its_comment_or_spacing_is_already_there(self):
+        wanted = line_for(KEY_A)                                                # ... wol@mini
+        for existing in (wanted.replace("wol@mini", "wol@node"), wanted.rsplit(" ", 1)[0],          # other comment, none
+                         wanted.replace('serve" ssh-ed25519 ', 'serve"\tssh-ed25519\t'),           # tabs
+                         wanted.replace('serve" ', 'serve"   ') + "  ", "  " + wanted):              # more blanks
+            old = (LOGIN + "\n" + existing + "\n").encode()
+            self.write(old)
+            status, out = self.apply("add", KEY_A)
+            self.assertEqual(status, wol.EXIT_OK, (existing, out))
+            self.assertIn("already", out)
+            self.assertEqual(self.read(), old, existing)                        # sshd reads it as the same line: nothing added
+
     def test_the_same_key_under_another_command_is_not_added_twice(self):
         other = wol.authorized_key_line(KEY_A, "/opt/old/python3", BODY, "macos")
         self.write((other + "\n").encode())
@@ -115,8 +125,10 @@ class AppendTest(_Base):
         self.assertEqual(seen["backups"], [old])                                # there before the file was replaced
         self.assertNotEqual(os.path.dirname(self.backup), self.ssh)
         self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])     # nothing left next to the file
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.backup, os.listdir(self.backup)[0])).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.backup, os.listdir(self.backup)[0])).st_mode), 0o600)
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
     def test_owner_and_mode_stay(self):
         for mode in (0o600, 0o644, 0o640):
             self.write((LOGIN + "\n").encode(), mode)
@@ -125,6 +137,36 @@ class AppendTest(_Base):
             after = os.stat(self.path)
             self.assertEqual((after.st_mode, after.st_uid, after.st_gid), (before.st_mode, before.st_uid, before.st_gid), oct(mode))
 
+    def other_group(self):
+        groups = [g for g in os.getgroups() if g != os.stat(self.ssh).st_gid]
+        if not groups:
+            self.skipTest("this account is in one group only")
+        return groups[0]
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
+    def test_the_group_stays_when_it_is_not_the_one_new_files_get(self):
+        gid = self.other_group()
+        self.write((LOGIN + "\n").encode())
+        os.chown(self.path, -1, gid)
+        status, out = self.apply("add", KEY_A)
+        self.assertEqual(status, wol.EXIT_OK, out)
+        self.assertEqual(os.stat(self.path).st_gid, gid)
+        self.assertIn(line_for(KEY_A).encode(), self.read())
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
+    def test_a_group_that_cannot_be_kept_is_refused_before_the_file_is_replaced(self):
+        gid = self.other_group()
+        old = (LOGIN + "\n").encode()
+        self.write(old)
+        os.chown(self.path, -1, gid)
+        with mock.patch.object(wol.os, "chown", side_effect=PermissionError("not permitted")):
+            with self.assertRaises(wol.LocalConfigError) as caught:
+                self.apply("add", KEY_A, replace=lambda *a: self.fail("replaced"))
+        self.assertIn("group", str(caught.exception))
+        self.assertEqual((self.read(), os.stat(self.path).st_gid), (old, gid))
+        self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
     def test_a_missing_file_is_created_0600_in_a_0700_folder(self):
         shutil.rmtree(self.ssh)
         status, out = self.apply("add", KEY_A)
@@ -149,6 +191,7 @@ class AppendTest(_Base):
         self.assertEqual(self.read(), old)
         self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
     def test_a_file_of_another_owner_is_left_alone(self):
         self.write((LOGIN + "\n").encode())
         real = os.stat(self.path)
@@ -161,7 +204,6 @@ class AppendTest(_Base):
         self.assertEqual(self.read(), (LOGIN + "\n").encode())
 
 
-@unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
 class RemoveTest(_Base):
     def test_only_that_keys_serve_line_goes(self):
         rows = [LOGIN, "# note", line_for(KEY_A), "", line_for(KEY_B), LOGIN.replace("me@laptop", "me@other")]
@@ -184,19 +226,32 @@ class RemoveTest(_Base):
         self.assertEqual(self.apply("remove", KEY_A)[0], wol.EXIT_OK)          # no file: nothing to remove
         self.assertFalse(os.path.exists(self.path))
 
+    def test_tab_or_several_blanks_between_the_fields(self):
+        for sep in ("\t", "  ", " \t "):
+            row = line_for(KEY_A).replace('serve" ', 'serve"' + sep).replace(" AAAA", sep + "AAAA")
+            self.write((LOGIN + "\n" + row + "\n").encode())
+            status, out = self.apply("remove", KEY_A)
+            self.assertIn("removed 1 line", out, repr(sep))
+            self.assertEqual(self.read(), (LOGIN + "\n").encode(), repr(sep))
+
     def test_the_comment_of_the_key_does_not_matter(self):
         self.write((line_for(KEY_A) + "\n").encode())
         self.apply("remove", KEY_A.replace("wol@mini", "wol@renamed"))
         self.assertEqual(self.read(), b"")
 
     def test_candidates_by_comment(self):
-        self.write("\n".join([LOGIN, line_for(KEY_A), line_for(KEY_B), LOGIN.replace("me@laptop", "wol@mini")]).encode())
-        self.assertEqual(wol.serve_line_candidates("wol@mini", self.path), [KEY_A])     # the plain login line is no serve line
+        tabbed = line_for(KEY_B).replace("wol@win", "wol@mini").replace('serve" ', 'serve"\t')
+        self.write("\n".join([LOGIN, line_for(KEY_A), line_for(KEY_B), LOGIN.replace("me@laptop", "wol@mini"), tabbed,
+                              "# note\x0c" + line_for(KEY_A),                   # one comment line for sshd and for remove
+                              line_for(KEY_A).replace("ssh-ed25519 ", "ssh-\x1b[31m "),
+                              line_for(KEY_A).replace("wol@mini", "wol@mini extra")]).encode())
+        found = wol.serve_line_candidates("wol@mini", self.path)                # the plain login line is no serve line
+        self.assertEqual(found, [KEY_A, KEY_B.replace("wol@win", "wol@mini")])
+        self.assertNotIn("\x1b", "".join(found))
         self.assertEqual(wol.serve_line_candidates("wol@nobody", self.path), [])
         self.assertEqual(wol.serve_line_candidates("wol@mini", self.path + ".missing"), [])
 
 
-@unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
 class ConfirmTest(_Base):
     def run_waiting(self, action, key, confirm_after=None, wait_seconds=30):
         """Run the change with a token. The injected sleep stands for time
@@ -222,7 +277,7 @@ class ConfirmTest(_Base):
 
     def test_not_confirmed_is_put_back_and_exit_3(self):
         old = (LOGIN + "\n").encode()
-        self.write(old, 0o644)
+        self.write(old, 0o644 if os.name == "posix" else 0o600)
         before = os.stat(self.path)
         status, out, t = self.run_waiting("add", KEY_A, wait_seconds=5)
         self.assertEqual(status, wol.EXIT_FAIL)
@@ -239,6 +294,7 @@ class ConfirmTest(_Base):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(self.read(), old)
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
     def test_a_file_that_did_not_exist_is_removed_again(self):
         shutil.rmtree(self.ssh)
         status, _, _ = self.run_waiting("add", KEY_A, wait_seconds=1)
@@ -274,6 +330,47 @@ class ConfirmTest(_Base):
         status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"], sleep=sleep)
         self.assertEqual(status, wol.EXIT_OK, out)       # whoever was told "confirmed" was told the truth
         self.assertIn(line_for(KEY_A).encode(), self.read())
+
+    def test_a_put_back_that_fails_is_said_plainly(self):
+        self.write((LOGIN + "\n").encode())
+        calls = []
+
+        def replace(tmp, path):
+            calls.append(tmp)
+            if len(calls) > 1:
+                raise OSError("the file is in use")
+            os.replace(tmp, path)
+        t = {"now": 0.0}
+        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"],
+                                 sleep=lambda s: t.__setitem__("now", t["now"] + s), replace=replace)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could NOT be put back", out)
+        self.assertIn("the file is in use", out)
+        self.assertIn(os.path.join(self.backup, os.listdir(self.backup)[0]), out)       # where the old content is
+        self.assertIn(line_for(KEY_A).encode(), self.read())                    # it says so because the change is still there
+        self.assertEqual(os.listdir(self.pending), [])                          # no marker a later confirm could find
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX signals")
+    def test_a_signal_while_the_file_is_being_replaced_puts_it_back(self):
+        import signal
+        old = (LOGIN + "\n").encode()
+        self.write(old)
+        calls = []
+
+        def replace(tmp, path):
+            os.replace(tmp, path)
+            calls.append(path)
+            if len(calls) == 1:
+                os.kill(os.getpid(), signal.SIGTERM)                            # arrives before the wait has started
+        before = signal.getsignal(signal.SIGTERM)
+        slept = []
+        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=30, sleep=slept.append, replace=replace)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("stopped by a signal", out)
+        self.assertEqual(self.read(), old)
+        self.assertEqual(slept, [])                                             # it did not wait 30 s first
+        self.assertEqual(os.listdir(self.pending), [])
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)                 # our handler is gone again
 
     def test_markers_left_from_before_refuse_the_change(self):
         self.write((LOGIN + "\n").encode())
@@ -313,7 +410,7 @@ class ConfirmTest(_Base):
                 pass
         t = {"now": 0.0}
         status = wol.apply_authorized_keys("add", KEY_A, Gone(), TOKEN, path=self.path, backup_dir=self.backup,
-                                           pending_dir=self.pending, line=line_for(KEY_A), os_name="macos", wait_seconds=1,
+                                           pending_dir=self.pending, line=line_for(KEY_A), wait_seconds=1,
                                            clock=lambda: t["now"], sleep=lambda s: t.__setitem__("now", t["now"] + s))
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(self.read(), old)
@@ -327,7 +424,6 @@ class ConfirmTest(_Base):
         self.assertEqual(self.read(), (LOGIN + "\n").encode())
 
 
-@unittest.skipIf(sys.platform.startswith("win"), "POSIX path layout")
 class CommandTest(_Base):
     """The steps as another node runs them: `wol setup authorize --print|--apply|--remove`, key on standard input."""
 
@@ -338,11 +434,11 @@ class CommandTest(_Base):
         os.makedirs(os.path.dirname(body))
         with open(body, "w") as fh:
             fh.write("# body\n")
-        self.patches = [mock.patch.object(wol, "home_dir", lambda: self.home),
-                        mock.patch.object(wol, "this_os", lambda platform=None: "macos")]
+        self.patches = [mock.patch.object(wol, "home_dir", lambda: self.home),               # never the real file:
+                        mock.patch.object(wol, "authorized_keys_path", lambda *a, **k: self.path)]
         for p in self.patches:
             p.start()
-        self.expected = wol.authorized_key_line(KEY_A, sys.executable, os.path.realpath(body), "macos")
+        self.expected = wol.authorized_key_line(KEY_A, sys.executable, os.path.realpath(body), wol.this_os())
 
     def tearDown(self):
         for p in self.patches:
@@ -368,14 +464,6 @@ class CommandTest(_Base):
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertEqual(self.read(), (LOGIN + "\n").encode())
 
-    def test_the_file_is_this_accounts_authorized_keys(self):
-        self.assertEqual(wol.authorized_keys_path("macos", self.home), self.path)
-        self.assertEqual(wol.authorized_keys_path("linux", "/srv/acct"), "/srv/acct/.ssh/authorized_keys")
-        profile = "\\".join(["C:", "Users", "Example"])
-        self.assertEqual(wol.authorized_keys_path("windows", profile, is_admin=True, program_data="C:\\ProgramData"),
-                         "C:\\ProgramData\\ssh\\administrators_authorized_keys")
-        self.assertEqual(wol.authorized_keys_path("windows", profile, is_admin=False), profile + "\\.ssh\\authorized_keys")
-
     def test_confirm_step(self):
         status, out, _ = self.run_cli(["confirm", TOKEN])
         self.assertEqual((status, out), (wol.EXIT_TIMEOUT, "not yet\n"))
@@ -385,6 +473,16 @@ class CommandTest(_Base):
         self.assertEqual((status, out), (wol.EXIT_OK, "confirmed\n"))
         self.assertEqual(os.listdir(self.pending), ["confirmed-" + TOKEN])     # renamed: a second confirm finds nothing
         self.assertEqual(self.run_cli(["confirm", TOKEN])[0], wol.EXIT_TIMEOUT)
+
+    def test_a_key_longer_than_the_limit_is_refused(self):
+        self.write((LOGIN + "\n").encode())
+        long_key = "ssh-rsa " + "A" * 20000 + " wol@mini"                        # well formed, only too long
+        self.assertEqual(wol.check_safe_pubkey(long_key)[0], "ssh-rsa")
+        for mode in ("--print", "--check", "--apply", "--remove"):
+            status, out, err = self.run_cli(["authorize", mode], long_key.encode())
+            self.assertEqual((status, out), (wol.EXIT_USAGE, ""), mode)
+            self.assertIn("too long", err)
+        self.assertEqual(self.read(), (LOGIN + "\n").encode())
 
     def test_usage(self):
         self.write((LOGIN + "\n").encode())
@@ -404,7 +502,7 @@ class CommandTest(_Base):
         def waiting():
             result["status"] = wol.apply_authorized_keys("add", KEY_A, io.StringIO(), TOKEN, path=self.path,
                                                          backup_dir=self.backup, pending_dir=self.pending,
-                                                         line=line_for(KEY_A), os_name="macos", wait_seconds=10)
+                                                         line=line_for(KEY_A), wait_seconds=10)
         worker = threading.Thread(target=waiting)
         worker.start()
         answers, deadline = [], time.time() + 8
@@ -500,11 +598,60 @@ class WindowsBranchTest(_Base):
         self.assertEqual(self.read(), b"old\n")
         self.assertEqual(sorted(n for n in os.listdir(self.ssh) if n != ".wol-authkeys-tmp"), ["authorized_keys"])
 
+    def test_another_group_is_refused_before_anything_is_replaced(self):
+        def security(p):
+            return "O:BAG:SYD:P(A;;FA;;;SY)" if p == self.path else "O:BAG:DUD:AI(A;ID;FA;;;SY)"
+        with self.assertRaises(wol.LocalConfigError) as caught:
+            self.replace(security, lambda *a: self.fail("replaced"))
+        self.assertIn("group", str(caught.exception))
+        self.assertEqual(self.read(), b"old\n")
+
+    def test_an_old_file_that_cannot_be_removed_afterwards_is_not_a_failure(self):
+        real_unlink = os.unlink
+
+        def unlink(path, *a, **k):
+            if ".wol-authkeys-old-" in str(path):
+                raise PermissionError("in use")
+            return real_unlink(path, *a, **k)
+        with mock.patch.object(wol.os, "unlink", unlink):
+            self.replace(lambda p: "O:BAG:DUD:P(A;;FA;;;SY)", self.fake_replace([]))
+        self.assertEqual(self.read(), b"new\n")                                 # the change is in place and was checked
+
+    def test_which_file_sshd_reads_on_windows_goes_by_group_membership(self):
+        profile = "\\".join(["C:", "Users", "Example"])
+        self.assertEqual(wol.authorized_keys_path("macos", "/srv/acct"), os.path.join("/srv/acct", ".ssh", "authorized_keys"))
+        self.assertEqual(wol.authorized_keys_path("windows", profile, is_admin=True, program_data="C:\\ProgramData"),
+                         "C:\\ProgramData\\ssh\\administrators_authorized_keys")
+        self.assertEqual(wol.authorized_keys_path("windows", profile, is_admin=False), profile + "\\.ssh\\authorized_keys")
+
+        class P:
+            def __init__(self, out, rc=0):
+                self.stdout, self.returncode = out.encode(), rc
+        elevated = '"BUILTIN\\Administrators","Alias","S-1-5-32-544","Mandatory group, Enabled by default, Enabled group, Group owner"\r\n'
+        deny_only = '"BUILTIN\\Administrators","Alias","S-1-5-32-544","Group used for deny only"\r\n'
+        plain = '"BUILTIN\\Users","Alias","S-1-5-32-545","Mandatory group, Enabled by default, Enabled group"\r\n'
+        other = '"X\\Y","Group","S-1-5-32-5440","Mandatory group"\r\n"X\\Z","Group","S-1-5-21-1-2-3-S-1-5-32-544-9","Mandatory group"\r\n'
+        seen = []
+
+        def run(out, rc=0):
+            return lambda argv: seen.append(argv) or P(out, rc)
+        self.assertTrue(wol.windows_admin_group_member(run(plain + elevated), "C:\\Windows\\System32"))
+        self.assertTrue(wol.windows_admin_group_member(run(plain + deny_only), "C:\\Windows\\System32"))   # not elevated: still a member
+        self.assertFalse(wol.windows_admin_group_member(run(plain), "C:\\Windows\\System32"))
+        self.assertFalse(wol.windows_admin_group_member(run(plain + other), "C:\\Windows\\System32"))
+        self.assertEqual(seen[0], ["C:\\Windows\\System32\\whoami.exe", "/groups", "/fo", "csv", "/nh"])
+        for bad in (run("", 1), run("ERROR: something", 0), run(plain, 1)):
+            with self.assertRaises(wol.LocalConfigError):                       # no guess when it cannot be told
+                wol.windows_admin_group_member(bad, "C:\\Windows\\System32")
+
     def test_owner_part_of_an_sddl_string(self):
         self.assertEqual(wol._sddl_owner("O:BAG:DUD:P(A;;FA;;;SY)"), "BA")
         self.assertEqual(wol._sddl_owner("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:(A;;FA;;;SY)"), "S-1-5-21-1-2-3-1001")
         self.assertEqual(wol._sddl_owner("O:SYD:P"), "SY")
         self.assertEqual(wol._sddl_owner("D:P"), "")
+        self.assertEqual(wol._sddl_owner_group("O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)"), "O:BAG:S-1-5-21-1-2-3-513")
+        self.assertEqual(wol._sddl_owner_group("O:BAG:DUS:(AU;SA;FA;;;WD)"), "O:BAG:DU")
+        self.assertEqual(wol._sddl_owner_group("D:P"), "")
 
 
 @unittest.skipUnless(sys.platform.startswith("win"), "the real ACL needs Windows")
@@ -558,6 +705,30 @@ class RealWindowsAclTest(unittest.TestCase):
         with self.assertRaises(wol.LocalConfigError):
             self.apply("add")
         self.assertEqual((self.sddl(), self.content()), (before, old))
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])
+
+    def test_which_file_is_decided_by_the_real_group_list(self):
+        self.assertIsInstance(wol.windows_admin_group_member(), bool)           # the real whoami answers in a form we read
+
+    def test_a_real_mismatch_afterwards_really_puts_the_old_file_back(self):
+        subprocess.run(["icacls", self.path, "/setowner", "*S-1-5-18"], check=True, stdout=subprocess.PIPE)
+        before, old = self.sddl(), self.content()
+        tmp = os.path.join(self.tmp, ".wol-authkeys-tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(b"new\r\n")
+        calls = []
+
+        def security(path):
+            calls.append(path)
+            if len(calls) <= 2:                  # the two looks beforehand (the file, the temporary file) are told "same",
+                return "O:same-owner-and-group"  # so the replacement really happens
+            return wol._win_security(path)       # afterwards the real API decides: the owner did change
+        with self.assertRaises(wol.LocalConfigError) as caught:
+            wol._replace_keeping_acl(tmp, self.path, security=security)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("put back", str(caught.exception))
+        self.assertEqual((self.sddl(), self.content()), (before, old))          # the old file, with its own owner and ACL
+        os.remove(tmp) if os.path.exists(tmp) else None
         self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])
 
     def test_a_file_that_is_held_open_is_left_as_it_was(self):

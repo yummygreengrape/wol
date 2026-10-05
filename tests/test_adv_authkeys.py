@@ -36,7 +36,6 @@ BAD_KEYS = [KEY_A + "\n" + LOGIN,                                   # two lines
             "ssh-ed25519 not/base64!!", "ssh-dss " + BLOB_A, "", " ", "ssh-ed25519", "-oProxyCommand=x"]
 
 
-@unittest.skipIf(sys.platform.startswith("win"), "POSIX owner, mode, links and signals")
 class HostileInputTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -64,7 +63,7 @@ class HostileInputTest(unittest.TestCase):
         return wol.apply_authorized_keys(action, key, io.StringIO(), token, path=self.path,
                                          backup_dir=os.path.join(self.conf, "backup"),
                                          pending_dir=os.path.join(self.conf, "pending"),
-                                         line=kw.pop("line", LINE_A if action == "add" else None), os_name="macos", **kw)
+                                         line=kw.pop("line", LINE_A if action == "add" else None), **kw)
 
     def test_a_public_key_that_is_more_than_a_key_is_refused(self):
         old = (LOGIN + "\n").encode()
@@ -88,6 +87,7 @@ class HostileInputTest(unittest.TestCase):
                     self.assertEqual((status, out.getvalue()), (wol.EXIT_USAGE, ""), (mode, repr(key)[:40]))
         self.assertEqual(self.read(), old)
 
+    @unittest.skipIf(sys.platform.startswith("win"), "symbolic links need a privilege on Windows")
     def test_a_symbolic_link_is_not_followed(self):
         real = os.path.join(self.tmp, "dotfiles-authorized_keys")
         with open(real, "wb") as fh:
@@ -132,8 +132,8 @@ class HostileInputTest(unittest.TestCase):
             with self.assertRaises(wol.InventoryError, msg=repr(token)):
                 self.apply("add", KEY_A, token)
         self.assertEqual(self.read(), (LOGIN + "\n").encode())
-        self.assertEqual(os.listdir(self.tmp), ["home"] if not os.path.exists(self.conf) else sorted(os.listdir(self.tmp)))
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "x")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "x")))                  # nothing was made outside the pending folder
+        self.assertFalse(os.path.exists(os.path.join(self.conf, "x")))
 
     def test_a_huge_file_is_left_alone(self):
         self.write(b"#" * (wol.AUTHKEYS_MAX_BYTES + 1))
@@ -154,7 +154,7 @@ import io, sys
 sys.path.insert(0, %r)
 import wol
 sys.exit(wol.apply_authorized_keys("add", %r, io.StringIO(), %r, path=sys.argv[1], backup_dir=sys.argv[2],
-                                   pending_dir=sys.argv[3], line=%r, os_name="macos", wait_seconds=30))
+                                   pending_dir=sys.argv[3], line=%r, wait_seconds=30))
 """ % (ROOT, KEY_A, TOKEN, LINE_A)
 
 
@@ -163,7 +163,7 @@ class SignalDuringTheWaitTest(unittest.TestCase):
     """A real process waits for the confirmation and gets a termination signal:
     it puts the old content back before it ends."""
 
-    def run_with(self, signum):
+    def run_with(self, *signums, gap=0.0):
         tmp = tempfile.mkdtemp()
         try:
             path, backup, pending = (os.path.join(tmp, n) for n in ("authorized_keys", "backup", "pending"))
@@ -181,7 +181,9 @@ class SignalDuringTheWaitTest(unittest.TestCase):
             self.assertTrue(os.path.exists(marker), proc.stderr.read() if proc.poll() is not None else "no marker")
             with open(path, "rb") as fh:
                 self.assertIn(LINE_A.encode(), fh.read())                       # the change is in while it waits
-            proc.send_signal(signum)
+            for signum in signums:
+                proc.send_signal(signum)
+                time.sleep(gap)
             proc.wait(10)
             with open(path, "rb") as fh:
                 self.assertEqual(fh.read(), old)
@@ -196,6 +198,12 @@ class SignalDuringTheWaitTest(unittest.TestCase):
 
     def test_sighup(self):
         self.run_with(signal.SIGHUP)
+
+    def test_two_signals_one_after_the_other(self):
+        for _ in range(3):                       # (it used to die in the put-back when a second signal arrived)
+            self.run_with(signal.SIGHUP, signal.SIGTERM)
+            self.run_with(signal.SIGTERM, signal.SIGHUP, gap=0.005)
+            self.run_with(signal.SIGTERM, signal.SIGTERM, signal.SIGHUP, signal.SIGHUP)
 
 
 if __name__ == "__main__":

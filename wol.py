@@ -1623,7 +1623,7 @@ def serve_inventory_path():
 
 SAFE_PUBKEY_RE = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) "
                             r"([A-Za-z0-9+/]+={0,3})(?: ([A-Za-z0-9@._-]{1,64}))?")
-SERVE_LINE_RE = re.compile(r'restrict,command="[^"]* -I [^"]* serve" (\S+) (\S+)(?: (\S.*))?')
+SERVE_LINE_RE = re.compile(r'restrict,command="([^"]* -I [^"]* serve)"[ \t]+(\S+)[ \t]+(\S+)(?:[ \t]+(\S.*))?')
 TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 AUTHKEYS_MAX_BYTES = 1024 * 1024
 CONFIRM_POLL = 0.2
@@ -1639,6 +1639,24 @@ def check_safe_pubkey(text):
     return m.group(1), m.group(2), m.group(3) or ""
 
 
+def windows_admin_group_member(runner=None, system_dir=None):
+    """Is this account in the Administrators group? That, not whether this
+    process is elevated, is what the default sshd_config goes by ("Match
+    Group administrators"). whoami lists the group's SID (S-1-5-32-544)
+    also when it is only there as deny-only, in an unelevated session."""
+    if system_dir is None:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260)
+        system_dir = buf.value
+    runner = runner or (lambda argv: subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20))
+    proc = runner([system_dir + "\\whoami.exe", "/groups", "/fo", "csv", "/nh"])
+    out = (proc.stdout or b"").decode("utf-8", "replace")
+    if proc.returncode != 0 or "S-1-" not in out:
+        raise LocalConfigError("cannot tell whether this account is an administrator (whoami /groups failed)")
+    return re.search(r"(?<![0-9-])S-1-5-32-544(?![0-9-])", out) is not None
+
+
 def authorized_keys_path(os_name=None, home=None, is_admin=None, program_data=None):
     """The file sshd reads for this account (the defaults of sshd_config; a
     Match block that points elsewhere is not looked at)."""
@@ -1647,32 +1665,44 @@ def authorized_keys_path(os_name=None, home=None, is_admin=None, program_data=No
         return os.path.join(home, ".ssh", "authorized_keys")
     import ntpath
     if is_admin is None:
-        import ctypes
-        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        is_admin = windows_admin_group_member()
     if is_admin:
         return ntpath.join(program_data or os.environ.get("ProgramData") or "C:\\ProgramData", "ssh",
                            "administrators_authorized_keys")
     return ntpath.join(home, ".ssh", "authorized_keys")
 
 
+def _serve_parts(line):
+    """(command, type, blob, comment) of a line of the serve form, else None.
+    Fields may be separated by blanks or tabs, as sshd reads them."""
+    m = SERVE_LINE_RE.fullmatch(line.strip(" \t\r\n"))
+    return (m.group(1), m.group(2), m.group(3), m.group(4) or "") if m else None
+
+
 def _serve_key(line):
     """(type, blob) of a line of the serve form, else None."""
-    m = SERVE_LINE_RE.fullmatch(line.strip())
-    return (m.group(1), m.group(2)) if m else None
+    parts = _serve_parts(line)
+    return parts[1:3] if parts else None
+
+
+def _lines(text):
+    """Lines as sshd sees them: split at newlines only, ends kept."""
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
 
 
 def serve_line_change(action, pubkey, line=None):
     """change(old bytes) -> (new bytes or None, what happened) for
-    edit_authorized_keys. action "add": append `line` unless that exact line
-    is there ("already"); the same key under another command is "differs"
-    and nothing is appended (sshd would use the first one). action
+    edit_authorized_keys. action "add": append `line` unless a line with that
+    command and key is there, whatever its comment ("already"); the same key
+    under another command is "differs" and nothing is appended (sshd would
+    use the first one). action
     "remove": drop every serve-form line of that key; lines that give the
     same key a full login (no restrict,command=) are not serve lines and stay."""
     key = check_safe_pubkey(pubkey)[:2]
 
     def change(old):
         text = old.decode("utf-8", "surrogateescape")
-        rows = re.findall(r"[^\n]*\n|[^\n]+", text)          # lines as sshd sees them: split at newlines only
+        rows = _lines(text)
         same = [row for row in rows if _serve_key(row) == key]
         if action == "remove":
             if not same:
@@ -1681,8 +1711,8 @@ def serve_line_change(action, pubkey, line=None):
             return kept.encode("utf-8", "surrogateescape"), "removed %d line(s)" % len(same)
         _need(_is_str(line) and "\n" not in line and "\r" not in line and _serve_key(line) == key,
               "the line to add is not a wol serve line for that key")
-        if any(row.strip() == line for row in same):
-            return None, "already"
+        if any(_serve_parts(row)[:3] == _serve_parts(line)[:3] for row in same):
+            return None, "already"                # same command, same key; the comment means nothing to sshd
         if same:
             return None, "differs"
         eol = "\r\n" if text.endswith("\r\n") else "\n"
@@ -1724,6 +1754,11 @@ def _sddl_owner(sddl):
     return m.group(1) if m else ""
 
 
+def _sddl_owner_group(sddl):
+    """The owner and group part of an SDDL string (what comes before the ACL)."""
+    return re.split(r"(?=[DS]:)", sddl, 1)[0]
+
+
 def _replace_file(path, tmp, old_name):
     """Windows ReplaceFileW with a backup name: on success the old file is
     at old_name; 0 = failed (the caller looks at what is where)."""
@@ -1743,16 +1778,16 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None):
     ReplaceFileW keeps the DACL of the replaced file but the result has the
     owner of the replacement (measured; the documentation lists DACLs among
     what is preserved and does not list the owner). So: refuse beforehand if
-    a file made by this account has another owner than path; give a backup
+    a file made by this account has another owner or group than path; give a backup
     name, with which a failed call leaves the replaced file under its name
     or under the backup name, never gone (Microsoft Learn, ReplaceFileW,
     Return value); and compare owner, group and ACL afterwards, moving the
     old file back if anything differs."""
     security, replace_file = security or _win_security, replace_file or _replace_file
     before = security(path)
-    if _sddl_owner(security(tmp)) != _sddl_owner(before):
-        raise LocalConfigError("%s has another owner than a file this account creates; replacing it would change "
-                               "the owner. Change the file by hand" % path)
+    if _sddl_owner_group(security(tmp)) != _sddl_owner_group(before):
+        raise LocalConfigError("%s has another owner or group than a file this account creates; replacing it would "
+                               "change them. Change the file by hand" % path)
     old_name = os.path.join(os.path.dirname(path), ".wol-authkeys-old-%s" % os.urandom(6).hex())
     ok, error = replace_file(path, tmp, old_name)
     if not ok:
@@ -1762,7 +1797,8 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None):
     if security(path) != before:
         os.replace(old_name, path)                # a moved file keeps its own owner and ACL
         raise LocalConfigError("owner or ACL of %s changed with the replacement; the old file was put back" % path)
-    os.unlink(old_name)
+    with contextlib.suppress(OSError):            # the change is in place and checked; a left-over copy of the old
+        os.unlink(old_name)                       # file (same ACL as the file had) is not a reason to fail
 
 
 def write_in_place_of(path, data, os_name=None, replace=None):
@@ -1789,6 +1825,12 @@ def write_in_place_of(path, data, os_name=None, replace=None):
             (replace or _replace_keeping_acl)(tmp, path)
         else:
             if old is not None:
+                if os.stat(tmp).st_gid != old.st_gid:        # e.g. the folder's group differs from the file's
+                    try:
+                        os.chown(tmp, -1, old.st_gid)
+                    except OSError:
+                        raise LocalConfigError("%s has a group this account cannot give to a new file; replacing it "
+                                               "would change the group. Change the file by hand" % path)
                 os.chmod(tmp, old.st_mode & 0o7777)
             (replace or os.replace)(tmp, path)
     finally:
@@ -1797,8 +1839,9 @@ def write_in_place_of(path, data, os_name=None, replace=None):
 
 
 def edit_authorized_keys(path, change, backup_dir, os_name=None, replace=None):
-    """Apply change() to the file. Returns (what happened, old bytes, changed?).
-    The old content is in backup_dir before anything is replaced."""
+    """Apply change() to the file. Returns (what happened, old bytes, backup
+    path or None when nothing was changed). The old content is in backup_dir
+    before anything is replaced."""
     if os.path.islink(path):
         raise LocalConfigError("%s is a symbolic link; change the file it points to by hand" % path)
     old = b""
@@ -1809,7 +1852,7 @@ def edit_authorized_keys(path, change, backup_dir, os_name=None, replace=None):
             old = fh.read()
     new, what = change(old)
     if new is None:
-        return what, old, False
+        return what, old, None
     if not os.path.exists(path) and (os_name or this_os()) == "windows":
         raise LocalConfigError("%s does not exist; create it by hand with the right owner and ACL, then run this "
                                "again" % path)
@@ -1825,11 +1868,7 @@ def edit_authorized_keys(path, change, backup_dir, os_name=None, replace=None):
         write_in_place_of(path, old, os_name, replace)
         raise LocalConfigError("owner or mode of %s changed with the edit; the old content was put back (copy: %s)"
                                % (path, backup))
-    return "%s (the content before is in %s)" % (what, backup), old, True
-
-
-class _Stop(Exception):
-    """A termination signal arrived while waiting for the confirmation."""
+    return what, old, backup
 
 
 def _marker(pending_dir, kind, token):
@@ -1874,79 +1913,94 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
         except (OSError, ValueError):
             pass                                  # the connection is gone; what matters is the file
 
-    with inventory_lock(os.path.join(config_dir(), "authorized_keys"), timeout=SERVE_LOCK_WAIT):
-        if token is not None:
-            os.makedirs(pending_dir, mode=0o700, exist_ok=True)
-            for kind in MARKER_KINDS:
-                if os.path.exists(_marker(pending_dir, kind, token)):
-                    raise LocalConfigError("a change with this confirmation token was already started; use a new token")
-        existed = os.path.exists(path)
-        what, old, changed = edit_authorized_keys(path, serve_line_change(action, pubkey, line), backup_dir, os_name, replace)
-        if what == "differs":
-            say("%s: this key already has a wol line with another command; remove that line first" % path)
-            return EXIT_FAIL
-        if not changed or token is None:
-            say("%s: %s" % (path, what))
-            return EXIT_OK
-        handlers = {}
+    # A termination signal only sets a flag (no exception that could skip the
+    # put-back, however many arrive); the handlers stay from before the file
+    # is touched until after it has been put back.
+    stopped, handlers = [], {}
+    if token is not None:
         try:
             import signal
-
-            def stop(signum, frame):
-                raise _Stop()
             for name in ("SIGTERM", "SIGHUP"):
                 if hasattr(signal, name):
-                    handlers[getattr(signal, name)] = signal.signal(getattr(signal, name), stop)
+                    handlers[getattr(signal, name)] = signal.signal(getattr(signal, name), lambda *a: stopped.append(1))
         except ValueError:
             pass                                  # not the main thread (tests): no handlers
-        confirmed = False
-        try:
-            with open(_marker(pending_dir, "replaced", token), "w"):
-                pass
-            deadline = clock() + wait_seconds
-            while clock() < deadline:
-                if os.path.exists(_marker(pending_dir, "confirmed", token)):
-                    confirmed = True
-                    break
-                sleep(CONFIRM_POLL)
-        except _Stop:
-            pass
-        finally:
-            for signum, handler in handlers.items():
-                signal.signal(signum, handler)
-            if not confirmed:
-                try:                              # from here on a confirm is "not yet" ...
-                    os.rename(_marker(pending_dir, "replaced", token), _marker(pending_dir, "expired", token))
-                except OSError:                   # ... unless it got there first
-                    confirmed = os.path.exists(_marker(pending_dir, "confirmed", token))
-            if not confirmed:                     # first the file, then anything else
-                if existed:
-                    write_in_place_of(path, old, os_name, replace)
-                else:
-                    os.unlink(path)
-            for kind in MARKER_KINDS:
-                with contextlib.suppress(OSError):
-                    os.unlink(_marker(pending_dir, kind, token))
-        if confirmed:
-            say("%s: %s; a new login was confirmed" % (path, what))
-            return EXIT_OK
-        say("%s: no new login confirmed within %ds; the old content was put back" % (path, wait_seconds))
-        return EXIT_FAIL
+    try:
+        with inventory_lock(os.path.join(config_dir(), "authorized_keys"), timeout=SERVE_LOCK_WAIT):
+            if token is not None:
+                os.makedirs(pending_dir, mode=0o700, exist_ok=True)
+                for kind in MARKER_KINDS:
+                    if os.path.exists(_marker(pending_dir, kind, token)):
+                        raise LocalConfigError("a change with this confirmation token was already started; use a new token")
+            existed = os.path.exists(path)
+            what, old, backup = edit_authorized_keys(path, serve_line_change(action, pubkey, line), backup_dir, os_name, replace)
+            if what == "differs":
+                say("%s: this key already has a wol line with another command; remove that line first" % path)
+                return EXIT_FAIL
+            if backup is None:
+                say("%s: %s" % (path, what))
+                return EXIT_OK
+            if token is None:
+                say("%s: %s (the content before is in %s)" % (path, what, backup))
+                return EXIT_OK
+            confirmed = False
+            try:
+                with open(_marker(pending_dir, "replaced", token), "w"):
+                    pass
+                deadline = clock() + wait_seconds
+                while clock() < deadline and not stopped:
+                    if os.path.exists(_marker(pending_dir, "confirmed", token)):
+                        confirmed = True
+                        break
+                    sleep(CONFIRM_POLL)
+            finally:
+                if not confirmed:
+                    try:                          # from here on a confirm is "not yet" ...
+                        os.rename(_marker(pending_dir, "replaced", token), _marker(pending_dir, "expired", token))
+                    except OSError:               # ... unless it got there first
+                        confirmed = os.path.exists(_marker(pending_dir, "confirmed", token))
+                problem = None
+                if not confirmed:                 # first the file, then anything else
+                    try:
+                        if existed:
+                            write_in_place_of(path, old, os_name, replace)
+                        else:
+                            os.unlink(path)
+                    except (OSError, InventoryError) as exc:
+                        problem = exc
+                for kind in MARKER_KINDS:
+                    with contextlib.suppress(OSError):
+                        os.unlink(_marker(pending_dir, kind, token))
+            if confirmed:
+                say("%s: %s; a new login was confirmed (the content before is in %s)" % (path, what, backup))
+                return EXIT_OK
+            if problem is not None:
+                say("%s: no new login was confirmed, and the old content could NOT be put back (%s). The changed file "
+                    "is in place; the content before is in %s" % (path, problem, backup))
+                return EXIT_FAIL
+            say("%s: no new login confirmed%s; the old content was put back"
+                % (path, " (stopped by a signal)" if stopped else " within %ds" % wait_seconds))
+            return EXIT_FAIL
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
 
 
 def serve_line_candidates(comment, path=None):
     """Public key parts ("type blob comment") of the serve lines whose
-    comment is exactly `comment`: for removing a node whose key cannot be read."""
+    comment is exactly `comment`: for removing a node whose key cannot be
+    read. Lines are the ones remove would see; a key that is not of the
+    form wol passes on is left out."""
     path = path or authorized_keys_path()
-    if not os.path.exists(path):
+    if not os.path.exists(path) or os.path.islink(path):
         return []
     with open(path, "rb") as fh:
-        rows = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "replace").splitlines()
+        text = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "surrogateescape")
     found = []
-    for row in rows:
-        m = SERVE_LINE_RE.fullmatch(row.strip())
-        if m and (m.group(3) or "") == comment:
-            found.append("%s %s %s" % (m.group(1), m.group(2), comment))
+    for row in _lines(text):
+        parts = _serve_parts(row)
+        if parts and parts[3] == comment and SAFE_PUBKEY_RE.fullmatch("%s %s %s" % parts[1:]):
+            found.append("%s %s %s" % parts[1:])
     return found
 
 
