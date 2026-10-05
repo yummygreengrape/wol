@@ -31,8 +31,11 @@ Requires Python 3.9+ (standard library only) and OpenSSH on every node. Used on 
 | **not a node** | woken by the nodes on its network; runs nothing (e.g. a NAS) | cannot take part (e.g. a phone) — but it can ssh to a node with your normal key and run `wol <name>` there |
 
 To run `wol` over ssh as a one-line command (`ssh <node> wol <name>`), `~/.local/bin` must be on the PATH of
-non-login shells too: on macOS put it in `~/.zshenv` (`~/.zprofile` is read by login shells only); on Windows add it
-to the user PATH.
+non-login shells too. `wol setup install` takes care of it (it runs `wol setup path` on the node): on macOS a line in
+`~/.zshenv` (`~/.zprofile` is read by login shells only), on Linux in `~/.profile` and `~/.bashrc`, on Windows the
+absolute path appended to the user PATH, with the registry value's type kept and the old value saved in
+`~/.config/wol/user-path-backup-<time>.txt`. Nothing is changed where it is already there. On Linux this has not
+been run on a real node, and a `~/.bashrc` that returns early for non-interactive shells will not reach the line.
 
 ## Use
 
@@ -63,11 +66,16 @@ device's network (the gateway's MAC matches the recorded one), otherwise through
 ## Set up a node
 
 ```
-wol setup install <ssh destination> --os macos|windows|linux    copy the program there over your normal ssh
+wol setup install <ssh destination> --os macos|windows|linux    copy the program there over your normal ssh,
+                                                                put wol on the PATH there
 wol setup keygen                                                on each node: its own wol key
 wol setup authorize <public key>                                on the receiving node: prints the authorized_keys line
 wol setup trust <node>                                          first contact: records and shows the host key
 ```
+
+`setup install` first looks at the destination: if a `wol` is already there that is not this program, nothing is
+copied and it says what can be done (`--name wol-next` to install next to it, `--replace` to keep the old file as
+`wol.bash-bak`).
 
 The wol key has no passphrase (nodes sync without a person present); what protects it is the authorized_keys line,
 which limits the key to `wol serve` (`restrict,command=...`). It contains the absolute path of that

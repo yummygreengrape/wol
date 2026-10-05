@@ -1255,12 +1255,26 @@ PROGRAM_DIR = ".local/share/wol"           # fixed body location, independent of
 INSTALL_NAMES = ("wol", "wol-next")
 
 
+def _not_ours_text(name, shown, replace):
+    """What a refused install says: only choices that exist for this call."""
+    if replace:
+        return ("existing %s is not a wol launcher and %s.bash-bak is already there, move one of them away first"
+                % (shown, shown))
+    other = "install under another name with --name wol-next, or " if name == "wol" else ""
+    return ("existing %s is not a wol launcher, %sadd --replace to keep it as %s.bash-bak and put wol in its place"
+            % (shown, other, name))
+
+
 def install_steps(dest, os_name, name="wol", source=None, replace=False):
     """argv lists that install this file on another node over the user's
-    normal ssh (not the wol key): body at ~/.local/share/wol/wol.py, and a
-    small launcher called <name> that runs it. An existing <name> that is not
-    a wol launcher (e.g. an older script of that name) is refused, or with replace=True
-    moved to <name>.bash-bak first (an existing backup is never overwritten)."""
+    normal ssh (not the wol key): body at ~/.local/share/wol/wol.py, a small
+    launcher called <name> that runs it, and ~/.local/bin on the PATH of every
+    shell (`setup path`, run there). The first step only looks: an existing
+    <name> that is not a wol launcher (e.g. an older script of that name)
+    stops the install before anything is copied. With replace=True it is moved
+    to <name>.bash-bak when the launcher is written (an existing backup is
+    never overwritten). The last step runs `<name> --version` the way a
+    one-line ssh command does."""
     _need(name in INSTALL_NAMES, "install name must be one of %s" % ", ".join(INSTALL_NAMES))
     _need(os_name in OS_NAMES, "os must be one of %s" % ", ".join(OS_NAMES))
     check_ssh_dest(dest) if "@" in dest or NUMERIC_HOST_RE.fullmatch(dest) else check_name(dest, "ssh alias")
@@ -1269,31 +1283,42 @@ def install_steps(dest, os_name, name="wol", source=None, replace=False):
         body = PROGRAM_DIR + "/wol.py"
         launcher = "@python \"%USERPROFILE%\\.local\\share\\wol\\wol.py\" %*\r\n"
         target = "$HOME\\.local\\bin\\%s.cmd" % name
-        guard = ("if ((Test-Path %s) -and -not (Select-String -Quiet -SimpleMatch -Path %s -Pattern 'share\\wol\\wol.py')) { "
-                 % (target, target))
-        guard += ("if (-not (Test-Path %s.bash-bak)) { Move-Item %s %s.bash-bak } else { exit 3 } }; " % (target, target, target)
-                  if replace else "[Console]::Error.WriteLine('existing %s.cmd is not a wol launcher; use --name wol-next or --replace'); exit 3 }; " % name)
+        not_ours = "(Test-Path %s) -and -not (Select-String -Quiet -SimpleMatch -Path %s -Pattern 'share\\wol\\wol.py')" % (target, target)
+        refuse = "[Console]::Error.WriteLine('%s'); exit 3" % _not_ours_text(name, "%s.cmd" % name, replace)
+        if replace:
+            look = "if ((%s) -and (Test-Path %s.bash-bak)) { %s }" % (not_ours, target, refuse)
+            guard = "if (%s) { if (-not (Test-Path %s.bash-bak)) { Move-Item %s %s.bash-bak } else { exit 3 } }; " % (
+                not_ours, target, target, target)
+        else:
+            look = "if (%s) { %s }" % (not_ours, refuse)
+            guard = "if (%s) { exit 3 }; " % not_ours
         return [
+            ["ssh", "--", dest, "powershell -NoProfile -Command \"%s\"" % look],
             ["ssh", "--", dest, "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path "
              "$HOME\\.local\\share\\wol,$HOME\\.local\\bin | Out-Null\""],
             ["scp", "-q", "--", source, "%s:%s" % (dest, body)],
             ("stdin", launcher, ["ssh", "--", dest, "powershell -NoProfile -Command \"%s$input | Set-Content -Encoding ascii %s\""
                                  % (guard, target)]),
-            ["ssh", "--", dest, "python \"%USERPROFILE%\\.local\\share\\wol\\wol.py\" --version"],
+            ["ssh", "--", dest, "python \"%USERPROFILE%\\.local\\share\\wol\\wol.py\" setup path"],
+            ["ssh", "--", dest, "%s --version" % name],
         ]
     launcher = '#!/bin/sh\nexec /usr/bin/python3 "$HOME/%s/wol.py" "$@"\n' % PROGRAM_DIR
     f = "$HOME/.local/bin/%s" % name
     not_ours = '[ -e "%s" ] && ! grep -q "%s/wol.py" "%s"' % (f, PROGRAM_DIR, f)
+    refuse = 'echo "%s" >&2; exit 3' % _not_ours_text(name, "~/.local/bin/%s" % name, replace)
     if replace:
+        look = 'if %s && [ -e "%s.bash-bak" ]; then %s; fi' % (not_ours, f, refuse)
         guard = '{ if %s; then [ -e "%s.bash-bak" ] && exit 3; mv "%s" "%s.bash-bak"; fi; }' % (not_ours, f, f, f)
     else:
-        guard = ('{ if %s; then echo "existing %s is not a wol launcher; use --name wol-next or --replace" >&2; exit 3; fi; }'
-                 % (not_ours, f))
+        look = 'if %s; then %s; fi' % (not_ours, refuse)
+        guard = '{ if %s; then exit 3; fi; }' % not_ours
     return [
+        ["ssh", "--", dest, look],
         ["ssh", "--", dest, "mkdir -p ~/%s ~/.local/bin" % PROGRAM_DIR],
         ["scp", "-q", "--", source, "%s:%s/wol.py" % (dest, PROGRAM_DIR)],
         ("stdin", launcher, ["ssh", "--", dest, '%s && cat > "%s" && chmod 755 "%s"' % (guard, f, f)]),
-        ["ssh", "--", dest, "~/.local/bin/%s --version" % name],
+        ["ssh", "--", dest, '/usr/bin/python3 "$HOME/%s/wol.py" setup path' % PROGRAM_DIR],
+        ["ssh", "--", dest, "%s --version" % name],
     ]
 
 
@@ -1320,6 +1345,92 @@ def run_install(steps, runner=None, out=None):
     last = (proc.stdout or b"").decode("utf-8", "replace").strip()
     out.write("installed: %s\n" % _clean(last))
     return EXIT_OK
+
+
+# ---- wol on the PATH (the `setup path` step, run on the node itself) ---------
+#
+# A one-line ssh command (`ssh <node> wol <name>`) runs in a shell that is
+# neither a login shell nor interactive, so ~/.local/bin has to be on the
+# PATH of every shell: on macOS in ~/.zshenv (zsh reads it always;
+# ~/.zprofile only for login shells), on Linux in ~/.profile and ~/.bashrc,
+# on Windows in the user's PATH in the registry (HKCU\Environment), written
+# as an absolute path and with the value's type left as it was: stored as
+# REG_SZ, entries like %SystemRoot% in a REG_EXPAND_SZ value stop expanding.
+
+PATH_LINE = 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac'
+
+
+def startup_files(os_name, home):
+    names = (".zshenv",) if os_name == "macos" else (".profile", ".bashrc")
+    return [os.path.join(home, n) for n in names]
+
+
+def ensure_startup_path(path):
+    """Put ~/.local/bin on the PATH in a shell startup file unless a line
+    there already does. Returns "already" or "added"."""
+    data = b""
+    if os.path.exists(path):
+        with open(path, "rb") as fh:
+            data = fh.read()
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("#") and ".local/bin" in line and "PATH" in line:
+            return "already"
+    text = "# added by wol setup: ~/.local/bin on the PATH of every shell\n%s\n" % PATH_LINE
+    with open(path, "ab") as fh:
+        fh.write((b"\n" if data and not data.endswith(b"\n") else b"") + text.encode("utf-8"))
+    return "added"
+
+
+def _win_dir_key(text, env=None):
+    """A PATH entry reduced to what Windows compares: variables expanded,
+    case folded, no trailing backslash."""
+    env = os.environ if env is None else env
+    text = re.sub(r"%([^%]+)%", lambda m: env.get(m.group(1), env.get(m.group(1).upper(), m.group(0))), text.strip())
+    return text.replace("/", "\\").rstrip("\\").lower()
+
+
+def _notify_environment_change():
+    """Tell running programs that the environment changed (WM_SETTINGCHANGE)."""
+    import ctypes
+    result = ctypes.c_size_t()
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
+
+
+def ensure_windows_path(entry, reg=None, notify=None, backup_dir=None, subkey="Environment", env=None):
+    """Append entry to the user's PATH unless it is there. The value keeps its
+    registry type; the old value is written to a backup file first; running
+    programs are told once. Returns "already" or "added"."""
+    if reg is None:
+        import winreg as reg
+    notify = notify or _notify_environment_change
+    backup_dir = backup_dir or config_dir()
+    with reg.OpenKey(reg.HKEY_CURRENT_USER, subkey, 0, reg.KEY_READ | reg.KEY_SET_VALUE) as key:
+        try:
+            value, kind = reg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = None, reg.REG_EXPAND_SZ
+        if value is not None and (kind not in (reg.REG_SZ, reg.REG_EXPAND_SZ) or not isinstance(value, str)):
+            raise LocalConfigError("the user PATH in the registry is not a string value; add %s to it by hand" % entry)
+        if any(_win_dir_key(part, env) == _win_dir_key(entry, env) for part in (value or "").split(";") if part.strip()):
+            return "already"
+        if value is not None:
+            os.makedirs(backup_dir, exist_ok=True)
+            backup = os.path.join(backup_dir, "user-path-backup-%d.txt" % now_ms())
+            with open(backup, "w", encoding="utf-8") as fh:
+                fh.write("%s\n%s\n" % ("REG_EXPAND_SZ" if kind == reg.REG_EXPAND_SZ else "REG_SZ", value))
+        reg.SetValueEx(key, "Path", 0, kind, (value.rstrip(";") + ";" if value else "") + entry)
+    notify()
+    return "added"
+
+
+def ensure_path(os_name=None, home=None):
+    """[(where, "already" | "added")] for this node."""
+    os_name, home = os_name or this_os(), home or home_dir()
+    if os_name == "windows":
+        entry = os.path.join(home, ".local", "bin")
+        return [("the user PATH (%s)" % entry, ensure_windows_path(entry))]
+    return [(path, ensure_startup_path(path)) for path in startup_files(os_name, home)]
 
 
 # ---------------------------------------------------------------------------
@@ -1603,7 +1714,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol add router|device         add an entry by answering questions
        wol remove router|node|device <name>
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
-       wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE
+       wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol help | --version
        wol serve                     (run by the restricted wol key)"""
 
@@ -1674,7 +1785,7 @@ def format_device_list(inv):
     return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
 
 
-SETUP_STEPS = ("install", "keygen", "authorize", "trust")
+SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path")
 
 
 def admin_main(argv, stdout, stderr, runner=None, now=None):
@@ -1698,6 +1809,12 @@ def admin_main(argv, stdout, stderr, runner=None, now=None):
                          "  wol setup authorize %s\n\n"
                          "and add the line it prints to that node's authorized_keys. Do not add the public key by\n"
                          "itself: without the restrict,command= options in front it would allow a full login.\n" % pub)
+            return EXIT_OK
+        if argv[0] == "path":
+            _need(len(argv) == 1, "usage: wol setup path")
+            for where, result in ensure_path():
+                stdout.write("PATH: %s\n" % ("already set in %s" % where if result == "already"
+                                             else "added to %s (new shells and terminals see it)" % where))
             return EXIT_OK
         if argv[0] == "authorize":
             pubkey = " ".join(argv[1:]).strip()           # quoted as one argument or split by the shell

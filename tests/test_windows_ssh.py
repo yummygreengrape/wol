@@ -227,7 +227,7 @@ class RemoteSshUsesRunCapturedTest(unittest.TestCase):
     def test_install(self):
         status = wol.run_install(wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s"), out=io.StringIO())
         self.assertEqual(status, wol.EXIT_OK)
-        self.assertEqual([c[0] for c in self.calls], ["ssh", "scp", "ssh", "ssh"])
+        self.assertEqual([c[0] for c in self.calls], ["ssh", "ssh", "scp", "ssh", "ssh", "ssh"])
 
     def test_trust(self):
         self.write_key()
