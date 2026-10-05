@@ -89,7 +89,10 @@ turned into `user@host`, which is what the other nodes use), the OS and the rout
 Steps that are already done are skipped, so the same command can be run again: after a failure, or later for a node
 that could not be reached (it says what is left to do by hand). It does not touch an `authorized_keys` that is a
 symbolic link, on Windows one that does not exist yet or belongs to another owner, or a line it was not asked to add.
-`wol remove node <name>` takes the entry out of the list.
+`wol remove node <name>` takes the entry out of the list and, if you say so, the node's key line out of the other
+nodes' `authorized_keys`: only `restrict,command=... serve` lines with that node's key, each shown first, with the
+same login check. If the key cannot be read from the node any more, a node's single line with the comment
+`wol@<name>` is offered instead; with none or several, nothing is removed there and it says what to look at.
 
 ## Set up a node by hand
 

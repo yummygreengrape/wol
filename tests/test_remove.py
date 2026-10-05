@@ -24,6 +24,7 @@ class RemoveTest(unittest.TestCase):
             entry("dev", "pc", DEV_PC), entry("dev", "mini", dict(DEV_PC, mac="00:00:5e:00:53:21")),
             entry("node", "mini", NODE_MINI), entry("node", "laptop", NODE_LAPTOP)), NOW))
         self.events = []
+        self.key_calls = []
 
     def tearDown(self):
         self.env.stop()
@@ -47,7 +48,8 @@ class RemoveTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         status = wol.main(list(argv), stdout=out, stderr=err, ask_fn=ask,
                           sync_fn=lambda: self.events.append("sync") or [("mini", "in sync")],
-                          wake_fn=lambda *a: self.fail("woke something"), check_fn=lambda c: False)
+                          wake_fn=lambda *a: self.fail("woke something"), check_fn=lambda c: False,
+                          node_keys_fn=lambda name, data: self.key_calls.append((name, data["ssh"], "mini" in wol.live(self.inv(), "node"))))
         return status, out.getvalue(), err.getvalue(), prompts
 
     def test_device_is_shown_then_removed_after_yes(self):
@@ -86,18 +88,41 @@ class RemoveTest(unittest.TestCase):
         self.assertNotIn("empty", wol.live(self.inv(), "net"))
 
     def test_remove_node_asks_about_the_device_of_the_same_name(self):
-        status, out, err, prompts = self.run_cli(["remove", "node", "mini"], ["y", "n"])
+        status, out, err, prompts = self.run_cli(["remove", "node", "mini"], ["y", "n", "n"])
         self.assertEqual(status, wol.EXIT_OK, err)
-        self.assertEqual(len(prompts), 2)
+        self.assertEqual(len(prompts), 3)                                     # remove? / the device too? / its key lines too?
         self.assertIn("device", prompts[1])
+        self.assertIn("authorized_keys", prompts[2])
+        self.assertEqual(self.key_calls, [])                                  # answered no
         self.assertNotIn("mini", wol.live(self.inv(), "node"))
         self.assertIn("mini", wol.live(self.inv(), "dev"))
         wol.save_inventory_file(wol.inventory_path(),
                                 wol.set_entry(self.inv(), "node", "mini", NODE_MINI, "laptop", NOW + 5000))
-        status, _, err, prompts = self.run_cli(["remove", "node", "mini"], ["y", "y"])
+        status, _, err, prompts = self.run_cli(["remove", "node", "mini"], ["y", "y", "y"])
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertNotIn("mini", wol.live(self.inv(), "node"))
         self.assertNotIn("mini", wol.live(self.inv(), "dev"))
+        self.assertEqual(self.key_calls, [("mini", NODE_MINI["ssh"], True)])  # asked for while the entry was still there
+
+    def test_key_lines_are_only_asked_about_for_a_node(self):
+        for argv in (["remove", "device", "pc"], ["remove", "router", "empty"]):
+            status, _, err, prompts = self.run_cli(argv, ["y"])
+            self.assertEqual((status, len(prompts)), (wol.EXIT_OK, 1), argv)
+        self.assertEqual(self.key_calls, [])
+
+    def test_a_key_line_that_could_not_be_removed_keeps_the_entry(self):
+        before = self.file_bytes()
+
+        def failing(name, data):
+            raise wol.StepFailed("a new login to mini could not be confirmed")
+        out, err = io.StringIO(), io.StringIO()
+        answers = ["y", "n", "y"]
+        status = wol.main(["remove", "node", "mini"], stdout=out, stderr=err, ask_fn=lambda p: answers.pop(0),
+                          sync_fn=lambda: [], node_keys_fn=failing)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could not be confirmed", err.getvalue())
+        self.assertIn("nothing was removed from the list", err.getvalue())
+        self.assertEqual(self.file_bytes(), before)
 
     def run_with_change_during_the_question(self, argv, change):
         """Answer yes, but before answering let a sync merge something in."""

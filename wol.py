@@ -2012,6 +2012,23 @@ def serve_line_candidates(comment, path=None):
     return found
 
 
+def serve_lines_of(pubkey, path=None):
+    """The serve lines of this key that are in the file (what remove would
+    take out), each in the form wol writes them. Reads only."""
+    key = check_safe_pubkey(pubkey)[:2]
+    path = path or authorized_keys_path()
+    if not os.path.exists(path) or os.path.islink(path):
+        return []
+    with open(path, "rb") as fh:
+        text = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "surrogateescape")
+    found = []
+    for row in _lines(text):                      # written out with single blanks, whatever separated the fields
+        parts = _serve_parts(row)
+        if parts and parts[1:3] == key:
+            found.append(('restrict,command="%s" %s %s %s' % parts).rstrip())
+    return found
+
+
 def serve_line_state(pubkey, line, path=None):
     """"present" (that exact line is there), "differs" (the key has a wol
     line with another command) or "absent". Reads only."""
@@ -2176,7 +2193,7 @@ def _check_removable(inv, kind, name, by):
         raise LocalConfigError("router %s is still used by: %s; remove or move those first" % (name, ", ".join(members)))
 
 
-def remove_entry(path, by, kind, name, ask, out, now=None):
+def remove_entry(path, by, kind, name, ask, out, now=None, node_keys=None):
     """Show the entry, ask, mark it deleted. Returns the kinds removed (may
     be empty). Raises Refused / LocalConfigError when it must not go. What
     was checked before asking is checked again under the lock, against the
@@ -2191,6 +2208,9 @@ def remove_entry(path, by, kind, name, ask, out, now=None):
         out.write(describe_entry(inv, "dev", name) + "\n")
         if _ask_yes(ask, "Also remove the device %s (it could then no longer be woken)?" % name):
             kinds.append("dev")
+    if kind == "node" and node_keys is not None and _ask_yes(
+            ask, "Also remove the wol key line of %s from the other nodes' authorized_keys (each line is shown first)?" % name):
+        node_keys(name, live(inv, "node")[name])              # before the entry goes: it says how to reach the node
     with inventory_lock(path):
         inv = load_inventory_file(path, now)
         _check_removable(inv, kind, name, by)
@@ -2427,6 +2447,95 @@ class NodeSetup:
                          % (holder, _clean(last) or "no answer", holder) if not confirmed else
                          "%s reported a failure after the login was confirmed: %s" % (holder, _clean(text.strip() or err)))
 
+    # -- remove node: its key lines on the other nodes ---------------------------------
+
+    def remove_node_keys(self, name, data):
+        """Take the serve line(s) of node `name`'s key out of the other nodes'
+        authorized_keys: only lines of the serve form with that key, each
+        shown and asked about. The key is read from the node itself; if that
+        is not possible, a node's single serve line with the comment
+        wol@<name> is offered instead (none or several: nothing is removed
+        there). Raises StepFailed if a change had to be put back."""
+        self.say("the wol key of %s on the other nodes" % name)
+        seen, why = self.probe(self.reach(name, data), data["os"])
+        key = rewrite_key_comment(seen["pubkey"], name) if seen and seen["pubkey"] else None
+        if key is None:
+            self.say("  the key of %s could not be read from it (%s); looking for lines with the comment wol@%s instead"
+                     % (name, why or "it has none", name))
+        nodes = live(load_inventory_file(self.path, self.now), "node")
+        for holder, holder_data in nodes.items():
+            if holder == name:
+                continue
+            holder_key = key or self.candidate(holder, holder_data, name)
+            if holder_key is not None:
+                self.unregister(holder, holder_data, holder_key, name)
+        if self.todo:
+            self.say("left to do by hand:")
+            for item in self.todo:
+                self.say("  - %s" % item)
+
+    def candidate(self, holder, holder_data, name):
+        """The one key on `holder` whose serve line has the comment wol@<name>, else None."""
+        if holder == self.me:
+            found, status, err = serve_line_candidates("wol@%s" % name), EXIT_OK, ""
+        else:
+            status, text, err = self.run(self.reach(holder, holder_data), holder_data["os"], ["authorize", "--candidates", name])
+            found = [row.strip() for row in text.splitlines() if row.strip()]
+        if status != EXIT_OK:
+            self.say("  %s: not reachable with your normal ssh (%s)" % (holder, err or "exit %s" % status))
+            self.later("on %s, remove the wol line with the comment wol@%s from authorized_keys" % (holder, name))
+            return None
+        keys = []
+        for row in found:
+            try:
+                check_safe_pubkey(row)
+            except InventoryError:
+                raise StepFailed("%s answered with something that is not a public key" % holder)
+            keys.append(row)
+        if len(keys) == 1:
+            return keys[0]
+        if keys:
+            self.say("  %s: %d wol lines have the comment wol@%s; none was removed" % (holder, len(keys), name))
+            self.later("on %s, look at the wol lines with the comment wol@%s in authorized_keys and remove the right one"
+                       % (holder, name))
+        else:
+            self.say("  %s: no wol line with the comment wol@%s" % (holder, name))
+        return None
+
+    def unregister(self, holder, holder_data, pubkey, whose):
+        """Remove the serve line(s) of pubkey on `holder` after showing them and asking."""
+        if holder == self.me:
+            lines, status, err = serve_lines_of(pubkey), EXIT_OK, ""
+        else:
+            dest, os_name = self.reach(holder, holder_data), holder_data["os"]
+            status, text, err = self.run(dest, os_name, ["authorize", "--lines"], pubkey.encode() + b"\n")
+            lines = [row.strip() for row in text.splitlines() if row.strip()]
+        if status != EXIT_OK:
+            self.say("  %s: not reachable with your normal ssh (%s)" % (holder, err or "exit %s" % status))
+            self.later("on %s, remove the wol line of %s's key from authorized_keys:  %s" % (holder, whose, pubkey))
+            return "skipped"
+        if not lines:
+            self.say("  %s: no line for %s's key (already)" % (holder, whose))
+            return "already"
+        key = check_safe_pubkey(pubkey)[:2]
+        if any(_serve_key(row) != key for row in lines):          # only lines of the serve form with exactly this key
+            raise StepFailed("%s answered with something that is not a wol line for this key" % holder)
+        self.say("  %s: this would be removed from authorized_keys:" % holder)
+        for row in lines:
+            self.say("      %s" % _clean(row, 600))
+        if not _ask_yes(self.ask, "  Remove it on %s?" % holder):
+            self.later("on %s, remove that line from authorized_keys yourself" % holder)
+            return "skipped"
+        if holder == self.me:
+            if apply_authorized_keys("remove", pubkey, self.out) != EXIT_OK:
+                raise StepFailed("authorized_keys on this node was not changed")
+            if self.env.get("SSH_CONNECTION"):
+                self.say("  this node's authorized_keys was changed from inside an ssh session: before closing this session, "
+                         "open a new connection to this node and check that you can still log in")
+            return "done"
+        self.confirm_remote(holder, dest, os_name, "remove", pubkey)
+        return "done"
+
     # -- add node ----------------------------------------------------------------
 
     def add_node(self, name=None):
@@ -2649,7 +2758,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol remove router|node|device <name>
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
-       wol setup authorize --print|--check|--apply|--remove [--wait TOKEN] | --candidates NODE
+       wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
        wol setup confirm TOKEN | setup probe | setup name NODE
                                      (steps that `wol add node` runs on the other node; key on standard input)
        wol help | --version
@@ -2785,7 +2894,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                 return EXIT_OK
             stdout.write("not yet\n")
             return EXIT_TIMEOUT
-        if argv[0] == "authorize" and len(argv) > 1 and argv[1] in ("--print", "--check", "--apply", "--remove", "--candidates"):
+        if argv[0] == "authorize" and len(argv) > 1 and argv[1] in ("--print", "--check", "--lines", "--apply", "--remove",
+                                                                    "--candidates"):
             # The forms other nodes use: nothing that came from another node is on the command line.
             mode, rest = argv[1], argv[2:]
             if mode == "--candidates":
@@ -2804,6 +2914,10 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             text = raw.decode("utf-8", "replace")
             pubkey = text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
             check_safe_pubkey(pubkey)
+            if mode == "--lines":
+                for row in serve_lines_of(pubkey):
+                    stdout.write(_clean(row, 2000) + "\n")
+                return EXIT_OK
             if mode in ("--print", "--check"):
                 python, body = serve_paths()
                 line = authorized_key_line(pubkey, python, body, this_os())
@@ -2878,7 +2992,7 @@ _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -2892,6 +3006,8 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     edit_fn = edit_fn or (lambda path, me: edit_inventory(path, me, err=stderr))
     ask_fn = ask_fn or input
     add_node_fn = add_node_fn or (lambda name: NodeSetup(self_name(), ask_fn, stdout, stderr, sync_fn=sync_fn).add_node(name))
+    node_keys_fn = node_keys_fn or (lambda name, data: NodeSetup(self_name(), ask_fn, stdout, stderr,
+                                                                 sync_fn=sync_fn).remove_node_keys(name, data))
 
     def usage():
         stderr.write(USAGE + "\n")
@@ -2975,7 +3091,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             path, also_node = inventory_path(), False
             try:
                 if action == "remove":
-                    changed = remove_entry(path, me, kind, args[1], ask_fn, stdout)
+                    changed = remove_entry(path, me, kind, args[1], ask_fn, stdout, node_keys=node_keys_fn)
                     if not changed:
                         stdout.write("nothing changed\n")
                 elif kind == "net":
@@ -2993,6 +3109,9 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         except Refused as exc:                    # the name exists / is not there / is this node
             stderr.write("wol: %s\n" % exc)
             return EXIT_USAGE
+        except StepFailed as exc:                 # a key line could not be removed: the entry stays, to try again
+            stderr.write("wol: %s\nnothing was removed from the list; run the same command again\n" % exc)
+            return EXIT_FAIL
         except (LockBusy, LocalConfigError) as exc:
             stderr.write("wol: %s\n" % exc)
             return EXIT_FAIL

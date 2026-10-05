@@ -146,6 +146,13 @@ class Fleet:
         blob = pubkey.split()[1] if len(pubkey.split()) > 1 else ""
         if step == "authorize --check":
             return Proc(0, ("present" if blob in m.lines else "absent") + "\n")
+        if step == "authorize --lines":
+            if self.odd_line is not None:
+                return Proc(0, self.odd_line + "\n")
+            return Proc(0, (m.lines[blob] + "\n") if blob in m.lines else "")
+        if step.startswith("authorize --candidates"):
+            wanted = "wol@" + step.split()[-1]
+            return Proc(0, "".join(" ".join(line.split()[-3:]) + "\n" for line in m.lines.values() if line.split()[-1] == wanted))
         if step == "authorize --print":
             return Proc(0, (m.line_for(pubkey) if self.odd_line is None else self.odd_line) + "\n")
         if step.startswith(("authorize --apply --wait", "authorize --remove --wait")):
