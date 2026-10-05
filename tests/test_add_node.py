@@ -1,0 +1,596 @@
+"""QA-7: `wol add node` sets another machine up as a node over the user's
+normal ssh: install, node name, its own key (asked), key lines both ways
+(each shown and asked), the list, host keys. Steps that are already done are
+skipped; a change to another node's authorized_keys is kept only after a new
+login confirmed it while the changing connection was still open.
+
+The other machines are a small model driven by the argv the program builds."""
+
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from helpers import DEV_PC, NET_HOME, NODE_LAPTOP, NODE_MINI, NODE_WIN, NOW, entry, inventory, wol
+
+
+def key_of(name, comment=None):
+    blob = "AAAAC3NzaC1lZDI1NTE5AAAAI" + (name * 8)[:12].replace("-", "x") + "0123456789abcdefghijklmnopqrs"
+    return "ssh-ed25519 %s %s" % (blob, comment or "wol@" + name)
+
+
+class Proc:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out.encode(), err.encode()
+
+
+class Machine:
+    def __init__(self, name, os_name, installed=True, named=True, key=True, reachable=True):
+        self.name, self.os, self.reachable = name, os_name, reachable
+        self.sha = "same" if installed else None
+        self.node = name if named else None
+        self.pubkey = key_of(name) if key else None
+        self.lines = {}                       # key blob -> the serve line registered for it
+        self.python = "C:\\Python\\python.exe" if os_name == "windows" else "/usr/bin/python3"
+        self.body = "C:\\wol\\wol.py" if os_name == "windows" else "/opt/wol/wol.py"
+        self.trusted = set()
+
+    def line_for(self, pubkey):
+        return 'restrict,command="%s -I %s serve" %s' % (self.python, self.body, pubkey)
+
+
+class Fleet:
+    """Stands in for run_captured: answers the commands as the machines would."""
+
+    def __init__(self, local_sha):
+        self.machines, self.by_dest, self.calls = {}, {}, []
+        self.local_sha = local_sha
+        self.pending, self.lock = {}, threading.Lock()
+        self.confirm_answers = None           # e.g. ["not yet", "not yet", "confirmed"]; None = confirm at once
+        self.confirm_fails = False
+        self.fail = {}                        # step word -> machine name that fails it once
+        self.odd_line = None                  # what --print answers instead of the real line
+        self.known_hosts = set()
+
+    def add(self, dest, machine):
+        self.machines[machine.name] = machine
+        self.by_dest[dest] = machine
+        return machine
+
+    def words(self, step):
+        return [c["step"] for c in self.calls if c["step"].split()[0] == step]
+
+    def changing(self):
+        """Calls that change something on a machine."""
+        return [c for c in self.calls if c["step"].split()[0] in ("install", "name", "keygen") or
+                c["step"].startswith(("authorize --apply", "authorize --remove"))]
+
+    def __call__(self, argv, data=None):
+        if argv[0] == "ssh-keygen":
+            host = argv[2]
+            if len(argv) == 3:
+                return Proc(0 if host in self.known_hosts else 1)
+            return Proc(0, "%s ED25519 SHA256:%s\n" % (host, "f" * 43))
+        if argv[0] == "scp":
+            dest = argv[-1].split(":")[0]
+            m = self.by_dest[dest]
+            self.calls.append({"step": "install copy", "node": m.name, "argv": argv, "data": data, "t": time.time()})
+            if not m.reachable:
+                return Proc(255, err="ssh: connect to host: timed out")
+            m.sha = "same"
+            return Proc(0)
+        dest, command = argv[argv.index("--") + 1], argv[-1]
+        if "-i" in argv:                                        # the wol key: a request to a node
+            host = dest.rsplit("@", 1)[-1]
+            self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
+            self.known_hosts.add(host)
+            return Proc(0, "OK inventory\n{}\n")
+        m = self.by_dest[dest]
+        step = command.split(" setup ", 1)[1] if " setup " in command else "install " + command
+        call = {"step": step, "node": m.name, "argv": argv, "data": data, "t": time.time(), "end": None}
+        self.calls.append(call)
+        try:
+            return self.answer(m, step, data, command)
+        finally:
+            call["end"] = time.time()
+
+    def answer(self, m, step, data, command):
+        if not m.reachable:
+            return Proc(255, err="ssh: connect to host %s port 22: Operation timed out" % m.name)
+        word = step.split()[0]
+        if self.fail.get(word) == m.name:
+            del self.fail[word]
+            return Proc(3, err="wol: something went wrong on %s" % m.name)
+        if word == "install":
+            if command.endswith("--version"):
+                return Proc(0, "wol %s (inventory format 1, protocol 1)\n" % wol.VERSION)
+            return Proc(0)
+        if m.sha is None:
+            return Proc(127, err="python3: can't open file wol.py")
+        if step == "path":
+            return Proc(0, "PATH: already set in ~/.profile\n")
+        if step == "probe":
+            return Proc(0, json.dumps({"wol": wol.VERSION, "sha256": self.local_sha if m.sha == "same" else "0" * 64,
+                                       "node": m.node, "pubkey": m.pubkey, "os": m.os}) + "\n")
+        if word == "name":
+            m.node = step.split()[1]
+            return Proc(0, "node name: set to %s\n" % m.node)
+        if step == "keygen":
+            m.pubkey = key_of(m.name, "wol@whatever")
+            return Proc(0, "wol key: created\n")
+        if word == "trust":
+            m.trusted.add(step.split()[1])
+            return Proc(0, "%s: host key recorded, wol key accepted. Known host key(s) for 192.0.2.9:\n  192.0.2.9 ED25519 SHA256:%s\n"
+                        % (step.split()[1], "e" * 43))
+        if word == "confirm":
+            token = step.split()[1]
+            if self.confirm_fails:
+                return Proc(255, err="Permission denied (publickey).")
+            with self.lock:
+                if self.confirm_answers:
+                    answer = self.confirm_answers.pop(0)
+                    if answer != "confirmed":
+                        return Proc(1, "not yet\n")
+                event = self.pending.get(token)
+            if event is None:
+                return Proc(1, "not yet\n")
+            event.set()
+            return Proc(0, "confirmed\n")
+        pubkey = (data or b"").decode().strip()
+        blob = pubkey.split()[1] if len(pubkey.split()) > 1 else ""
+        if step == "authorize --check":
+            return Proc(0, ("present" if blob in m.lines else "absent") + "\n")
+        if step == "authorize --print":
+            return Proc(0, (m.line_for(pubkey) if self.odd_line is None else self.odd_line) + "\n")
+        if step.startswith(("authorize --apply --wait", "authorize --remove --wait")):
+            token, adding = step.split()[-1], "--apply" in step
+            event = threading.Event()
+            with self.lock:
+                self.pending[token] = event
+            before = dict(m.lines)
+            if adding:
+                m.lines[blob] = m.line_for(pubkey)
+            else:
+                m.lines.pop(blob, None)
+            if event.wait(1.5):
+                return Proc(0, "authorized_keys: changed; a new login was confirmed\n")
+            m.lines = before
+            return Proc(3, "authorized_keys: no new login confirmed within 30s; the old content was put back\n")
+        return Proc(2, err="wol: unknown step")
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.conf = os.path.join(self.tmp, "conf")
+        os.makedirs(self.conf)
+        self.authkeys = os.path.join(self.tmp, "authorized_keys")
+        with open(self.authkeys, "w") as fh:
+            fh.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAImynormalloginkeynotrealnotrealnotreal0000 me@laptop\n")
+        os.chmod(self.authkeys, 0o600)
+        self.source = os.path.join(self.tmp, "wol-source.py")
+        with open(self.source, "w") as fh:
+            fh.write("# this version\n")
+        self.patches = [mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.conf}),
+                        mock.patch.object(wol, "serve_paths", lambda: ("/usr/bin/python3", "/opt/wol/wol.py")),
+                        mock.patch.object(wol, "authorized_keys_path", lambda *a, **k: self.authkeys),
+                        mock.patch.object(wol, "this_os", lambda platform=None: "macos")]
+        for p in self.patches:
+            p.start()
+        with open(os.path.join(self.conf, "node"), "w") as fh:
+            fh.write("laptop\n")
+        with open(wol.key_path(), "w") as fh:
+            fh.write("private key stand-in\n")
+        with open(wol.key_path() + ".pub", "w") as fh:
+            fh.write(key_of("laptop", "wol@old-comment") + "\n")
+        wol.save_inventory_file(wol.inventory_path(), wol.validate_inventory(inventory(
+            entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC),
+            entry("node", "laptop", NODE_LAPTOP), entry("node", "mini", NODE_MINI), entry("node", "win", NODE_WIN),
+            entry("node", "old", dict(NODE_MINI, ssh="user@192.0.2.4", accept=False))), NOW))
+        self.fleet = Fleet(wol.file_sha256(self.source))
+        self.mini = self.fleet.add("user@192.0.2.3", Machine("mini", "macos"))
+        self.win = self.fleet.add("User@192.0.2.10", Machine("win", "windows", reachable=False))
+        self.old = self.fleet.add("user@192.0.2.4", Machine("old", "macos"))
+        self.nas = self.fleet.add("admin@192.0.2.9", Machine("nas", "linux", installed=False, named=False, key=False))
+        self.synced = []
+        self.env = {}
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.tmp)
+
+    def inv(self):
+        return wol.load_inventory_file(wol.inventory_path())
+
+    def local_lines(self):
+        with open(self.authkeys) as fh:
+            return [line for line in fh.read().splitlines() if line.startswith("restrict,")]
+
+    def run_add(self, answers, name=None):
+        answers, self.prompts = list(answers), []
+
+        def ask(prompt):
+            self.prompts.append(prompt)
+            if not answers:
+                raise EOFError
+            return answers.pop(0)
+        out, err = io.StringIO(), io.StringIO()
+        setup = wol.NodeSetup("laptop", ask, out, err, runner=self.fleet, alias_target=lambda n: None, env=self.env,
+                              sync_fn=lambda: self.synced.append(len(self.fleet.calls)) or [], sleep=lambda s: time.sleep(0.01),
+                              source=self.source)
+        status = setup.add_node(name)
+        self.left = answers
+        return status, out.getvalue(), err.getvalue()
+
+    # name, destination, os, router, create the key, [each line...], also a device
+    NEW = ["nas", "admin@192.0.2.9", "linux", "home"]
+
+
+class HappyPathTest(_Base):
+    def test_a_new_node_from_nothing(self):
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        for label in ("(a)", "(b)", "(c)", "(d)", "(e)", "(f)"):
+            self.assertIn(label, out)                                           # every step says what it does
+        self.assertEqual((self.nas.sha, self.nas.node), ("same", "nas"))
+        self.assertIsNotNone(self.nas.pubkey)
+        blob = self.nas.pubkey.split()[1]
+        # (d) the new node's key: on the nodes that accept requests and can be reached
+        self.assertEqual(len(self.local_lines()), 1)
+        self.assertIn(blob + " wol@nas", self.local_lines()[0])                 # comment rewritten to wol@<name>
+        self.assertIn(blob, self.mini.lines)
+        self.assertEqual(self.old.lines, {})                                    # does not accept requests: nothing registered there
+        self.assertEqual(self.win.lines, {})                                    # could not be reached
+        # every other node's key on the new node, also of the one that does not accept requests
+        self.assertEqual(sorted(self.nas.lines), sorted(key_of(n).split()[1] for n in ("laptop", "mini", "old")))
+        self.assertIn("wol@laptop", self.nas.lines[key_of("laptop").split()[1]])
+        # (f) the list
+        self.assertEqual(wol.live(self.inv(), "node")["nas"], {"ssh": "admin@192.0.2.9", "net": "home", "accept": True, "os": "linux"})
+        self.assertEqual(self.inv()["entries"]["node/nas"]["by"], "laptop")
+        self.assertTrue(self.synced)
+        # (e) host keys both ways, fingerprints shown
+        self.assertIn("SHA256:", out)
+        self.assertEqual(self.nas.trusted, {"laptop", "mini", "win"})           # the nodes it will send requests to
+        self.assertEqual(self.mini.trusted, {"nas"})
+        self.assertEqual(self.old.trusted, {"nas"})
+        # what could not be done is listed with what to do
+        self.assertIn("left to do by hand", out)
+        self.assertEqual(out.count("win: not reachable"), 1)
+        self.assertRegex(out, r"register win's key on nas")
+
+    def test_passphrase_notice_and_keygen_question_come_before_the_key_is_made(self):
+        status, out, err = self.run_add(self.NEW + ["n"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("no passphrase", out)
+        self.assertIn("[y/N]", self.prompts[-1])
+        self.assertIsNone(self.nas.pubkey)
+        self.assertEqual(self.fleet.words("keygen"), [])
+        self.assertNotIn("nas", wol.live(self.inv(), "node"))                   # nothing further was done
+        self.assertIn("run the same command again", out)
+
+    def test_each_line_is_shown_before_it_is_asked_about(self):
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        shown = [m.start() for m in re.finditer(r"this line would be added", out)]
+        self.assertEqual(len(shown), 5)
+        line_prompts = [p for p in self.prompts if p.strip().startswith("Add it on")]
+        self.assertEqual(len(line_prompts), 5)
+        self.assertIn(self.mini.line_for(key_of("nas")), out)                   # the line as that node would write it
+        self.assertIn(self.nas.line_for(key_of("mini")), out)
+
+    def test_a_declined_line_is_not_applied_and_becomes_a_to_do(self):
+        # decline the line on mini (2nd question after the keygen one: laptop, mini, ...)
+        status, out, err = self.run_add(self.NEW + ["y", "y", "n", "y", "y", "y", "n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertEqual(self.mini.lines, {})
+        self.assertFalse([c for c in self.fleet.calls if c["node"] == "mini" and c["step"].startswith("authorize --apply")])
+        self.assertRegex(out, r"on mini, add this line to authorized_keys yourself:\s+restrict,command=")
+
+    def test_also_a_device(self):
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["y", "00:00:5e:00:53:99", "", ""])
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        self.assertEqual(wol.live(self.inv(), "dev")["nas"], {"mac": "00:00:5e:00:53:99", "net": "home"})
+        self.assertIn("[home]", [p for p in self.prompts if p.startswith("router")][-1])   # the node's router is offered
+        self.assertFalse([p for p in self.prompts if p.startswith("device name")])         # the name is not asked again
+
+    def test_from_add_device_the_name_is_given(self):
+        inv = wol.set_entry(self.inv(), "dev", "nas", dict(DEV_PC, mac="00:00:5e:00:53:99"), "laptop", NOW)
+        wol.save_inventory_file(wol.inventory_path(), inv)
+        status, out, err = self.run_add(["admin@192.0.2.9", "linux", "", "y"] + ["y"] * 5, name="nas")
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        self.assertFalse([p for p in self.prompts if p.startswith("node name")])
+        self.assertIn("[home]", self.prompts[2])                                # the device's router is the default
+        self.assertEqual(wol.live(self.inv(), "node")["nas"]["net"], "home")
+        self.assertFalse([p for p in self.prompts if "as a device" in p])       # it already is one
+
+    def test_this_node_cannot_be_added_to_itself(self):
+        with self.assertRaises(wol.Refused):
+            self.run_add(["laptop"])
+        self.assertEqual(self.fleet.calls, [])
+
+    def test_through_the_command(self):
+        answers = self.NEW + ["y"] + ["y"] * 5 + ["n"]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wol, "run_captured", lambda argv, data=None, timeout=None, platform=None: self.fleet(argv, data)), \
+                mock.patch.object(wol, "ssh_alias_target", lambda n, runner=None: None), \
+                mock.patch.object(wol, "__file__", self.source), mock.patch.object(wol, "CONFIRM_RETRY", 0.01):
+            status = wol.main(["add", "node"], stdout=out, stderr=err, ask_fn=lambda p: answers.pop(0),
+                              sync_fn=lambda: self.synced.append(1) or [])
+        self.assertEqual(status, wol.EXIT_OK, out.getvalue() + err.getvalue())
+        self.assertIn("nas", wol.live(self.inv(), "node"))
+        self.assertGreaterEqual(len(self.synced), 2)                            # before asking, and after the entry was added
+
+
+class RerunTest(_Base):
+    def test_a_second_run_finds_everything_done_and_changes_nothing(self):
+        self.win.reachable = True
+        self.assertEqual(self.run_add(self.NEW + ["y"] + ["y"] * 7 + ["n"])[0], wol.EXIT_OK)
+        with open(self.authkeys, "rb") as fh:
+            local_before = fh.read()
+        lines_before = {n: dict(m.lines) for n, m in self.fleet.machines.items()}
+        inv_before = wol.live(self.inv(), "node")
+        self.fleet.calls.clear()
+        status, out, err = self.run_add(["nas", "n"])                           # only the name, and "also a device?"
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        self.assertEqual(self.fleet.changing(), [])                             # no install, name, keygen, apply
+        self.assertEqual({n: dict(m.lines) for n, m in self.fleet.machines.items()}, lines_before)
+        with open(self.authkeys, "rb") as fh:
+            self.assertEqual(fh.read(), local_before)
+        self.assertEqual(wol.live(self.inv(), "node"), inv_before)
+        self.assertEqual(len(self.prompts), 2)                                  # no line was asked about
+        for text in ("already installed", "already nas", "already there", "(already)", "already in the list"):
+            self.assertIn(text, out)
+        self.assertNotIn("left to do by hand", out)
+
+    def test_a_failed_step_says_what_is_done_and_the_next_run_continues(self):
+        self.fleet.fail["name"] = "nas"
+        status, out, err = self.run_add(self.NEW + ["y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could not set the node name", err)
+        self.assertIn("done: installed", out)
+        self.assertIn("run the same command again", out)
+        self.assertIsNone(self.nas.pubkey)                                      # later steps did not run
+        self.assertNotIn("nas", wol.live(self.inv(), "node"))
+        copies = len(self.fleet.words("install"))
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("already installed", out)
+        self.assertEqual(len(self.fleet.words("install")), copies)              # not installed again
+        self.assertIn("nas", wol.live(self.inv(), "node"))
+
+    def test_an_unreachable_node_is_done_on_a_later_run(self):
+        self.assertEqual(self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])[0], wol.EXIT_OK)
+        self.win.reachable = True
+        self.fleet.calls.clear()
+        status, out, err = self.run_add(["nas", "y", "y", "n"])                  # the two lines that involve win
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        blob = self.nas.pubkey.split()[1]
+        self.assertIn(blob, self.win.lines)
+        self.assertIn(key_of("win").split()[1], self.nas.lines)
+        self.assertEqual(len([c for c in self.fleet.changing()]), 2)
+
+    def test_another_version_is_replaced(self):
+        self.nas.sha, self.nas.node, self.nas.pubkey = "older", "nas", key_of("nas")
+        status, out, err = self.run_add(self.NEW + ["y"] * 5 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("another version is there", out)
+        self.assertEqual(self.nas.sha, "same")
+
+    def test_a_machine_that_is_another_node_is_refused(self):
+        self.nas.sha, self.nas.node = "same", "other-name"
+        status, out, err = self.run_add(self.NEW)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("already the node other-name", err)
+        self.assertEqual(self.fleet.words("name"), [])
+
+
+class LoginConfirmationTest(_Base):
+    """AC-12, this side: the connection that changes the file stays open
+    while new logins confirm; only a login that answers "confirmed" counts."""
+
+    def setUp(self):
+        _Base.setUp(self)
+        self.nas.sha, self.nas.node, self.nas.pubkey = "same", "nas", key_of("nas")
+        self.old.reachable = False
+
+    def changes_on(self, name):
+        return [c for c in self.fleet.calls if c["node"] == name and c["step"].startswith("authorize --apply")]
+
+    def confirms_on(self, name):
+        return [c for c in self.fleet.calls if c["node"] == name and c["step"].startswith("confirm")]
+
+    def test_the_confirming_login_happens_while_the_change_is_still_open(self):
+        status, out, err = self.run_add(self.NEW + ["y"] * 3 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        change, = self.changes_on("mini")
+        confirms = self.confirms_on("mini")
+        self.assertTrue(confirms)
+        self.assertGreater(confirms[-1]["t"], change["t"])                      # after the change was started
+        self.assertLess(confirms[-1]["t"], change["end"])                       # and before it returned
+        self.assertEqual(confirms[-1]["step"].split()[1], change["step"].split()[-1])   # the same token
+        self.assertRegex(change["step"].split()[-1], r"^[0-9a-f]{32}$")
+
+    def test_the_confirming_login_is_a_new_connection_with_the_normal_key(self):
+        self.run_add(self.NEW + ["y"] * 3 + ["n"])
+        for call in self.confirms_on("mini") + self.confirms_on("nas"):
+            argv = call["argv"]
+            self.assertIn("ControlPath=none", argv)
+            self.assertIn("BatchMode=yes", argv)
+            self.assertNotIn("-i", argv)                                        # not the wol key
+            self.assertNotIn(wol.key_path(), " ".join(argv))
+        for call in self.changes_on("mini"):
+            self.assertNotIn("ControlPath=none", call["argv"])
+
+    def test_not_yet_is_asked_again_and_only_confirmed_counts(self):
+        self.fleet.confirm_answers = ["not yet", "not yet", "confirmed"]
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "y", "n", "n"])        # laptop, mini, (decline the rest)
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertEqual(len(self.confirms_on("mini")), 3)
+        self.assertIn(self.nas.pubkey.split()[1], self.mini.lines)
+
+    def test_no_confirmation_means_put_back_and_nothing_further(self):
+        self.fleet.confirm_fails = True
+        status, out, err = self.run_add(self.NEW + ["y", "y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("put the old authorized_keys back", err)
+        self.assertIn("mini", err)
+        self.assertEqual(self.mini.lines, {})                                   # the node put it back
+        self.assertNotIn("nas", wol.live(self.inv(), "node"))                   # the later steps did not run
+        self.assertEqual(self.fleet.words("trust"), [])
+        self.assertEqual(self.nas.lines, {})
+
+    def test_this_nodes_own_file_is_changed_without_waiting(self):
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "n", "n", "n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertEqual(len(self.local_lines()), 1)
+        self.assertEqual([c for c in self.fleet.calls if c["step"].startswith("confirm")], [])
+        self.assertFalse(os.path.exists(os.path.join(self.conf, "pending")))
+        self.assertTrue(os.listdir(os.path.join(self.conf, "backup")))          # backed up all the same
+        self.assertNotIn("before closing this session", out)
+
+    def test_inside_an_ssh_session_it_says_to_check_the_login_first(self):
+        self.env = {"SSH_CONNECTION": "192.0.2.50 50000 192.0.2.7 22"}
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "n", "n", "n"])
+        self.assertIn("before closing this session", out)
+        self.assertIn("new connection", out)
+
+
+class RemoteStepsTest(unittest.TestCase):
+    """The steps that run on the other node, with the real functions."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.home = os.path.join(self.tmp, "home")
+        self.patches = [mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": os.path.join(self.tmp, "conf")}),
+                        mock.patch.object(wol, "home_dir", lambda: self.home)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.tmp)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        return wol.admin_main(list(argv), out, err), out.getvalue(), err.getvalue()
+
+    def test_name_is_written_once_and_never_changed(self):
+        status, out, _ = self.run_cli("name", "nas")
+        self.assertEqual((status, wol.self_name()), (wol.EXIT_OK, "nas"))
+        self.assertIn("set to nas", out)
+        status, out, _ = self.run_cli("name", "nas")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("already nas", out)
+        status, _, err = self.run_cli("name", "other")
+        self.assertEqual((status, wol.self_name()), (wol.EXIT_FAIL, "nas"))
+        self.assertIn("already named nas", err)
+        for bad in (["name"], ["name", "a", "b"], ["name", "a;b"], ["name", "list"], ["name", "-x"]):
+            self.assertEqual(self.run_cli(*bad)[0], wol.EXIT_USAGE, bad)
+
+    def test_probe_says_what_is_there_and_never_the_private_key(self):
+        status, out, _ = self.run_cli("probe")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(json.loads(out), {"wol": wol.VERSION, "sha256": None, "node": None, "pubkey": None, "os": wol.this_os()})
+        body = os.path.join(self.home, ".local", "share", "wol", "wol.py")
+        os.makedirs(os.path.dirname(body))
+        with open(body, "w") as fh:
+            fh.write("# body\n")
+        os.makedirs(wol.config_dir(), exist_ok=True)
+        with open(os.path.join(wol.config_dir(), "node"), "w") as fh:
+            fh.write("nas\n")
+        with open(wol.key_path(), "w") as fh:
+            fh.write("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET-MATERIAL\n-----END OPENSSH PRIVATE KEY-----\n")
+        with open(wol.key_path() + ".pub", "w") as fh:
+            fh.write(key_of("nas") + "\n")
+        status, out, _ = self.run_cli("probe")
+        answer = json.loads(out)
+        self.assertEqual((answer["node"], answer["pubkey"], answer["sha256"]), ("nas", key_of("nas"), wol.file_sha256(body)))
+        self.assertNotIn("SECRET", out)
+        self.assertNotIn("PRIVATE", out)
+        with open(wol.key_path() + ".pub", "w") as fh:                           # a .pub file that is not a public key
+            fh.write("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET-MATERIAL\n")
+        status, out, _ = self.run_cli("probe")
+        self.assertIsNone(json.loads(out)["pubkey"])
+        self.assertNotIn("SECRET", out)
+        self.assertEqual(wol.parse_probe(out), json.loads(out))                 # what probe prints is what parse_probe takes
+
+    def test_check_reads_and_changes_nothing(self):
+        path = os.path.join(self.tmp, "authorized_keys")
+        line = wol.authorized_key_line(key_of("mini"), "/usr/bin/python3", "/opt/wol/wol.py", "macos")
+        self.assertEqual(wol.serve_line_state(key_of("mini"), line, path), "absent")
+        self.assertFalse(os.path.exists(path))
+        with open(path, "w") as fh:
+            fh.write(line + "\n")
+        self.assertEqual(wol.serve_line_state(key_of("mini"), line, path), "present")
+        self.assertEqual(wol.serve_line_state(key_of("mini"), line.replace("/usr/bin/python3", "/opt/python3"), path), "differs")
+        self.assertEqual(wol.serve_line_state(key_of("win"), line.replace(key_of("mini"), key_of("win")), path), "absent")
+
+    def test_how_this_machine_reaches_a_node(self):
+        self.assertEqual(wol.admin_ssh_dest("mini", "user@192.0.2.3", lambda n: ("user", "192.0.2.3")), "mini")
+        self.assertEqual(wol.admin_ssh_dest("mini", "user@192.0.2.3", lambda n: ("user", "198.51.100.3")), "user@192.0.2.3")
+        self.assertEqual(wol.admin_ssh_dest("mini", "user@192.0.2.3", lambda n: ("root", "192.0.2.3")), "user@192.0.2.3")
+        self.assertEqual(wol.admin_ssh_dest("mini", "user@192.0.2.3", lambda n: None), "user@192.0.2.3")
+
+        def broken(name):
+            raise wol.InventoryError("ssh -G failed")
+        self.assertEqual(wol.admin_ssh_dest("mini", "user@192.0.2.3", broken), "user@192.0.2.3")
+
+    def test_remote_step_argv(self):
+        argv = wol.remote_setup_argv("user@192.0.2.3", "macos", ["authorize", "--apply", "--wait", "0" * 32])
+        self.assertEqual(argv[0], "ssh")
+        self.assertEqual(argv[argv.index("--") + 1:], ["user@192.0.2.3", '/usr/bin/python3 "$HOME/.local/share/wol/wol.py" setup '
+                                                       "authorize --apply --wait " + "0" * 32])
+        self.assertIn("BatchMode=yes", argv)
+        self.assertNotIn("-i", argv)
+        win = wol.remote_setup_argv("User@192.0.2.10", "windows", ["probe"])
+        self.assertEqual(win[-1], 'python "%USERPROFILE%\\.local\\share\\wol\\wol.py" setup probe')
+        for bad in (["name", "a;b"], ["name", "$(id)"], ["name", "a b"], ["x" * 70], ["name", ""], ["name", "a\nb"], ["name", "%PATH%"]):
+            with self.assertRaises(wol.InventoryError, msg=bad):
+                wol.remote_setup_argv("user@192.0.2.3", "macos", bad)
+        for dest in ("-oProxyCommand=x", "user@-h", "a;b"):
+            with self.assertRaises(wol.InventoryError):
+                wol.remote_setup_argv(dest, "macos", ["probe"])
+
+
+class AskNodeTest(_Base):
+    def test_an_ssh_alias_becomes_user_at_host_in_the_list_and_stays_the_way_to_reach_it(self):
+        self.fleet.add("nas-alias", self.nas)
+        answers = ["nas", "nas-alias", "linux", "", "y"] + ["y"] * 5 + ["n"]
+        out, err = io.StringIO(), io.StringIO()
+        setup = wol.NodeSetup("laptop", lambda p: answers.pop(0), out, err, runner=self.fleet,
+                              alias_target=lambda n: ("admin", "192.0.2.9") if n == "nas-alias" else None,
+                              sync_fn=lambda: [], sleep=lambda s: time.sleep(0.01), source=self.source)
+        self.assertEqual(setup.add_node(), wol.EXIT_OK, out.getvalue() + err.getvalue())
+        self.assertEqual(wol.live(self.inv(), "node")["nas"], {"ssh": "admin@192.0.2.9", "net": "", "accept": True, "os": "linux"})
+        self.assertIn("other nodes will use admin@192.0.2.9", out.getvalue())
+        installs = [c for c in self.fleet.calls if c["step"].startswith("install")]
+        self.assertTrue(installs)
+        self.assertTrue(all("nas-alias" in " ".join(c["argv"]) for c in installs))      # this machine used its alias
+
+    def test_badly_formed_answers_are_asked_again(self):
+        answers = ["-x", "list", "nas", "-oProxyCommand=x", "a b", "admin@192.0.2.9", "beos", "linux", "garage", "home", "n"]
+        status, out, err = self.run_add(answers)
+        self.assertEqual(status, wol.EXIT_FAIL)                                 # stopped at the key question (answered n)
+        self.assertEqual(self.left, [])
+        self.assertEqual(self.nas.node, "nas")
+
+    def test_end_of_input_cancels(self):
+        status, out, err = self.run_add(["nas", "admin@192.0.2.9"])
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("cancelled", out)
+        self.assertEqual(self.fleet.calls, [])
+        self.assertNotIn("nas", wol.live(self.inv(), "node"))
+
+
+if __name__ == "__main__":
+    unittest.main()

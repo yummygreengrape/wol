@@ -11,6 +11,7 @@ Python 3.9+, standard library only.
 """
 
 import contextlib
+import io
 import ipaddress
 import json
 import os
@@ -1949,6 +1950,41 @@ def serve_line_candidates(comment, path=None):
     return found
 
 
+def serve_line_state(pubkey, line, path=None):
+    """"present" (that exact line is there), "differs" (the key has a wol
+    line with another command) or "absent". Reads only."""
+    path = path or authorized_keys_path()
+    old = b""
+    if os.path.exists(path) and not os.path.islink(path):
+        with open(path, "rb") as fh:
+            old = fh.read(AUTHKEYS_MAX_BYTES + 1)
+    new, what = serve_line_change("add", pubkey, line)(old)
+    return {"already": "present", "differs": "differs"}.get(what, "absent")
+
+
+def file_sha256(path):
+    import hashlib
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def read_public_key(path=None):
+    """This node's wol public key line, or None. Never the private key."""
+    path = (path or key_path()) + ".pub"
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        text = fh.read(4096).strip()
+    return text if PUBKEY_RE.fullmatch(text) else None
+
+
+def probe_this_node():
+    """What `wol add node` needs to know about a node, in one answer."""
+    body = os.path.join(home_dir(), PROGRAM_DIR, "wol.py")
+    return {"wol": VERSION, "sha256": file_sha256(body) if os.path.isfile(body) else None, "node": self_name(),
+            "pubkey": read_public_key(), "os": this_os()}
+
+
 # ---------------------------------------------------------------------------
 # Adding and removing entries by answering questions
 #
@@ -2034,20 +2070,22 @@ def add_router(path, by, ask, out, detect=None, now=None):
     return name
 
 
-def add_device(path, by, ask, out, now=None):
-    """Ask for a device entry and save it. Returns its name."""
+def add_device(path, by, ask, out, now=None, name=None):
+    """Ask for a device entry and save it. Returns its name. With a name
+    (the node that is being added), that question is skipped."""
     inv = load_inventory_file(path, now)
     nets = list(live(inv, "net"))
     if not nets:
         raise LocalConfigError("no router in the inventory yet; add one first (wol add router)")
-    name = _ask_new_name(ask, out, "dev")
+    name = name or _ask_new_name(ask, out, "dev")
     _refuse_if(name in live(inv, "dev"), "device %s is already in the inventory (wol edit changes it)" % name)
     data = {"mac": _ask_value(ask, out, "MAC", normalize_mac)}
 
     def known_net(value):
         _need(value in nets, "no router named %r (routers: %s)" % (value, ", ".join(nets)))
         return value
-    data["net"] = _ask_value(ask, out, "router", known_net, nets[0] if len(nets) == 1 else None,
+    node_net = live(inv, "node").get(name, {}).get("net")
+    data["net"] = _ask_value(ask, out, "router", known_net, node_net or (nets[0] if len(nets) == 1 else None),
                              "(%s)" % ", ".join(nets))
     host = _ask_value(ask, out, "address to check that it is up", lambda v: check_host(v, "check host"), "",
                       "(empty = do not wait for it)")
@@ -2103,9 +2141,412 @@ def remove_entry(path, by, kind, name, ask, out, now=None):
     return kinds
 
 
-def _add_node_not_yet(name, err):
-    err.write("wol: adding a node is not available in this build yet\n")
-    return EXIT_FAIL
+# ---------------------------------------------------------------------------
+# `wol add node`: making another machine a node, from this one
+#
+# Run where the user's normal ssh reaches the other machines. It installs wol
+# there, gives the node its name and its own wol key, registers the keys both
+# ways (the line is shown and asked about every time; the file is changed by
+# the node itself, see "Changing authorized_keys"), adds the entry, sends the
+# list, and records the host keys. Every step first looks whether it is
+# already done, so running it again continues where it stopped and changes
+# nothing where everything is in place.
+#
+# Nothing read from another node is ever put on a command line: a remote
+# command is a fixed string plus names and tokens that passed our own
+# checks; public keys travel on standard input, with the comment rewritten
+# to wol@<name>. What a node answers is checked for its exact form before
+# it is shown or used, and control characters are removed before printing.
+# ---------------------------------------------------------------------------
+
+REMOTE_STEP_TIMEOUT = 60
+CONFIRM_RETRY = 1.0
+SERVE_LINE_FULL_RE = re.compile(r'restrict,command="(\S+) -I (\S+) serve" (\S+ \S+ \S+)')
+
+
+class StepFailed(Exception):
+    """A step of add node / remove node could not be done; the text says what to do."""
+
+
+def admin_ssh_dest(name, dest, alias_target=None):
+    """How this machine's normal ssh reaches a node: the alias of that name if
+    the user's ssh config maps it to the same user@host (it may carry the key
+    to use), else the destination from the inventory."""
+    try:
+        target = (alias_target or ssh_alias_target)(name)
+    except InventoryError:
+        target = None
+    user, _, host = dest.rpartition("@")
+    if target and target[1].lower() == host.lower() and (not user or target[0] == user):
+        return name
+    return dest
+
+
+def remote_setup_argv(dest, os_name, args, new_connection=False):
+    """argv for one setup step on another node over the user's normal ssh.
+    args: only step words, names and tokens that passed our checks."""
+    for arg in args:
+        _need(re.fullmatch(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._-]{0,63}", arg) is not None, "unsafe argument for a remote step: %r" % arg)
+    check_ssh_dest(dest) if "@" in dest or NUMERIC_HOST_RE.fullmatch(dest) else check_name(dest, "ssh alias")
+    program = ('python "%USERPROFILE%\\.local\\share\\wol\\wol.py"' if os_name == "windows"
+               else '/usr/bin/python3 "$HOME/%s/wol.py"' % PROGRAM_DIR)
+    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT]
+    if new_connection:                            # never an already open (multiplexed) connection
+        options += ["-o", "ControlPath=none", "-o", "ControlMaster=no"]
+    return ["ssh"] + options + ["--", dest, "%s setup %s" % (program, " ".join(args))]
+
+
+def rewrite_key_comment(pubkey, name):
+    """type and key of a public key line, with the comment wol@<name>."""
+    m = PUBKEY_RE.fullmatch(pubkey.strip()) if _is_str(pubkey) else None
+    _need(m is not None, "not a public key line")
+    key = "%s %s wol@%s" % (m.group(1), m.group(2), check_name(name, "node name"))
+    check_safe_pubkey(key)
+    return key
+
+
+def check_remote_line(text, pubkey, os_name):
+    """The line a node says it would add for pubkey: exactly the serve form,
+    with paths that are safe on that OS, and exactly this key. Returns it."""
+    line = text.strip("\r\n")
+    m = SERVE_LINE_FULL_RE.fullmatch(line)
+    rule = SERVE_PATH_RE["windows" if os_name == "windows" else "posix"][0]
+    _need(m is not None and m.group(3) == pubkey and rule.fullmatch(m.group(1)) and rule.fullmatch(m.group(2)),
+          "the node answered with something that is not a wol line for this key")       # (its text is not repeated)
+    return line
+
+
+def parse_probe(text):
+    """The answer of `setup probe`, checked field by field."""
+    try:
+        data = json.loads(text.strip().splitlines()[-1]) if text.strip() else None
+    except ValueError:
+        data = None
+    _need(isinstance(data, dict), "no usable answer from wol on that node")
+    out = {}
+    for key, rule in (("wol", r"[0-9A-Za-z.+-]{1,20}"), ("sha256", r"[0-9a-f]{64}"), ("node", NAME_RE.pattern),
+                      ("os", "|".join(OS_NAMES))):
+        value = data.get(key)
+        _need(value is None or (_is_str(value) and re.fullmatch(rule, value) is not None), "odd %r in the node's answer" % key)
+        out[key] = value
+    pubkey = data.get("pubkey")
+    _need(pubkey is None or (_is_str(pubkey) and PUBKEY_RE.fullmatch(pubkey) is not None), "odd public key in the node's answer")
+    out["pubkey"] = pubkey
+    return out
+
+
+class NodeSetup:
+    """The steps of add node (and the key removal of remove node) with what
+    they need: who asks, where to print, how to run a command."""
+
+    def __init__(self, me, ask, out, err, runner=None, path=None, alias_target=None, env=None, sync_fn=None,
+                 sleep=None, clock=None, source=None, now=None):
+        self.me, self.ask, self.out, self.err = me, ask, out, err
+        self.runner = runner or (lambda argv, data: run_captured(argv, data, REMOTE_STEP_TIMEOUT))
+        self.path = path or inventory_path()
+        self.alias_target = alias_target
+        self.env = os.environ if env is None else env
+        self.sync_fn = sync_fn or (lambda: sync(me=me))
+        self.sleep, self.clock = sleep or time.sleep, clock or time.monotonic
+        self.source = source or os.path.abspath(__file__)
+        self.now = now
+        self.todo = []                            # what is left for the user to do by hand
+
+    # -- small helpers --------------------------------------------------------
+
+    def say(self, text):
+        self.out.write(text + "\n")
+
+    def later(self, text):
+        self.todo.append(text)
+        self.say("  -> to do by hand: %s" % text)
+
+    def run(self, dest, os_name, args, data=None, new_connection=False):
+        """One remote setup step. Returns (exit status, stdout text, last stderr line), cleaned."""
+        try:
+            proc = self.runner(remote_setup_argv(dest, os_name, args, new_connection), data)
+        except subprocess.TimeoutExpired:
+            return 255, "", "timed out"
+        except OSError as exc:
+            return 255, "", "cannot run ssh: %s" % type(exc).__name__
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace"), _clean(err[-1]) if err else ""
+
+    def probe(self, dest, os_name):
+        status, text, err = self.run(dest, os_name, ["probe"])
+        if status != EXIT_OK:
+            return None, err or "exit %s" % status
+        try:
+            return parse_probe(text), ""
+        except InventoryError as exc:
+            return None, str(exc)
+
+    def reach(self, name, data):
+        return admin_ssh_dest(name, data["ssh"], self.alias_target)
+
+    # -- registering one key on one node -----------------------------------------
+
+    def register(self, holder, holder_data, pubkey, whose, action="add"):
+        """Add (or remove) the serve line of `pubkey` (the key of node
+        `whose`) in the authorized_keys of node `holder`. Returns "done",
+        "already" or "skipped"; raises StepFailed when the change was put back."""
+        verb = "add" if action == "add" else "remove"
+        if holder == self.me:
+            python, body = serve_paths()
+            line = authorized_key_line(pubkey, python, body, this_os())
+            state = serve_line_state(pubkey, line)
+            where = authorized_keys_path()
+        else:
+            dest, os_name = self.reach(holder, holder_data), holder_data["os"]
+            status, text, err = self.run(dest, os_name, ["authorize", "--check"], pubkey.encode() + b"\n")
+            state = text.strip()
+            if status != EXIT_OK or state not in ("present", "absent", "differs"):
+                self.say("  %s: not reachable with your normal ssh (%s)" % (holder, err or "exit %s" % status))
+                self.later("on %s, %s the wol line for %s's key: run this command again when %s can be reached, or run "
+                           "there: wol setup authorize '%s' and edit authorized_keys" % (holder, verb, whose, holder, pubkey))
+                return "skipped"
+            status, text, err = self.run(dest, os_name, ["authorize", "--print"], pubkey.encode() + b"\n")
+            if status != EXIT_OK:
+                raise StepFailed("%s did not say which line it would use (%s)" % (holder, err or "exit %s" % status))
+            line = check_remote_line(text, pubkey, os_name)
+            where = "authorized_keys on %s" % holder
+        if state == "differs":
+            self.say("  %s: the key of %s already has a wol line with another command there" % (holder, whose))
+            self.later("on %s, remove the old wol line of %s's key from authorized_keys, then run this command again"
+                       % (holder, whose))
+            return "skipped"
+        if (state == "present") == (action == "add"):
+            self.say("  %s: %s (already)" % (holder, "the line for %s's key is there" % whose if action == "add"
+                                           else "no line for %s's key" % whose))
+            return "already"
+        self.say("  %s: this line would be %s %s:\n      %s" % (holder, "added to" if action == "add" else "removed from",
+                                                           where, _clean(line, 600)))
+        if not _ask_yes(self.ask, "  %s it on %s?" % ("Add" if action == "add" else "Remove", holder)):
+            self.later("on %s, %s this line %s authorized_keys yourself:  %s" % (
+                holder, verb, "to" if action == "add" else "from", line))
+            return "skipped"
+        if holder == self.me:
+            status = apply_authorized_keys(action, pubkey, self.out)
+            if status != EXIT_OK:
+                raise StepFailed("authorized_keys on this node was not changed")
+            if self.env.get("SSH_CONNECTION"):
+                self.say("  this node's authorized_keys was changed from inside an ssh session: before closing this session, "
+                         "open a new connection to this node and check that you can still log in")
+            return "done"
+        self.confirm_remote(holder, dest, os_name, action, pubkey)
+        return "done"
+
+    def confirm_remote(self, holder, dest, os_name, action, pubkey):
+        """Change the file on `holder` over one connection that stays open,
+        and prove with new logins that logging in still works; the node puts
+        the old content back by itself if no login confirms."""
+        import threading
+        token = os.urandom(16).hex()
+        result = {}
+
+        def change():
+            result["answer"] = self.run(dest, os_name, ["authorize", "--apply" if action == "add" else "--remove",
+                                                        "--wait", token], pubkey.encode() + b"\n")
+        worker = threading.Thread(target=change, daemon=True)
+        worker.start()
+        deadline, confirmed, last = self.clock() + SSH_REQUEST_TIMEOUT, False, ""
+        while worker.is_alive() and self.clock() < deadline and not confirmed:
+            status, text, err = self.run(dest, os_name, ["confirm", token], new_connection=True)
+            confirmed = status == EXIT_OK and text.strip() == "confirmed"
+            last = err or text.strip()
+            if not confirmed:
+                self.sleep(CONFIRM_RETRY)
+        worker.join(SSH_REQUEST_TIMEOUT + REMOTE_STEP_TIMEOUT)
+        status, text, err = result.get("answer", (255, "", "no answer"))
+        if status == EXIT_OK:
+            self.say("  %s: %s; a new login was confirmed" % (holder, "added" if action == "add" else "removed"))
+            return
+        raise StepFailed("a new login to %s could not be confirmed (%s); %s put the old authorized_keys back"
+                         % (holder, _clean(last) or "no answer", holder) if not confirmed else
+                         "%s reported a failure after the login was confirmed: %s" % (holder, _clean(text.strip() or err)))
+
+    # -- add node ----------------------------------------------------------------
+
+    def add_node(self, name=None):
+        """Returns the exit status."""
+        done = []
+        try:
+            self._add_node(name, done)
+        except EOFError:
+            self.say("\ncancelled")
+            return self.finish(done, EXIT_OK)
+        except Refused:
+            raise
+        except (StepFailed, InventoryError) as exc:      # includes an answer of a node that is not what it should be
+            self.err.write("wol: %s\n" % exc)
+            return self.finish(done, EXIT_FAIL)
+        return self.finish(done, EXIT_OK)
+
+    def finish(self, done, status):
+        if done:
+            self.say("done: %s" % ", ".join(done))
+        if self.todo:
+            self.say("left to do by hand:")
+            for item in self.todo:
+                self.say("  - %s" % item)
+        if status != EXIT_OK:
+            self.say("not finished; run the same command again to continue (steps already done are skipped)")
+        return status
+
+    def _add_node(self, name, done):
+        inv = load_inventory_file(self.path, self.now)
+        def node_name(value):                     # a node that is already listed may have any name it has
+            return check_name(value, "node name") if value in live(inv, "node") else check_new_name(value, "node name")
+        if name is None:
+            name = _ask_value(self.ask, self.out, "node name", node_name)
+        if name == self.me:
+            raise Refused("%s is this node" % name)
+        existing = live(inv, "node").get(name)
+        if existing:
+            self.say("%s is already a node in the inventory; checking its setup" % name)
+            data = dict(existing)
+        else:
+            data = self.ask_node(name, inv)
+        dest = self.reach(name, data) if existing else data.pop("reach")
+        os_name = data["os"]
+
+        self.say("(a) wol on %s" % name)
+        seen, why = self.probe(dest, os_name)
+        if seen is None or seen["sha256"] != file_sha256(self.source):
+            self.say("  installing (%s)" % ("this version is not there yet" if seen is None else "another version is there"))
+            if run_install(install_steps(dest, os_name, "wol", source=self.source), self.runner, self.out) != EXIT_OK:
+                raise StepFailed("installing on %s failed; is `ssh %s` possible without typing anything?" % (name, dest))
+            seen, why = self.probe(dest, os_name)
+            if seen is None:
+                raise StepFailed("wol on %s does not answer after the install (%s)" % (name, why))
+        else:
+            self.say("  already installed (this version)")
+        if seen["os"] != os_name:
+            raise StepFailed("%s says its OS is %s, not %s" % (name, seen["os"], os_name))
+        done.append("installed")
+
+        self.say("(b) node name")
+        if seen["node"] == name:
+            self.say("  already %s" % name)
+        elif seen["node"] is None:
+            status, text, err = self.run(dest, os_name, ["name", name])
+            if status != EXIT_OK:
+                raise StepFailed("could not set the node name on %s (%s)" % (name, err or "exit %s" % status))
+            self.say("  set to %s" % name)
+        else:
+            raise StepFailed("that machine is already the node %s; a node has one name" % seen["node"])
+        done.append("named")
+
+        self.say("(c) the wol key of %s" % name)
+        if seen["pubkey"] is None:
+            self.say("  %s has no wol key yet. The key has no passphrase (nodes use it without a person present);\n"
+                     "  what limits it is the restrict,command= line it is registered with." % name)
+            if not _ask_yes(self.ask, "  Create it on %s?" % name):
+                raise StepFailed("%s has no wol key; nothing further was done" % name)
+            status, text, err = self.run(dest, os_name, ["keygen"])
+            seen, why = self.probe(dest, os_name)
+            if status != EXIT_OK or seen is None or seen["pubkey"] is None:
+                raise StepFailed("creating the key on %s failed (%s)" % (name, err or why or "exit %s" % status))
+            self.say("  created")
+        else:
+            self.say("  already there")
+        new_key = rewrite_key_comment(seen["pubkey"], name)
+        done.append("key")
+
+        self.say("(d) registering the keys (each line is shown first)")
+        nodes = live(load_inventory_file(self.path, self.now), "node")
+        others = {n: d for n, d in nodes.items() if n != name}
+        for holder, holder_data in others.items():          # the new node's key, where requests are accepted
+            if holder_data["accept"]:
+                self.register(holder, holder_data, new_key, name)
+        if data["accept"]:                                  # every other node's key on the new node
+            for other, other_data in others.items():
+                if other == self.me:
+                    key = read_public_key()
+                    if key is None:
+                        self.later("this node has no wol key: wol setup keygen, then run this command again")
+                        continue
+                else:
+                    seen_other, why = self.probe(self.reach(other, other_data), other_data["os"])
+                    key = seen_other["pubkey"] if seen_other else None
+                    if key is None:
+                        self.say("  %s: its key could not be read with your normal ssh (%s)" % (other, why or "it has none"))
+                        self.later("register %s's key on %s: run this command again when %s can be reached" % (other, name, other))
+                        continue
+                self.register(name, dict(data, ssh=dest), rewrite_key_comment(key, other), other)
+        done.append("keys registered")
+
+        self.say("(f) the inventory")
+        if existing:
+            self.say("  %s is already in the list" % name)
+        else:
+            _save_new_entry(self.path, "node", name, data, self.me, self.now)
+            self.say("  added node %s" % name)
+        self.say("(e) host keys (compare each fingerprint with the one shown on that machine)")
+        self.trust_here(name)
+        _print_sync_problems(self.sync_fn(), self.err)      # sends the list to the new node and the others
+        nodes = live(load_inventory_file(self.path, self.now), "node")
+        for other, other_data in nodes.items():
+            if other == name:
+                continue
+            if other_data["accept"]:                        # the new node will send requests to it
+                self.trust_from(name, dest, os_name, other)
+            if data["accept"] and other != self.me:         # and it will send requests to the new node
+                self.trust_from(other, self.reach(other, other_data), other_data["os"], name)
+        done.append("listed")
+
+        if name not in live(load_inventory_file(self.path, self.now), "dev"):
+            if _ask_yes(self.ask, "(g) Also add %s as a device, so that it can be woken?" % name):
+                add_device(self.path, self.me, self.ask, self.out, self.now, name=name)
+                _print_sync_problems(self.sync_fn(), self.err)
+                done.append("device")
+
+    def ask_node(self, name, inv):
+        """The questions of add node. Returns node data plus "reach": how this machine's ssh gets there."""
+        def destination(value):
+            if "@" not in value and not NUMERIC_HOST_RE.fullmatch(value):
+                target = (self.alias_target or ssh_alias_target)(check_name(value, "ssh alias"))
+                if target:                        # an alias of this machine: other nodes need user@host
+                    return ("%s@%s" % target if target[0] else target[1], value)
+            return (check_ssh_dest(value), value)
+        ssh, reach = _ask_value(self.ask, self.out, "ssh destination (user@host, or an ssh alias of this machine)", destination)
+        if ssh != reach:
+            self.say("  other nodes will use %s" % ssh)
+
+        def os_word(value):
+            _need(value in OS_NAMES, "one of %s" % ", ".join(OS_NAMES))
+            return value
+        os_name = _ask_value(self.ask, self.out, "OS (%s)" % ", ".join(OS_NAMES), os_word)
+        nets = list(live(inv, "net"))
+        devs = live(inv, "dev")
+
+        def net_word(value):
+            _need(value in nets, "no router named %r (routers: %s)" % (value, ", ".join(nets) or "none"))
+            return value
+        default = devs[name]["net"] if name in devs else ""
+        net = _ask_value(self.ask, self.out, "router it is on", net_word, default,
+                         "" if default else "(%s; empty = it moves around)" % (", ".join(nets) or "no routers yet"))
+        return {"ssh": ssh, "net": net, "accept": True, "os": os_name, "reach": reach}
+
+    def trust_here(self, name):
+        out = io.StringIO()
+        status = admin_main(["trust", name], out, out, runner=self.runner, now=self.now)
+        for line in out.getvalue().splitlines()[:4]:
+            self.say("  %s" % _clean(line))
+        if status != EXIT_OK:
+            raise StepFailed("this node could not reach %s with the wol key" % name)
+
+    def trust_from(self, holder, dest, os_name, target):
+        if holder == self.me:
+            return self.trust_here(target)
+        status, text, err = self.run(dest, os_name, ["trust", target])
+        lines = [_clean(line) for line in text.splitlines() if line.strip()][:3]
+        if status != EXIT_OK:
+            self.say("  %s -> %s: not recorded (%s)" % (holder, target, err or (lines[-1] if lines else "exit %s" % status)))
+            self.later("on %s run: wol setup trust %s" % (holder, target))
+            return
+        for line in lines:
+            self.say("  %s" % line)
 
 
 # ---------------------------------------------------------------------------
@@ -2122,6 +2563,7 @@ def _add_node_not_yet(name, err):
 #   wol nodes                  sync, list the nodes with this run's sync result
 #   wol edit                   sync, edit the list as a table, sync again
 #   wol add router|device      sync, ask for the values, save, sync again
+#   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
 #   wol remove <kind> <name>   sync, show the entry, ask y/N, mark deleted, sync again
 #   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
 #   wol help | -h | --help | --version
@@ -2141,11 +2583,12 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol status [<name>]           up / down / no check; sends nothing
        wol nodes                     nodes and what this run's sync did with each
        wol edit                      edit networks, devices and nodes as a table
-       wol add router|device         add an entry by answering questions
+       wol add router|node|device    add an entry by answering questions (node: also sets that machine up)
        wol remove router|node|device <name>
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
-       wol setup authorize --print|--apply|--remove [--wait TOKEN] | --candidates NODE | setup confirm TOKEN
+       wol setup authorize --print|--check|--apply|--remove [--wait TOKEN] | --candidates NODE
+       wol setup confirm TOKEN | setup probe | setup name NODE
                                      (steps that `wol add node` runs on the other node; key on standard input)
        wol help | --version
        wol serve                     (run by the restricted wol key)"""
@@ -2217,7 +2660,7 @@ def format_device_list(inv):
     return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
 
 
-SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm")
+SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name")
 
 
 def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
@@ -2255,6 +2698,24 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                                                  "added to %s (programs started from now on get it; a terminal that is "
                                                  "already open has to be closed first)" % where))
             return status
+        if argv[0] == "probe":
+            _need(len(argv) == 1, "usage: wol setup probe")
+            stdout.write(json.dumps(probe_this_node(), sort_keys=True) + "\n")
+            return EXIT_OK
+        if argv[0] == "name":
+            _need(len(argv) == 2, "usage: wol setup name NODE-NAME")
+            wanted, have = check_new_name(argv[1], "node name"), self_name()
+            if have == wanted:
+                stdout.write("node name: already %s\n" % wanted)
+                return EXIT_OK
+            if have is not None:
+                raise LocalConfigError("this node is already named %s (%s); not changed to %s"
+                                       % (have, os.path.join(config_dir(), "node"), wanted))
+            os.makedirs(config_dir(), exist_ok=True)
+            with open(os.path.join(config_dir(), "node"), "w", encoding="utf-8") as fh:
+                fh.write(wanted + "\n")
+            stdout.write("node name: set to %s\n" % wanted)
+            return EXIT_OK
         if argv[0] == "confirm":
             _need(len(argv) == 2, "usage: wol setup confirm TOKEN")
             if confirm_change(argv[1]):
@@ -2262,7 +2723,7 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                 return EXIT_OK
             stdout.write("not yet\n")
             return EXIT_TIMEOUT
-        if argv[0] == "authorize" and len(argv) > 1 and argv[1] in ("--print", "--apply", "--remove", "--candidates"):
+        if argv[0] == "authorize" and len(argv) > 1 and argv[1] in ("--print", "--check", "--apply", "--remove", "--candidates"):
             # The forms other nodes use: nothing that came from another node is on the command line.
             mode, rest = argv[1], argv[2:]
             if mode == "--candidates":
@@ -2271,19 +2732,20 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                     stdout.write(key + "\n")
                 return EXIT_OK
             token = None
-            if mode != "--print" and rest[:1] == ["--wait"]:
+            if mode in ("--apply", "--remove") and rest[:1] == ["--wait"]:
                 _need(len(rest) == 2, "usage: wol setup authorize %s [--wait TOKEN]  (public key on standard input)" % mode)
                 token, rest = rest[1], []
             _need(not rest, "usage: wol setup authorize %s%s  (public key on standard input)"
-                  % (mode, "" if mode == "--print" else " [--wait TOKEN]"))
+                  % (mode, " [--wait TOKEN]" if mode in ("--apply", "--remove") else ""))
             raw = (stdin if stdin is not None else sys.stdin.buffer).read(16385)
             _need(len(raw) <= 16384, "the public key on standard input is too long")
             text = raw.decode("utf-8", "replace")
             pubkey = text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
             check_safe_pubkey(pubkey)
-            if mode == "--print":
+            if mode in ("--print", "--check"):
                 python, body = serve_paths()
-                stdout.write(authorized_key_line(pubkey, python, body, this_os()) + "\n")
+                line = authorized_key_line(pubkey, python, body, this_os())
+                stdout.write((line if mode == "--print" else serve_line_state(pubkey, line)) + "\n")
                 return EXIT_OK
             return apply_authorized_keys("add" if mode == "--apply" else "remove", pubkey, stdout, token)
         if argv[0] == "authorize":
@@ -2306,17 +2768,19 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             _need(os.path.isfile(key_path()), "wol key %s not found (wol setup keygen)" % key_path())
             dest = nodes[a.node]["ssh"]
             stdout.write("%s: connecting to %s (from the inventory) with the wol key\n" % (a.node, dest))
+            host = dest.rsplit("@", 1)[-1]
+            known = runner(["ssh-keygen", "-F", host], None).returncode == 0
             proc = runner(trust_argv(dest), b"")
             first = (proc.stdout or b"").split(b"\n", 1)[0].decode("utf-8", "replace")
             if proc.returncode != 0 or not first.startswith("OK "):
                 err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
                 stderr.write("%s: %s\n" % (a.node, _clean(first or (err[-1] if err else "ssh exit %s" % proc.returncode))))
                 return EXIT_FAIL
-            host = dest.rsplit("@", 1)[-1]
             found = runner(["ssh-keygen", "-F", host, "-l"], None)
             prints = [line for line in (found.stdout or b"").decode("utf-8", "replace").splitlines()
                       if line.strip() and not line.startswith("#")]
-            stdout.write("%s: host key recorded, wol key accepted. Known host key(s) for %s:\n" % (a.node, host))
+            stdout.write("%s: host key %s, wol key accepted. Known host key(s) for %s:\n"
+                         % (a.node, "already known" if known else "recorded", host))
             for line in prints or ["(none found in ~/.ssh/known_hosts)"]:
                 stdout.write("  %s\n" % _clean(line))
             stdout.write("Compare with the fingerprint shown on %s itself:\n"
@@ -2365,7 +2829,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
     edit_fn = edit_fn or (lambda path, me: edit_inventory(path, me, err=stderr))
     ask_fn = ask_fn or input
-    add_node_fn = add_node_fn or (lambda name: _add_node_not_yet(name, stderr))
+    add_node_fn = add_node_fn or (lambda name: NodeSetup(self_name(), ask_fn, stdout, stderr, sync_fn=sync_fn).add_node(name))
 
     def usage():
         stderr.write(USAGE + "\n")
@@ -2443,9 +2907,9 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             if me is None:
                 stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
                 return EXIT_FAIL
+            _print_sync_problems(sync_fn(), stderr)
             if action == "add" and kind == "node":
                 return add_node_fn(None)
-            _print_sync_problems(sync_fn(), stderr)
             path, also_node = inventory_path(), False
             try:
                 if action == "remove":

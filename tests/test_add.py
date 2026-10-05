@@ -310,7 +310,7 @@ class AddRouterTest(_Base):
             self.assertEqual(status, wol.EXIT_USAGE, argv)
             self.assertEqual((self.events, prompts), ([], []), argv)
         self.assertEqual(self.file_bytes(), before)
-        self.assertIn("wol add router|device", wol.USAGE)
+        self.assertIn("wol add router|node|device", wol.USAGE)
 
 
 class LocalFileProblemsTest(_Base):
@@ -402,15 +402,6 @@ class AddDeviceTest(_Base):
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertEqual(len(prompts), 4)
         self.assertEqual(self.node_calls, [])
-
-    def test_node_steps_are_not_in_this_build_yet(self):
-        out, err = io.StringIO(), io.StringIO()
-        answers = ["nas", "00:00:5e:00:53:20", "", "", "y"]
-        status = wol.main(["add", "device"], stdout=out, stderr=err, ask_fn=lambda p: answers.pop(0),
-                          detect_fn=dict, sync_fn=lambda: [])
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("not available", err.getvalue())
-        self.assertIn("nas", wol.live(self.inv(), "dev"))                     # the device itself stays saved
 
 
 if __name__ == "__main__":

@@ -236,7 +236,7 @@ class RemoteSshUsesRunCapturedTest(unittest.TestCase):
         wol.save_inventory_file(wol.inventory_path(), inventory(entry("node", "mini", NODE_MINI)))
         status = wol.admin_main(["trust", "mini"], io.StringIO(), io.StringIO(), now=NOW)
         self.assertEqual(status, wol.EXIT_OK)
-        self.assertEqual([c[0] for c in self.calls], ["ssh", "ssh-keygen"])
+        self.assertEqual([c[0] for c in self.calls], ["ssh-keygen", "ssh", "ssh-keygen"])
 
 
 if __name__ == "__main__":

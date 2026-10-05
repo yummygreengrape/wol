@@ -3,6 +3,7 @@ are asked again and never stored; nothing typed reaches a program."""
 
 import io
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -79,6 +80,124 @@ class HostileAnswersTest(unittest.TestCase):
         self.run_cli(["add", "device"], ["nas", "00:00:5e:00:53:20", "lab", "", ""])
         with open(wol.inventory_path(), "rb") as fh:
             wol.parse_inventory(fh.read(), NOW)                               # raises if anything odd got in
+
+from test_add_node import Machine, Proc, _Base as _NodeBase, key_of  # noqa: E402
+
+SETUP_COMMAND_RE = re.compile(r'(/usr/bin/python3 "\$HOME/\.local/share/wol/wol\.py"|python "%USERPROFILE%\\\.local\\share\\wol\\wol\.py")'
+                              r' setup [A-Za-z0-9 ._-]+')
+SHELL_CHARS = set(";&|$`<>'\n\r\x1b")
+
+
+class HostileNodeAnswersTest(_NodeBase):
+    """ADV-3 (what other nodes answer): nothing a node says reaches a command
+    line or the terminal as it came; a line that is not exactly the wol line
+    for the key that was sent is neither shown nor added."""
+
+    def setUp(self):
+        _NodeBase.setUp(self)
+        self.nas.sha, self.nas.node = "same", "nas"
+        self.win.reachable = self.old.reachable = False
+
+    def setup_calls(self):
+        return [c for c in self.fleet.calls if " setup " in c["argv"][-1]]
+
+    def test_shell_characters_in_a_nodes_key_comment_go_nowhere(self):
+        for comment in ("wol@nas;id", "$(id)", "`id`", "a&b|c", "x>y", "wol@nas'q\"q", "%PATH%"):
+            self.fleet.calls.clear()
+            self.mini.lines.clear()
+            self.nas.lines.clear()
+            with open(self.authkeys, "w") as fh:
+                fh.write("")
+            self.nas.pubkey = key_of("nas", comment)
+            self.mini.pubkey = key_of("mini", comment)
+            if "nas" in wol.live(self.inv(), "node"):
+                wol.save_inventory_file(wol.inventory_path(), wol.delete_entry(self.inv(), "node", "nas", "laptop", NOW + 10))
+            status, out, err = self.run_add(self.NEW + ["y"] * 3 + ["n"])
+            self.assertEqual(status, wol.EXIT_OK, (comment, out, err))
+            for call in self.setup_calls():
+                self.assertRegex(call["argv"][-1], "^%s$" % SETUP_COMMAND_RE.pattern, comment)
+                self.assertNotIn(comment, " ".join(call["argv"]), comment)
+                if call["data"]:                                                # the key travels on standard input,
+                    self.assertRegex(call["data"].decode(), r"^ssh-ed25519 [A-Za-z0-9+/=]+ wol@(nas|mini|laptop)\n$")   # comment rewritten
+            self.assertNotIn(comment, out + err)
+            for line in list(self.mini.lines.values()) + list(self.nas.lines.values()) + self.local_lines():
+                self.assertNotIn(comment, line)
+
+    def test_every_remote_setup_command_is_a_fixed_string_plus_checked_words(self):
+        self.win.reachable = self.old.reachable = True
+        self.nas.sha = self.nas.node = None
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 7 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertGreater(len(self.setup_calls()), 20)
+        for call in self.setup_calls():
+            if call["step"] == "path":                                          # (part of the install: a fixed string too)
+                continue
+            self.assertRegex(call["argv"][-1], "^%s$" % SETUP_COMMAND_RE.pattern)
+            self.assertFalse(SHELL_CHARS & set(call["argv"][-1].replace("$HOME", "").replace('"', "")), call["argv"][-1])
+            self.assertEqual(call["argv"][0], "ssh")
+            self.assertEqual(call["argv"][-3], "--")                            # the destination cannot be read as an option
+
+    def test_a_line_that_is_not_the_wol_line_for_that_key_is_neither_shown_nor_added(self):
+        good = self.mini.line_for(key_of("nas"))
+        for odd in ("no-pty," + good, good.replace("restrict,", ""), good.replace('serve" ', 'serve",permitopen="*:*" '),
+                    self.mini.line_for(key_of("mini")),                         # another key than the one that was sent
+                    self.mini.line_for(key_of("nas", "wol@nas extra")), good + " trailing",
+                    good.replace("/usr/bin/python3", "/usr/bin/python3;id"), good.replace("/opt/wol/wol.py", "/opt/my wol/wol.py"),
+                    good.replace("/usr/bin/python3", "C:\\Python\\python.exe"),  # a Windows path from a macOS node
+                    good + "\n" + key_of("mini"), key_of("nas"), "", "\x1b[2J" + good, "command=\"/bin/sh\" " + key_of("nas")):
+            self.fleet.calls.clear()
+            self.fleet.odd_line = odd
+            status, out, err = self.run_add(self.NEW + ["y", "y", "y"])
+            self.assertEqual(status, wol.EXIT_FAIL, repr(odd))
+            self.assertIn("not a wol line for this key", err)
+            self.assertEqual(self.mini.lines, {}, repr(odd))
+            self.assertFalse([c for c in self.fleet.calls if c["step"].startswith("authorize --apply")], repr(odd))
+            self.assertNotIn("would be added to authorized_keys on mini", out)   # not even shown
+            self.assertNotIn("\x1b", out + err)
+            self.assertNotIn("permitopen", out + err)
+            self.assertNotIn("nas", wol.live(self.inv(), "node"))
+
+    def test_an_odd_probe_answer_is_refused(self):
+        answers = ['{"wol": "0.2.0", "sha256": null, "node": "a;id", "pubkey": null, "os": "linux"}',
+                   '{"wol": "0.2.0", "sha256": "zz", "node": null, "pubkey": null, "os": "linux"}',
+                   '{"wol": "0.2.0", "sha256": null, "node": null, "pubkey": "ssh-ed25519 AAAA\\nrestrict", "os": "linux"}',
+                   '{"wol": "0.2.0", "sha256": null, "node": null, "pubkey": null, "os": "beos; id"}',
+                   '{"wol": ["x"], "sha256": null, "node": null, "pubkey": null, "os": "linux"}',
+                   '["not", "an", "object"]', "not json at all \x1b[31m", "", "{}\n" * 3 + "null"]
+        for text in answers:
+            with self.assertRaises(wol.InventoryError, msg=text):
+                wol.parse_probe(text)
+        self.assertEqual(wol.parse_probe("some banner line\n{}\n"),
+                         {"wol": None, "sha256": None, "node": None, "pubkey": None, "os": None})
+
+        def odd_probe(argv, data=None):
+            if argv[-1].endswith("setup probe"):
+                return Proc(0, '{"wol": "0.2.0", "sha256": null, "node": "nas;id", "pubkey": null, "os": "linux"}\n')
+            return self.fleet(argv, data)
+        out, err = io.StringIO(), io.StringIO()
+        answers = list(self.NEW)
+        setup = wol.NodeSetup("laptop", lambda p: answers.pop(0), out, err, runner=odd_probe, alias_target=lambda n: None,
+                              sync_fn=lambda: [], sleep=lambda s: None, source=self.source)
+        self.assertEqual(setup.add_node(), wol.EXIT_FAIL)
+        self.assertNotIn("nas;id", " ".join(" ".join(c["argv"]) for c in self.fleet.calls))
+        self.assertEqual(self.fleet.words("name"), [])
+
+    def test_terminal_control_characters_from_a_node_are_not_printed(self):
+        real = self.fleet.answer
+
+        def noisy(m, step, data, command):
+            proc = real(m, step, data, command)
+            if step.split()[0] == "trust":
+                return Proc(0, "\x1b]0;owned\x07" + proc.stdout.decode() + "\x1b[31m red")
+            if step == "authorize --check" and m.name == "mini":
+                return Proc(255, err="ssh: \x1b[2Jconnect failed\x07")
+            return proc
+        self.fleet.answer = noisy
+        status, out, err = self.run_add(self.NEW + ["y"] * 3 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("connect failed", out)
+        for ch in ("\x1b", "\x07"):
+            self.assertNotIn(ch, out + err)
 
 
 if __name__ == "__main__":

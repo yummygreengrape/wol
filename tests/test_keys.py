@@ -292,8 +292,23 @@ class KeyCliTest(unittest.TestCase):
         self.assertIn("user@192.0.2.3", out)
         self.assertIn("ED25519 SHA256:" + "x" * 43, out)
         self.assertIn("ssh_host_", out)                                      # how to compare on the other node
+        self.assertEqual(calls[0], ["ssh-keygen", "-F", "192.0.2.3"])            # was the host known before?
         self.assertEqual(calls[-1], ["ssh-keygen", "-F", "192.0.2.3", "-l"])
-        self.assertIn("StrictHostKeyChecking=accept-new", calls[0])
+        self.assertIn("StrictHostKeyChecking=accept-new", calls[1])
+        self.assertIn("host key already known", out)
+
+    def test_trust_says_when_the_host_key_was_new(self):
+        self.write_trust_setup()
+
+        def runner(argv, data):
+            if argv[:2] == ["ssh-keygen", "-F"] and len(argv) == 3:
+                return Proc(1, b"")                                             # not in known_hosts yet
+            if argv[0] == "ssh-keygen":
+                return Proc(0, b"192.0.2.3 ED25519 SHA256:" + b"x" * 43 + b"\n")
+            return Proc(0, b"OK 1\n{}\n")
+        status, out, err = self.run_cli("trust", "mini", runner=runner)
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertIn("host key recorded", out)
 
 
 if __name__ == "__main__":

@@ -65,7 +65,33 @@ version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be g
 Every run first syncs the list with the nodes it can reach. A device is woken directly when this node is on the
 device's network (the gateway's MAC matches the recorded one), otherwise through a node on that network.
 
-## Set up a node
+## Add a node
+
+```
+wol add node
+```
+
+Run it on a machine whose normal ssh already reaches the new one without typing anything (that login, and turning
+sshd on there, are yours to set up). It asks for the name, the ssh destination (an ssh alias of this machine is
+turned into `user@host`, which is what the other nodes use), the OS and the router, and then:
+
+- (a) installs wol there and puts it on the PATH, (b) gives the node its name,
+- (c) creates the node's own wol key, after asking. The key has no passphrase; what limits it is the line it is
+  registered with,
+- (d) registers the keys both ways. Every `restrict,command=...` line is shown first and added only after `y`; the
+  node whose file it is makes the line and changes its own `authorized_keys` (a backup goes to
+  `~/.config/wol/backup/`, owner and mode stay; on Windows owner and ACL). While that connection is still open, a
+  new login to that node has to succeed; if none does within 30 seconds, the node puts the old file back,
+- (f) adds the node to the list and sends the list, (e) records the host keys in both directions and shows the
+  fingerprints to compare,
+- (g) asks whether the node is also a device that can be woken.
+
+Steps that are already done are skipped, so the same command can be run again: after a failure, or later for a node
+that could not be reached (it says what is left to do by hand). It does not touch an `authorized_keys` that is a
+symbolic link, on Windows one that does not exist yet or belongs to another owner, or a line it was not asked to add.
+`wol remove node <name>` takes the entry out of the list.
+
+## Set up a node by hand
 
 ```
 wol setup install <ssh destination> --os macos|windows|linux    copy the program there over your normal ssh,
@@ -73,6 +99,7 @@ wol setup install <ssh destination> --os macos|windows|linux    copy the program
 wol setup keygen                                                on each node: its own wol key
 wol setup authorize <public key>                                on the receiving node: prints the authorized_keys line
 wol setup trust <node>                                          first contact: records and shows the host key
+wol setup path                                                  put ~/.local/bin on the PATH of every shell
 ```
 
 `setup install` first looks at the destination: if a `wol` is already there that is not this program, nothing is
