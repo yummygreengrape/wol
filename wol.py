@@ -652,7 +652,7 @@ def self_name():
 # An older wol answers the last three with "ERR bad-request not a wol request".
 #
 # Response: first stdout line "OK <text>" or "ERR <code> <text>", then an
-# optional body (pull). Exit status mirrors it.
+# optional body (pull, who). Exit status mirrors it.
 # ---------------------------------------------------------------------------
 
 PROTOCOL_VERSION = 1
@@ -931,10 +931,14 @@ def power_here(op, os_name=None, power=None, programs=None):
     if status is None:
         raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether the %s is going to happen "
                            "is not known" % (POWER_RUN_TIMEOUT, op), EXIT_FAIL)
-    if status != 0:                               # 1190 / 1115: Windows system error codes (shutdown.exe exits with them)
-        why = {1190: " (a shutdown was already scheduled there)", 1115: " (a shutdown is already in progress there)"}
-        raise RequestError("power-failed", "shutdown.exe exited %d%s; this request scheduled nothing"
-                           % (status, why.get(status, "")), EXIT_FAIL)
+    if status != 0:
+        # What the two numbers mean as Windows system error codes. That shutdown.exe ends with exactly them in those
+        # situations was not measured (measured: 1116 for /a with nothing pending, 203 without COMPUTERNAME), and
+        # what a non-zero exit leaves scheduled is not documented: the answer says only what is known.
+        why = {1190: " (as a Windows error code: a shutdown has already been scheduled)",
+               1115: " (as a Windows error code: a shutdown is in progress)"}
+        raise RequestError("power-failed", "shutdown.exe exited %d%s; it did not report that the %s was scheduled"
+                           % (status, why.get(status, ""), op), EXIT_FAIL)
     return "%s in %d seconds" % (op, POWER_DELAY)
 
 

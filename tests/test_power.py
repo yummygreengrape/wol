@@ -19,6 +19,7 @@ Linux node gets no request at all; then it waits until the machine is down
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -141,6 +142,8 @@ class WhoTest(_Base):
             self.assertNotIn(leaked, body)
         self.query_answer = (1, QUSER_USERS.encode(), b"")                      # rows are read whatever the exit status
         self.assertEqual(self.serve("wol/1 who", "windows")[1], "OK who users 3 unparsed 0")
+        self.query_answer = (1, QUSER_USERS.encode(), b"No User exists for *\r\n")    # ... and whatever standard error says:
+        self.assertEqual(self.serve("wol/1 who", "windows")[1], "OK who users 3 unparsed 0")    # rows on stdout are not "nobody"
 
     def test_a_session_that_cannot_be_read_is_counted_never_dropped(self):
         rows = QUSER_USERS + (" john doe              console             4  Active      none   10/5/2026 9:40 AM\r\n"    # a blank
@@ -152,6 +155,8 @@ class WhoTest(_Base):
         self.assertEqual(body.count("\n"), 3)
         self.query_answer = (0, b"  leading blank line  console  Oct  1 22:49\nx\n" + b"n" * 65 + b" console Oct  1 22:49\n", b"")
         self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 3")    # macOS: odd line, short line, long name
+        self.query_answer = (0, b"n" * 64 + b" console Oct  1 22:49\n", b"")
+        self.assertEqual(self.serve("wol/1 who")[1:], ("OK who users 1 unparsed 0", "user %s console\n" % ("n" * 64)))    # 64 is still a name
 
     def test_who_cannot_be_run(self):
         self.query_answer = wol.RequestError("query-failed", "cannot run quser.exe (FileNotFoundError)", wol.EXIT_FAIL)
@@ -208,14 +213,16 @@ class PowerTest(_Base):
             self.assertEqual(len(argv), 6)                                      # nothing else (no /m: only this machine)
 
     def test_a_program_that_fails_or_does_not_come_back(self):
-        self.power_answer = 1190                                                # ERROR_SHUTDOWN_IS_SCHEDULED
-        status, first, body = self.serve("wol/1 shutdown", "windows")
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertEqual(first, "ERR power-failed shutdown.exe exited 1190 (a shutdown was already scheduled there); "
-                                "this request scheduled nothing")
-        self.power_answer = 5                                                   # any other code: said as it is, no guess
-        self.assertEqual(self.serve("wol/1 shutdown", "windows")[1],
-                         "ERR power-failed shutdown.exe exited 5; this request scheduled nothing")
+        for code, meaning in ((1190, " (as a Windows error code: a shutdown has already been scheduled)"),
+                              (1115, " (as a Windows error code: a shutdown is in progress)"),
+                              (5, "")):                                         # any other code: the number, nothing added
+            self.power_answer = code
+            status, first, body = self.serve("wol/1 shutdown", "windows")
+            self.assertEqual(status, wol.EXIT_FAIL)
+            self.assertEqual(first, "ERR power-failed shutdown.exe exited %d%s; it did not report that the shutdown "
+                                    "was scheduled" % (code, meaning))
+        self.power_answer = 5
+        self.assertIn("did not report that the reboot was scheduled", self.serve("wol/1 reboot", "windows")[1])
         self.power_answer = None                                                # not ended in time: neither yes nor no
         status, first, body = self.serve("wol/1 reboot", "windows")
         self.assertEqual(status, wol.EXIT_FAIL)
@@ -296,6 +303,49 @@ class RunnersTest(unittest.TestCase):
         self.assertEqual((status, out), (0, b"0"))
         with open(seen) as fh:
             self.assertEqual(fh.read(), "0")
+
+    @unittest.skipIf(os.name == "nt", "replaces file descriptors 1 and 2 of this process")
+    def test_what_the_shutdown_program_writes_goes_nowhere(self):
+        # serve answers on this process's standard output: a program that inherited it would write into the answer.
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        caught = [os.open(os.path.join(folder, name), os.O_CREAT | os.O_RDWR) for name in ("out", "err")]
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = [os.dup(1), os.dup(2)]
+        os.dup2(caught[0], 1)
+        os.dup2(caught[1], 2)
+        try:
+            code = "import sys; sys.stdout.write('PROGRAM-OUTPUT'); sys.stderr.write('PROGRAM-ERROR')"
+            status = wol.run_power([sys.executable, "-c", code], self.env())
+        finally:
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved + caught:
+                os.close(fd)
+        self.assertEqual(status, 0)
+        for name in ("out", "err"):
+            with open(os.path.join(folder, name), "rb") as fh:
+                self.assertEqual(fh.read(), b"", name)
+
+    @unittest.skipUnless(sys.platform.startswith("win"), "the computer name API is Windows")
+    def test_the_computer_name_does_not_follow_the_environment(self):
+        # GetComputerNameW answers with the value of this variable when it is set (measured); the name that goes
+        # into the environment of shutdown.exe must not be something a session could choose.
+        real = wol._win_values()[2]
+        code = ("import ctypes, sys; sys.path.insert(0, sys.argv[1]); import wol\n"
+                "buf, size = ctypes.create_unicode_buffer(64), ctypes.c_uint32(64)\n"
+                "ctypes.WinDLL('kernel32').GetComputerNameW(buf, ctypes.byref(size))\n"
+                "print(buf.value); print(wol._win_values()[2])")
+        root = os.path.dirname(os.path.abspath(wol.__file__))
+        proc = subprocess.run([sys.executable, "-c", code, root], env=dict(os.environ, _CLUSTER_NETWORK_NAME_="TRAPNAME"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plain, ours = proc.stdout.decode().split()
+        self.assertEqual(ours, real)                                            # the same as without the variable
+        self.assertNotEqual(ours, "TRAPNAME")
+        if plain != "TRAPNAME":
+            self.skipTest("here the variable does not change GetComputerNameW either: the two cannot be told apart")
 
     def test_power_returns_the_exit_status_and_does_not_wait_for_what_the_program_leaves_behind(self):
         self.assertEqual(wol.run_power([sys.executable, "-c", "import sys; sys.exit(7)"], self.env()), 7)
@@ -582,7 +632,7 @@ class CommandTest(unittest.TestCase):
 
     def test_a_node_that_did_not_do_it_or_does_not_know(self):
         old = "ERR bad-request not a wol request"
-        for answer, text, unknown in (((3, "ERR power-failed shutdown.exe exited 1190; nothing was scheduled", b"", ""), "pc refused: power-failed", False),
+        for answer, text, unknown in (((3, "ERR power-failed shutdown.exe exited 1190 (as a Windows error code: a shutdown has already been scheduled); it did not report that the shutdown was scheduled", b"", ""), "pc refused: power-failed", False),
                                       ((3, "ERR power-unknown shutdown.exe had not ended after 10s; whether the shutdown is going to happen is not known", b"", ""),
                                        "power-unknown", True),
                                       ((255, "", b"", "Connection to 192.0.2.10 closed by remote host."), "cannot be reached", True),

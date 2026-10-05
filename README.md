@@ -145,9 +145,9 @@ What a holder of a node's wol key can ask another node for, and nothing else: wa
 read the list, send a list to be merged, be told who is logged in there (names and kinds of session only), and
 shut that node down or restart it. Shutdown and restart are answered by Windows nodes only, without a password; a
 macOS or Linux node refuses them in this version. Anyone who gets hold of a wol key can therefore turn a Windows
-node off. The programs a node runs for the last two kinds of request (`who`, on Windows `quser.exe` and
-`shutdown.exe`) are started by their absolute path with an environment the node makes itself, never through a
-shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before; with sshd's defaults
+node off. The programs a node runs to answer who is logged in and to shut down or restart (`who`, on Windows
+`quser.exe` and `shutdown.exe`) are started by their absolute path with an environment the node makes itself,
+never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before; with sshd's defaults
 a session cannot set `PATH`.) A Windows edition
 without `quser.exe`, or one that does not answer in English, cannot say that nobody is logged in; wol treats that
 as "cannot tell".
