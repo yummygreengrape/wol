@@ -33,10 +33,44 @@ IP_ADDR = """2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel 
        valid_lft 80000sec preferred_lft 80000sec
 """
 IP_NEIGH = "198.51.100.1 dev eth0 lladdr 00:00:5e:00:53:02 REACHABLE\n"
-# `route print -4` as remembered, NOT taken from a real machine yet (to be replaced with the desktop's real output,
-# addresses changed, once POC-2 has it). Only the numeric columns are read, on the assumption that the words
-# (headers, "On-link") are what a display language changes; the Korean variant below is made the same way.
-# A second interface's rows come first here so that the interface of the default route has to be picked.
+# `route print -4` on a Windows 11 node with an English display language (2026-10-05), addresses and MACs replaced
+# with documentation values, nothing else changed. The real output has CRLF line ends.
+ROUTE_PRINT_REAL = """===========================================================================
+Interface List
+ 12...........................Tailscale Tunnel
+ 15...00 00 5e 00 53 b1 ......Realtek Gaming 2.5GbE Family Controller
+ 18...00 00 5e 00 53 b2 ......Intel(R) Wi-Fi 6E AX210 160MHz
+  4...00 00 5e 00 53 b3 ......Microsoft Wi-Fi Direct Virtual Adapter #3
+ 19...00 00 5e 00 53 b4 ......Bluetooth Device (Personal Area Network)
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0      198.51.100.1      198.51.100.2     25
+     203.0.113.1  255.255.255.255         On-link      203.0.113.1    261
+   203.0.113.2  255.255.255.255         On-link      203.0.113.1      5
+  203.0.113.3  255.255.255.255         On-link      203.0.113.1      5
+    203.0.113.4  255.255.255.255         On-link      203.0.113.1      5
+        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331
+        127.0.0.1  255.255.255.255         On-link         127.0.0.1    331
+  127.255.255.255  255.255.255.255         On-link         127.0.0.1    331
+      198.51.100.0    255.255.255.0         On-link       198.51.100.2    281
+      198.51.100.2  255.255.255.255         On-link       198.51.100.2    281
+    198.51.100.255  255.255.255.255         On-link       198.51.100.2    281
+        224.0.0.0        240.0.0.0         On-link         127.0.0.1    331
+        224.0.0.0        240.0.0.0         On-link       198.51.100.2    281
+  255.255.255.255  255.255.255.255         On-link         127.0.0.1    331
+  255.255.255.255  255.255.255.255         On-link       198.51.100.2    281
+===========================================================================
+Persistent Routes:
+  None
+"""
+# Made up, NOT from a real machine: a second interface whose rows come first and whose default route costs more,
+# so that the interface of the cheapest default route has to be picked. The Korean variant in the test replaces
+# the words on the assumption that a display language changes only those; only the numeric columns are read.
 ROUTE_PRINT = """===========================================================================
 Interface List
  12...00 00 5e 00 53 bb ......Intel(R) Ethernet Controller
@@ -94,6 +128,13 @@ class CurrentNetworkTest(unittest.TestCase):
                            (["ip", "neigh", "show", "198.51.100.1"], IP_NEIGH)])
         self.assertEqual(wol.current_network(run, "linux", toucher=lambda ip: None),
                          {"gateway_ip": "198.51.100.1", "gateway_mac": "00:00:5e:00:53:02", "broadcast": "198.51.100.255"})
+
+    def test_windows_real_output(self):
+        arp = ARP_A.replace("198.51.100.10 ---", "198.51.100.2 ---")
+        for text in (ROUTE_PRINT_REAL, ROUTE_PRINT_REAL.replace("\n", "\r\n")):
+            run = fake_runner([(["route", "print", "-4"], text), (["arp", "-a", "198.51.100.1"], arp)])
+            self.assertEqual(wol.current_network(run, "win32", toucher=lambda ip: None),
+                             {"gateway_ip": "198.51.100.1", "gateway_mac": "00:00:5e:00:53:02", "broadcast": "198.51.100.255"})
 
     def test_windows_in_any_display_language(self):
         korean = ROUTE_PRINT.replace("On-link", "연결됨").replace("Active Routes:", "활성 경로:")
