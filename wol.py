@@ -2597,8 +2597,15 @@ CONFIRM_RETRY = 1.0
 SERVE_LINE_FULL_RE = re.compile(r'restrict,command="(\S+) -I (\S+) serve" (\S+ \S+ \S+)')
 
 
-SSH_DENIED_TEXT = "Permission denied"         # what ssh prints when no offered key is let in
-NO_KEY_TEXT = "(wol setup keygen)"            # the end of this node's own "wol key ... not found" message
+SSH_DENIED_TEXT = b"Permission denied"        # what ssh itself prints (exit 255) when no offered key is let in
+OTHER_LINES_WORD = "other-lines"              # second line of `setup authorize --check`: the key has lines that are not wol's
+
+
+def key_has_other_lines(pubkey, path=None):
+    """True if this node's authorized_keys carries the key in a line that is
+    not wol's serve line (see other_lines_of_key). Reads only."""
+    text = _read_authkeys_text(path or authorized_keys_path())
+    return bool(other_lines_of_key(text.encode("utf-8", "surrogateescape"), pubkey))
 
 
 class StepFailed(Exception):
@@ -2737,13 +2744,14 @@ class NodeSetup:
         if holder == self.me:
             python, body = serve_paths()
             line = authorized_key_line(pubkey, python, body, this_os())
-            state = serve_line_state(pubkey, line)
+            state, other = serve_line_state(pubkey, line), key_has_other_lines(pubkey)
             where = authorized_keys_path()
         else:
             dest, os_name = self.reach(holder, holder_data), holder_data["os"]
             status, text, err = self.run(dest, os_name, ["authorize", "--check"], pubkey.encode() + b"\n")
-            state = text.strip()
-            if status != EXIT_OK or state not in ("present", "absent", "differs"):
+            words = text.strip().splitlines()
+            state, other = words[0] if words else "", words[1:] == [OTHER_LINES_WORD]
+            if status != EXIT_OK or state not in ("present", "absent", "differs") or words[1:] not in ([], [OTHER_LINES_WORD]):
                 self.say("  %s: %s (%s)" % (holder, self.why_no_answer(status), err or "exit %s" % status))
                 self.later("on %s, add the wol line for %s's key: run this command again when %s can be reached, or run "
                            "there: wol setup authorize '%s' and edit authorized_keys" % (holder, whose, holder, pubkey))
@@ -2753,6 +2761,12 @@ class NodeSetup:
                 raise StepFailed("%s did not say which line it would use (%s)" % (holder, err or "exit %s" % status))
             line = check_remote_line(text, pubkey, os_name)
             where = "authorized_keys on %s" % holder
+        if other and state != "absent":           # (when the line is added, the node that adds it says this itself)
+            self.say("  %s: WARNING: the key of %s also has a line in authorized_keys there that is not the wol line. sshd "
+                     "goes by the first line that accepts a key, so that line may allow this key more than wol requests "
+                     "(even a full login)" % (holder, whose))
+            self.later("on %s, look at the other line(s) with %s's key in authorized_keys and remove what is not meant "
+                       "to be there" % (holder, whose))
         if state == "differs":
             self.say("  %s: the key of %s already has a wol line with another command there" % (holder, whose))
             self.later("on %s, remove the old wol line of %s's key from authorized_keys, then run this command again"
@@ -3091,7 +3105,8 @@ class NodeSetup:
             _save_new_entry(self.path, "node", name, data, self.me, self.now)
             self.say("  added node %s" % name)
         self.say("(e) host keys (compare each fingerprint with the one shown on that machine)")
-        self.trust_here(name)
+        if data["accept"]:                                  # this node sends requests only to a node that accepts them
+            self.trust_here(name)
         _print_sync_problems(self.sync_fn(), self.err)      # sends the list to the new node and the others
         nodes = live(load_inventory_file(self.path, self.now), "node")
         for other, other_data in nodes.items():
@@ -3137,19 +3152,32 @@ class NodeSetup:
         return {"ssh": ssh, "net": net, "accept": True, "os": os_name, "reach": reach}
 
     def trust_here(self, name):
-        out = io.StringIO()
-        status = admin_main(["trust", name], out, out, runner=self.runner, now=self.now)
+        if not os.path.isfile(key_path()):        # nothing to make the first contact with yet
+            self.say("  this node has no wol key: no first contact with %s" % name)
+            self.later("after wol setup keygen and registering this node's key on %s, run here: wol setup trust %s"
+                       % (name, name))
+            return
+        out, seen = io.StringIO(), {}
+
+        def watching(argv, data):                 # what ssh itself did, apart from anything the other side wrote
+            proc = self.runner(argv, data)
+            if argv and argv[0] != "ssh-keygen":
+                seen["status"], seen["out"], seen["err"] = proc.returncode, proc.stdout or b"", proc.stderr or b""
+            return proc
+        status = admin_main(["trust", name], out, out, runner=watching, now=self.now)
         for line in out.getvalue().splitlines()[:4]:
             self.say("  %s" % _clean(line))
         if status == EXIT_OK:
             return
-        said = out.getvalue()
-        if SSH_DENIED_TEXT in said or NO_KEY_TEXT in said:     # this node's key line is not there (declined, refused), or
-            self.say("  this node could not reach %s with the wol key" % name)     # this node has no wol key yet
+        # "The key is not let in (yet)": ssh ended with its own error status, the other side said nothing, and ssh
+        # wrote that it was denied. This node's line is not there (declined, refused): a to-do.
+        if seen.get("status") == 255 and not seen.get("out", b"").strip() and SSH_DENIED_TEXT in seen.get("err", b""):
+            self.say("  this node could not reach %s with the wol key" % name)
             self.later("when this node's key line is on %s, run here: wol setup trust %s" % (name, name))
             return
-        # Anything else (the host key is not the one recorded, no answer): nothing is assumed, and no other node is
-        # told to make its own first contact with that address before the user has looked.
+        # Anything else (the host key is not the one recorded, no answer, an odd answer): nothing is assumed, and no
+        # other node is told to make its own first contact with that address before the user has looked.
+        said = out.getvalue()
         raise StepFailed("this node's first contact with %s using the wol key failed (%s). If ssh says the host key "
                          "changed, find out why before going on; then run this command again"
                          % (name, _clean(said.strip().splitlines()[-1]) if said.strip() else "no message"))
@@ -3377,7 +3405,11 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             if mode in ("--print", "--check"):
                 python, body = serve_paths()
                 line = authorized_key_line(pubkey, python, body, this_os())
-                stdout.write((line if mode == "--print" else serve_line_state(pubkey, line)) + "\n")
+                if mode == "--print":
+                    stdout.write(line + "\n")
+                    return EXIT_OK
+                stdout.write(serve_line_state(pubkey, line) + "\n")     # then, if so, that the key has other lines too
+                stdout.write(OTHER_LINES_WORD + "\n" if key_has_other_lines(pubkey) else "")
                 return EXIT_OK
             try:                                  # the node that asked goes on only when it is told "not changed"
                 return apply_authorized_keys("add" if mode == "--apply" else "remove", pubkey, stdout, token)

@@ -198,11 +198,14 @@ class HostileNodeAnswersTest(_NodeBase):
                 return Proc(0, "\x1b]0;owned\x07" + proc.stdout.decode() + "\x1b[31m red")
             if step == "authorize --check" and m.name == "mini":
                 return Proc(255, err="ssh: \x1b[2Jconnect failed\x07")
+            if step.startswith("authorize --apply --wait") and proc.returncode == 0:     # every line of a success is shown
+                return Proc(0, "authorized_keys: \x1b[2JWARNING\x07 shown\r\n" + proc.stdout.decode() + "\x1b[0m")
             return proc
         self.fleet.answer = noisy
         status, out, err = self.run_add(self.NEW + ["y"] * 3 + ["n"])
         self.assertEqual(status, wol.EXIT_OK, out + err)
         self.assertIn("connect failed", out)
+        self.assertIn("WARNING? shown", out)                                    # shown, with the characters replaced
         for ch in ("\x1b", "\x07"):
             self.assertNotIn(ch, out + err)
 

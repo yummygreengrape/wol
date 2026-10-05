@@ -70,6 +70,8 @@ class Fleet:
         self.check_says = {}                  # machine name -> what authorize --check answers instead
         self.keygen_does_nothing = False      # keygen says it worked, and there is still no key
         self.host_key_changed = set()         # destinations whose host key is not the one recorded
+        self.plain = {}                       # machine name -> key blobs that also have a line that is not wol's
+        self.denied_on_stdout = set()         # destinations that answer the wol key with "Permission denied" themselves
 
     def add(self, dest, machine):
         self.machines[machine.name] = machine
@@ -104,6 +106,8 @@ class Fleet:
             self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
             target = self.by_dest.get(dest)
             registered = target is None or key_of("laptop").split()[1] in target.lines
+            if dest in self.denied_on_stdout:      # authenticated, and the other side writes those words itself
+                return Proc(1, "ERR Permission denied (publickey).\n")
             if dest in self.host_key_changed:
                 return Proc(255, err="@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.")
             if dest in self.trust_fails or not registered:   # the wol key is let in only where this node's line is
@@ -179,7 +183,8 @@ class Fleet:
                 return Proc(0, self.check_says[m.name])
             if m.name in self.differs:
                 return Proc(0, "differs\n")
-            return Proc(0, ("present" if blob in m.lines else "absent") + "\n")
+            return Proc(0, ("present" if blob in m.lines else "absent") + "\n"
+                        + (wol.OTHER_LINES_WORD + "\n" if blob in self.plain.get(m.name, ()) else ""))
         if step == "authorize --lines":
             if self.odd_line is not None:
                 return Proc(0, self.odd_line + "\n")
@@ -574,9 +579,61 @@ class RerunTest(_Base):
         self.assertNotIn("  created", out)
         self.assertEqual(self.fleet.words("authorize"), [])
 
+    def test_a_line_that_is_already_there_still_gets_the_warning_about_another_line_of_that_key(self):
+        # Everything is registered already (as after a setup by hand); on mini and here nas's key also has a plain line.
+        self.nas.sha, self.nas.node, self.nas.pubkey = "same", "nas", key_of("nas")
+        blob = key_of("nas").split()[1]
+        for machine in (self.mini, self.old):
+            machine.lines[blob] = machine.line_for(key_of("nas"))
+        for other in ("laptop", "mini", "old"):
+            self.nas.lines[key_of(other).split()[1]] = self.nas.line_for(key_of(other))
+        self.fleet.plain["mini"] = {blob}
+        with open(self.authkeys, "a") as fh:
+            fh.write("%s\n%s\n" % (key_of("nas", "nas-admin"),
+                                     wol.authorized_key_line(key_of("nas"), *wol.serve_paths(), wol.this_os())))
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertEqual(self.fleet.changing(), [])                             # nothing had to be changed anywhere
+        for holder in ("laptop", "mini"):
+            self.assertIn("%s: the line for nas's key is there (already)" % holder, out)
+            self.assertIn("%s: WARNING: the key of nas also has a line in authorized_keys there that is not the wol line"
+                          % holder, out)
+            self.assertRegex(out, r"left to do by hand:(.|\n)*on %s, look at the other line\(s\) with nas's key" % holder)
+        self.assertNotIn("old: WARNING", out)                                   # only where there is such a line
+        self.assertNotIn("nas: WARNING", out)
+
+    def test_when_the_line_is_added_the_warning_comes_once_from_the_node_that_adds_it(self):
+        self.fleet.plain["mini"] = {key_of("nas", "x").split()[1]}              # set after keygen below: same blob
+        self.fleet.warns.add("mini")
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertEqual(out.count("mini: authorized_keys: WARNING"), 1)        # from mini's own changing step
+        self.assertNotIn("mini: WARNING: the key of nas also has a line", out)  # not a second time before the question
+
+    def test_an_odd_second_line_of_the_check_is_not_taken_as_an_answer(self):
+        self.fleet.check_says["mini"] = "present\nsomething else\n"
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertNotIn("mini: the line for nas's key is there", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on mini, add the wol line for nas's key")
+
+    def test_words_of_denial_written_by_the_other_side_are_not_sshs_own(self):
+        self.fleet.denied_on_stdout.add("admin@192.0.2.9")
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5)
+        self.assertEqual(status, wol.EXIT_FAIL)                                 # not "the key is not let in yet"
+        self.assertIn("first contact with nas using the wol key failed", err)
+        self.assertNotIn("run here: wol setup trust nas", out)
+        self.assertEqual(self.mini.trusted, set())
+
     def test_a_node_that_does_not_accept_requests_gets_no_keys_registered_on_it(self):
         status, out, err = self.run_add(["old", "y", "y", "n"])                 # it is in the list: its key on this node and mini
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
         self.assertEqual(self.old.lines, {})
+        self.assertEqual([c for c in self.fleet.calls if c["step"].startswith("wol-key")], [])    # this node sends it nothing
+        self.assertNotIn("wol setup trust old", out)                            # ... so there is no first contact to make
         self.assertNotIn("old", self.mini.trusted)                              # nobody sends it requests: no first contact
         self.assertEqual([c for c in self.fleet.calls if c["node"] == "mini" and c["step"] == "trust old"], [])
         self.assertFalse([c for c in self.fleet.calls if c["node"] == "old" and c["step"].startswith("authorize")])
@@ -787,6 +844,31 @@ class RemoteStepsTest(unittest.TestCase):
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         return wol.admin_main(list(argv), out, err), out.getvalue(), err.getvalue()
+
+    def test_check_says_whether_the_line_is_there_and_whether_the_key_has_other_lines(self):
+        key = key_of("nas")
+        path = os.path.join(self.tmp, "authorized_keys")
+        body = os.path.join(self.home, ".local", "share", "wol", "wol.py")
+        os.makedirs(os.path.dirname(body))
+        with open(body, "w") as fh:
+            fh.write("# body\n")
+
+        def check(content):
+            with open(path, "w") as fh:
+                fh.write(content)
+            with mock.patch.object(wol, "authorized_keys_path", lambda *a, **k: path):
+                out, err = io.StringIO(), io.StringIO()
+                status = wol.admin_main(["authorize", "--check"], out, err, stdin=io.BytesIO(key.encode() + b"\n"))
+            return status, out.getvalue()
+        with mock.patch.object(wol, "authorized_keys_path", lambda *a, **k: path):
+            line = wol.authorized_key_line(key, *wol.serve_paths(), wol.this_os())
+        plain = key_of("nas", "nas-admin")
+        self.assertEqual(check(""), (wol.EXIT_OK, "absent\n"))
+        self.assertEqual(check(line + "\n"), (wol.EXIT_OK, "present\n"))
+        self.assertEqual(check(plain + "\n" + line + "\n"), (wol.EXIT_OK, "present\n%s\n" % wol.OTHER_LINES_WORD))
+        self.assertEqual(check('no-pty,command="/bin/true" ' + plain + "\n"), (wol.EXIT_OK, "absent\n%s\n" % wol.OTHER_LINES_WORD))
+        self.assertEqual(check("# " + plain + "\n" + line + "\n"), (wol.EXIT_OK, "present\n"))       # a comment is no line
+        self.assertEqual(check(key_of("mini") + "\n" + line + "\n"), (wol.EXIT_OK, "present\n"))    # another key
 
     def test_name_is_written_once_and_never_changed(self):
         status, out, _ = self.run_cli("name", "nas")
