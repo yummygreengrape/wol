@@ -356,8 +356,9 @@ class CommandTest(unittest.TestCase):
             entry("dev", "nas", dev(0x14)),                                                             # only a device
             entry("node", "relay", dict(win, ssh="User@192.0.2.20")),                                   # only a node
             entry("dev", "quiet", dev(0x15, check=False)), entry("node", "quiet", dict(win, ssh="User@192.0.2.21")),
-            entry("dev", "deaf", dev(0x16)), entry("node", "deaf", dict(win, ssh="User@192.0.2.22", accept=False))), NOW))
-        self.sent, self.prompts, self.events = [], [], []
+            entry("dev", "deaf", dev(0x16)), entry("node", "deaf", dict(win, ssh="User@192.0.2.22", accept=False)),
+            entry("dev", "gone", dev(0x17)), entry("node", "gone", dict(win, ssh="User@192.0.2.23"), deleted=True)), NOW))
+        self.sent, self.prompts, self.events, self.shown_when_asked = [], [], [], []
         self.who = (0, "OK who users 0 unparsed 0", b"", "")
         self.answer = None                        # what the node says to shutdown / reboot (default: OK)
         self.states = []                          # what the check says, call by call; the last one repeats
@@ -389,6 +390,7 @@ class CommandTest(unittest.TestCase):
 
         def ask(prompt):
             self.prompts.append(prompt)
+            self.shown_when_asked.append(out.getvalue())                        # what was on the screen at that moment
             self.events.append("ask")
             if not answers:
                 raise EOFError
@@ -404,6 +406,7 @@ class CommandTest(unittest.TestCase):
 
     def test_only_a_machine_that_is_both_a_node_and_a_device_and_never_this_node(self):
         for name, why in (("nas", "only a device"), ("relay", "only a node"), ("ghost", "not in the inventory"),
+                          ("gone", "only a device"),                             # its node entry is marked deleted
                           ("laptop", "is this node")):
             for op in ("shutdown", "reboot"):
                 status, out, err = self.run_cli([op, name], [name, "y"])
@@ -417,7 +420,7 @@ class CommandTest(unittest.TestCase):
                 status, out, err = self.run_cli([op, name], [name, "y"])
                 self.assertEqual(status, wol.EXIT_FAIL)
                 self.assertIn("%s of a %s node is not in this version of wol yet" % (op, os_name), err)
-                self.assertIn("nothing was sent", err)
+                self.assertIn("%s was not asked anything about it" % name, err)
         self.assertEqual((self.sent, self.prompts), ([], []))                   # not even the question who is logged in
 
     def test_a_node_that_accepts_no_requests_is_not_asked(self):
@@ -426,15 +429,16 @@ class CommandTest(unittest.TestCase):
         self.assertIn("does not accept requests", err)
 
     def test_shutdown_with_nobody_logged_in(self):
-        self.states = [True, True, False]
+        self.states = [True, True, False, False]                                # before the request; then 5 s, 8 s, 11 s after it
         status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
         self.assertEqual((status, err, self.left), (wol.EXIT_OK, "", []))
         self.assertEqual(self.sent, [("User@192.0.2.10", "wol/1 who", b""), ("User@192.0.2.10", "wol/1 shutdown", b"")])
-        self.assertEqual(self.events[:4], ["sync", "wol/1 who", "ask", "wol/1 shutdown"])     # who, then the question, then the request
+        self.assertEqual(self.events[:5], ["sync", "wol/1 who", "ask", "check", "wol/1 shutdown"])
+        self.assertEqual(len(self.shown_when_asked), 1)                         # nobody there: no second question
+        self.assertIn("nobody is logged in on pc", self.shown_when_asked[0])    # shown before the name is asked for
         self.assertLess(out.index("nobody is logged in on pc"), out.index("pc: shutdown in 5 seconds"))
-        self.assertEqual(len(self.prompts), 1)                                  # nobody there: no second question
         self.assertIn("Type the name of the machine to shutdown (pc)", self.prompts[0])
-        self.assertIn("pc is down (6s).", out)                                  # two checks still up, 3 s apart
+        self.assertIn("pc is down (11s after it was asked).", out)              # two failed checks in a row, the second at 11 s
         self.assertNotIn("up again", out)
         self.assertEqual(self.events.count("sync"), 1)
 
@@ -443,12 +447,64 @@ class CommandTest(unittest.TestCase):
         status, out, err = self.run_cli(["reboot", "pc"], ["pc"])
         self.assertEqual((status, err), (wol.EXIT_OK, ""))
         self.assertEqual(self.requests(), ["wol/1 who", "wol/1 reboot"])
-        self.assertLess(out.index("pc is down (3s)."), out.index("pc is up again (6s)."))
+        self.assertLess(out.index("pc is down (8s after it was asked)."), out.index("pc is up again (3s after it was down)."))
         self.assertEqual(self.events[-1], "sync")                               # the node that was off catches up
         self.assertEqual(self.events.count("sync"), 2)
 
+    def test_one_failed_check_is_not_down(self):
+        self.states = [True, False, True, False, True]                          # blips, never twice in a row
+        for op in ("shutdown", "reboot"):
+            status, out, err = self.run_cli([op, "pc"], ["pc"], wait_seconds=12)
+            self.assertEqual(status, wol.EXIT_TIMEOUT, op)
+            self.assertIn("pc was still answering after 12s", err)
+            self.assertNotIn("is down", out)
+            self.assertNotIn("up again", out)                                   # a restart nobody saw is not reported
+            self.assertEqual(self.events.count("sync"), 1 if op == "shutdown" else 2)     # (one sync per command, none after)
+            self.states = [True, False, True, False, True]
+
+    def test_a_check_that_fails_before_the_machine_can_be_down_does_not_count(self):
+        # The request is answered at 0 s and the machine goes down 5 s later at the earliest: nothing is looked at before.
+        self.states = [True, False, False]
+        slept = []
+        out, err = io.StringIO(), io.StringIO()
+        t = {"now": 0.0}
+
+        def sleep(seconds):
+            slept.append(seconds)
+            t["now"] += seconds
+        status = wol.main(["shutdown", "pc"], stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=lambda p: "pc",
+                          check_fn=self.check_fn, sleep_fn=sleep, clock=lambda: t["now"], wait_seconds=30)
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(slept[0], wol.POWER_DELAY)                             # first the 5 seconds, then the first look
+        self.assertEqual(self.events.index("wol/1 shutdown") + 1, self.events.index("check", self.events.index("wol/1 shutdown")))
+        self.assertIn("pc is down (8s after it was asked).", out.getvalue())
+
+    def test_a_machine_that_did_not_answer_its_check_beforehand_is_not_watched(self):
+        self.states = [False]
+        for op in ("shutdown", "reboot"):
+            self.events.clear()
+            status, out, err = self.run_cli([op, "pc"], ["pc"])
+            self.assertEqual((status, err), (wol.EXIT_OK, ""))
+            self.assertIn("pc: %s in 5 seconds" % op, out)                      # it was asked ...
+            self.assertIn("cannot be watched going down; not waiting", out)     # ... and that is all that is known
+            self.assertNotIn("is down", out)
+            self.assertNotIn("up again", out)
+            self.assertEqual(self.events.count("check"), 1)                     # the one look before the request
+            self.assertEqual(self.events.count("sync"), 1)
+
+    def test_the_wait_ends_at_its_limit(self):
+        self.states = [True]
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"], wait_seconds=9)
+        self.assertEqual(status, wol.EXIT_TIMEOUT)
+        self.assertEqual(self.events.count("check"), 1 + 3)                     # before the request, then at 5, 8 and 11 s
+        self.states = [True, False, False]                                      # reboot: each of the two waits has its own limit
+        self.events.clear()
+        status, out, err = self.run_cli(["reboot", "pc"], ["pc"], wait_seconds=9)
+        self.assertEqual(status, wol.EXIT_TIMEOUT)
+        self.assertEqual(self.events.count("check"), 1 + 2 + 3)
+
     def test_the_name_has_to_be_typed_again(self):
-        for typed in ([], [""], ["y"], ["yes"], ["PC"], ["pc2"], ["mini"], ["  "]):
+        for typed in ([], [""], ["y"], ["yes"], ["PC"], ["pc2"], ["mini"], ["  "], ["p"], ["pc pc"]):
             self.sent.clear()
             status, out, err = self.run_cli(["shutdown", "pc"], typed + ["y"] if typed else [])
             self.assertEqual(status, wol.EXIT_OK, typed)                        # cancelled is not an error
@@ -467,6 +523,7 @@ class CommandTest(unittest.TestCase):
             self.prompts.clear()
             status, out, err = self.run_cli(["reboot", "pc"], answers, wait_seconds=3)
             self.assertIn("logged in on pc: alice (console), bob (remote)", out)
+            self.assertIn("logged in on pc: alice (console), bob (remote)", self.shown_when_asked[-2])    # before the name
             self.assertEqual("wol/1 reboot" in self.requests(), goes_on, answers)
             self.assertEqual(len(self.prompts), 2)
             self.assertIn("unsaved work is lost", self.prompts[1])              # what going on means for whoever is there
@@ -524,19 +581,28 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn("\x1b", out + err)
 
     def test_a_node_that_did_not_do_it_or_does_not_know(self):
+        old = "ERR bad-request not a wol request"
         for answer, text, unknown in (((3, "ERR power-failed shutdown.exe exited 1190; nothing was scheduled", b"", ""), "pc refused: power-failed", False),
                                       ((3, "ERR power-unknown shutdown.exe had not ended after 10s; whether the shutdown is going to happen is not known", b"", ""),
                                        "power-unknown", True),
                                       ((255, "", b"", "Connection to 192.0.2.10 closed by remote host."), "cannot be reached", True),
                                       ((0, "", b"", ""), "not an answer to this request", True),
-                                      ((2, "ERR bad-request not a wol request", b"", ""), "older version", False)):
+                                      ((0, "OK inventory", b"{}", ""), "not an answer to this request", True),      # another request's answer
+                                      ((0, "OK reboot in 5 seconds", b"", ""), "not an answer to this request", True),
+                                      ((3, "OK shutdown in 5 seconds", b"", ""), "cannot be reached", True),         # ssh did not end well
+                                      ((2, "ERR bad-request wake needs exactly one device name; the other requests take none", b"", ""),
+                                       "pc refused: bad-request", False),
+                                      ((2, old, b"", ""), "older version", False)):
             self.answer, self.states = answer, [True]
             self.events.clear()
             status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
             self.assertEqual(status, wol.EXIT_FAIL, answer)
             self.assertIn(text, err)
             self.assertEqual("it is not known whether pc is going down" in err, unknown, answer)
-            self.assertNotIn("check", self.events)                              # no waiting for something that was not started
+            self.assertEqual("older version" in err, answer[1] == old, answer)     # the hint only for that very answer
+            self.assertEqual("pc was not asked to go down" in err, answer[1] == old, answer)
+            self.assertEqual(self.events.count("check"), 1)                     # the look before the request, no waiting after
+            self.assertNotIn("Waiting", out)
             self.assertNotIn("is down", out)
 
     def test_a_machine_without_a_check_is_asked_and_not_waited_for(self):
@@ -556,12 +622,13 @@ class CommandTest(unittest.TestCase):
             self.assertIn("pc was still answering after 9s; whether it %s is not known" % word, err)
             self.assertNotIn("is down", out)
             self.assertNotIn("up again", out + err)                             # never seen down: no word about a restart
-        self.states = [False]                                                   # down, and stays down
+        self.states = [True, False]                                             # down, and stays down
         self.events.clear()
         status, out, err = self.run_cli(["reboot", "pc"], ["pc"], wait_seconds=9)
         self.assertEqual(status, wol.EXIT_TIMEOUT)
-        self.assertIn("pc is down (0s).", out)
+        self.assertIn("pc is down (8s after it was asked).", out)
         self.assertIn("pc went down and did not come back within 9s", err)
+        self.assertNotIn("up again", out)
         self.assertEqual(self.events.count("sync"), 1)                          # no sync with a node that is not there
 
     def test_this_node_without_a_name_does_not_ask_anyone(self):

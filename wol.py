@@ -3512,6 +3512,7 @@ def parse_who_answer(first, body):
 
 
 OLD_VERSION_ANSWER = "ERR bad-request not a wol request"      # what a wol from before these requests says to them
+DOWN_CHECKS = 2              # checks in a row that have to fail before a machine is called down (one can be a blip)
 
 
 def _why_not(name, status, first, errtext):
@@ -3546,10 +3547,10 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     node = nodes[name]
     if node["os"] != "windows":                   # nothing at all is sent, not even the question who is logged in
         err.write("wol: %s of a %s node is not in this version of wol yet (it needs the administrator's password "
-                  "there); nothing was sent to %s\n" % (op, node["os"], name))
+                  "there); %s was not asked anything about it\n" % (op, node["os"], name))
         return EXIT_FAIL
     if not node["accept"]:
-        err.write("wol: %s does not accept requests; nothing was sent\n" % name)
+        err.write("wol: %s does not accept requests; it was not asked\n" % name)
         return EXIT_FAIL
 
     # Who is logged in comes first, and without that answer nothing goes on: the check must not quietly drop out.
@@ -3578,25 +3579,33 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
         out.write("cancelled; nothing was sent\n")
         return EXIT_OK
 
+    # Going down can only be seen from here if the machine answers its check now, before it is asked.
+    check = devs[name].get("check", "")
+    watched = bool(check) and bool(check_fn(check))
     status, first, _, errtext = transport(node["ssh"], format_request(op))
-    if status != EXIT_OK or not first.startswith("OK "):
+    if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
-        err.write("     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
-                  if first.startswith("ERR power-unknown") or not first.startswith("ERR ") else
-                  "     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else "")
+        err.write("     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else
+                  "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
+                  if first.startswith("ERR power-unknown") or not first.startswith("ERR ") else "")
         return EXIT_FAIL
     out.write("%s: %s\n" % (name, _clean(first[3:])))
-    check = devs[name].get("check", "")
     if not check:
         out.write("(no check for %s; not waiting)\n" % name)
         return EXIT_OK
+    if not watched:
+        out.write("(%s did not answer its check from here before it was asked, so it cannot be watched going down; "
+                  "not waiting)\n" % name)
+        return EXIT_OK
 
-    def wait_until(up, what):
+    def wait_until(up, what, needed):
+        """Seconds until the check gave the wanted answer `needed` times in a row, or None."""
         out.write("Waiting for %s to %s (up to %ds)" % (name, what, wait_seconds))
         out.flush()
-        start = clock()
+        start, in_a_row = clock(), 0
         while clock() - start < wait_seconds:
-            if bool(check_fn(check)) == up:
+            in_a_row = in_a_row + 1 if bool(check_fn(check)) == up else 0
+            if in_a_row >= needed:
                 out.write("\n")
                 return int(clock() - start)
             out.write(".")
@@ -3604,19 +3613,20 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
             sleep_fn(WAIT_INTERVAL)
         out.write("\n")
         return None
-    took = wait_until(False, "go down")
+    sleep_fn(POWER_DELAY)                         # it does not go down before that; a check that fails earlier is not it
+    took = wait_until(False, "go down", DOWN_CHECKS)
     if took is None:                              # never seen down: nothing is said about a restart either
         err.write("wol: %s was still answering after %ds; whether it %s is not known.\n"
                   % (name, wait_seconds, "went down" if op == "shutdown" else "restarted"))
         return EXIT_TIMEOUT
-    out.write("%s is down (%ds).\n" % (name, took))
+    out.write("%s is down (%ds after it was asked).\n" % (name, took + POWER_DELAY))
     if op == "shutdown":
         return EXIT_OK
-    took = wait_until(True, "come back")
+    took = wait_until(True, "come back", 1)       # an answer is an answer: one is enough
     if took is None:
         err.write("wol: %s went down and did not come back within %ds.\n" % (name, wait_seconds))
         return EXIT_TIMEOUT
-    out.write("%s is up again (%ds).\n" % (name, took))
+    out.write("%s is up again (%ds after it was down).\n" % (name, took))
     if sync_fn is not None:                       # a node that was off catches up with the list
         try:
             _print_sync_problems(sync_fn(), err)

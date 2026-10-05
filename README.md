@@ -64,8 +64,11 @@ route, that interface's broadcast address, the gateway's ARP entry). `wol remove
 nothing goes on. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
 there is one more `y/N`, default no: Windows closes programs without asking after the 5 seconds it waits, so
 unsaved work is lost. The request goes to the machine itself with the wol key. Afterwards wol waits until the
-machine's check stops answering (and, for `reboot`, answers again; up to 3 minutes each). It never does this to the
-node it runs on, and a macOS or Linux node gets no request at all in this version.
+machine's check has stopped answering (twice in a row, not before the 5 seconds are over) and, for `reboot`,
+answers again; up to 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
+watched, and wol says so instead of waiting. It never does this to the node it runs on, and a macOS or Linux node is
+not asked who is logged in, to shut down or to restart in this version (the usual sync of the list at the start of
+every command still runs).
 
 Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`, `--version`). The flag forms of
 version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
