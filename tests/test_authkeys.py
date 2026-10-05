@@ -238,6 +238,7 @@ class AppendTest(_Base):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertEqual(opened, ["rb", "rb"])                                  # once to change it, once to undo it
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
     def test_a_file_of_another_owner_is_left_alone(self):
         self.write((LOGIN + "\n").encode())
         real = os.stat(self.path)
@@ -471,7 +472,6 @@ class ConfirmTest(_Base):
         self.assertIn(line_for(KEY_A).encode(), self.read())                    # it says so because the change is still there
         self.assertEqual(os.listdir(self.pending), [])                          # no marker a later confirm could find
 
-    @unittest.skipIf(sys.platform.startswith("win"), "POSIX signals")
     def test_a_marker_that_cannot_be_written_is_no_confirmation_and_the_file_is_put_back(self):
         old = (LOGIN + "\n").encode()
         self.write(old)
@@ -527,6 +527,7 @@ class ConfirmTest(_Base):
         self.assertIn("put back", str(caught.exception))
         self.assertEqual((seen, self.read()), ([1], old))
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX signals")
     def test_a_signal_while_the_file_is_being_replaced_puts_it_back(self):
         import signal
         old = (LOGIN + "\n").encode()
