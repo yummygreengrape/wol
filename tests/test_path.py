@@ -269,7 +269,7 @@ class WindowsPathTest(unittest.TestCase):
         result = wol.ensure_path("windows", PROFILE, windows_path=lambda entry: got.append(entry) or "added")
         self.assertEqual(got, [ENTRY])                                          # absolute, no %VARIABLE%
         self.assertEqual(result, [("the user PATH (%s)" % ENTRY, "added")])
-        for home in ("%USERPROFILE%", "Users\\Example", ""):
+        for home in ("%USERPROFILE%", "Users\\Example", "\\\\server\\share"):     # (an empty home means "this account's")
             with self.assertRaises(wol.LocalConfigError):
                 wol.ensure_path("windows", home, windows_path=lambda entry: self.fail("wrote %r" % entry))
 
