@@ -163,7 +163,7 @@ class HostileNodeAnswersTest(_NodeBase):
                    '{"wol": "0.2.0", "sha256": null, "node": null, "pubkey": "ssh-ed25519 AAAA\\nrestrict", "os": "linux"}',
                    '{"wol": "0.2.0", "sha256": null, "node": null, "pubkey": null, "os": "beos; id"}',
                    '{"wol": ["x"], "sha256": null, "node": null, "pubkey": null, "os": "linux"}',
-                   '["not", "an", "object"]', "not json at all \x1b[31m", "", "{}\n" * 3 + "null"]
+                   '["not", "an", "object"]', "not json at all \x1b[31m", "", "{}\n" * 3 + "null", "[" * 200000]
         for text in answers:
             with self.assertRaises(wol.InventoryError, msg=text):
                 wol.parse_probe(text)

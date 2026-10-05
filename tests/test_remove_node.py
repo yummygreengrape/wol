@@ -132,6 +132,7 @@ class RemoveNodeKeysTest(_Base):
         failed, out, err = self.run_remove(["y"])                               # only this node's line is asked about
         self.assertEqual((failed, self.left), (None, []), out + err)
         self.assertIn("win: 2 wol lines have the comment wol@mini; none was removed", out)
+        self.assertRegex(out, r"- on win, look at the wol lines with the comment wol@mini")
         self.assertIn("old: no wol line with the comment wol@mini", out)
         self.assertIn(self.blob, self.win.lines)
         self.assertFalse([c for c in self.fleet.calls if c["step"].startswith("authorize --remove") and c["node"] != "laptop"])
@@ -170,12 +171,69 @@ class RemoveNodeKeysTest(_Base):
         failed, out, err = self.run_remove(["y", "n", "n"])
         self.assertEqual(failed, None, out + err)
         self.assertIn(self.local_line, out)                                     # the line was found through the link and shown
-        self.assertIn("laptop: did not change its authorized_keys", out)
+        self.assertIn("laptop: authorized_keys was not changed", out)
         self.assertIn("symbolic link", out)
-        self.assertRegex(out, r"left to do by hand:(.|\n)*on this node, authorized_keys could not be changed by wol")
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on this node, wol did not change authorized_keys")
         with open(real, "rb") as fh:
             self.assertEqual(fh.read(), before)
         self.assertTrue(os.path.islink(self.authkeys))
+
+    def test_a_symbolic_link_here_with_the_comment_way(self):
+        self.mini.reachable = False
+        real = os.path.join(self.tmp, "dotfiles-authorized_keys")
+        os.rename(self.authkeys, real)
+        os.symlink(real, self.authkeys)
+        failed, out, err = self.run_remove(["y", "n", "n"])
+        self.assertEqual(failed, None, out + err)
+        self.assertIn(self.local_line, out)                                     # found through the link by its comment
+        self.assertIn("symbolic link", out)
+
+    def test_this_nodes_file_that_cannot_be_read_is_a_to_do_and_the_others_go_on(self):
+        from unittest import mock
+        real = wol.serve_lines_of
+
+        def unreadable(pubkey, path=None):
+            raise PermissionError("Permission denied: authorized_keys")
+        with mock.patch.object(wol, "serve_lines_of", unreadable):
+            failed, out, err = self.run_remove(["y", "y"])
+        self.assertEqual(failed, None, out + err)
+        self.assertIn("laptop: wol there did not answer the question", out)
+        self.assertRegex(out, r"- on laptop, remove the wol line of mini's key")
+        self.assertNotIn(self.blob, self.win.lines)                             # the other nodes were still done
+        self.assertNotIn(self.blob, self.old.lines)
+        self.assertIs(wol.serve_lines_of, real)
+
+    def test_inside_an_ssh_session_it_says_to_check_the_login_first(self):
+        self.env = {"SSH_CONNECTION": "192.0.2.50 50000 192.0.2.7 22"}
+        failed, out, err = self.run_remove(["y", "n", "n"])
+        self.assertIn("before closing this session", out)
+
+    def test_the_node_that_is_removed_is_not_asked_about_its_own_file(self):
+        self.mini.lines[self.blob] = self.mini.line_for(self.gone_key)          # (whatever it holds itself)
+        failed, out, err = self.run_remove(["y", "y", "y"])
+        self.assertFalse([c for c in self.fleet.calls if c["node"] == "mini" and c["step"].startswith("authorize")])
+        self.assertIn(self.blob, self.mini.lines)
+
+    def test_a_node_whose_wol_does_not_know_the_question(self):
+        self.fleet.fail["authorize --lines"] = "win"
+        failed, out, err = self.run_remove(["n", "n"])
+        self.assertIn("win: wol there did not answer the question", out)
+        self.assertRegex(out, r"- on win, remove the wol line of mini's key")
+
+    def test_two_lines_of_the_key_that_are_declined_are_both_named(self):
+        with open(self.authkeys, "a") as fh:
+            fh.write(self.local_line.replace("/usr/bin/python3", "/opt/python3").replace("wol@mini", "wol@mini-old") + "\n")
+        failed, out, err = self.run_remove(["n", "n", "n"])
+        self.assertEqual(len([l for l in out.splitlines() if l.startswith("  - on laptop, remove this line")]), 2)
+
+    def test_the_longest_node_name(self):
+        name = "n" * 63
+        inv = wol.set_entry(self.inv(), "node", name, dict(wol.live(self.inv(), "node")["mini"]), "laptop", NOW)
+        wol.save_inventory_file(wol.inventory_path(), inv)
+        self.mini.node, self.mini.pubkey = name, key_of("mini", "wol@" + "n" * 60)
+        failed, out, err = self.run_remove(["n", "n", "n"], name=name)
+        self.assertEqual(failed, None, out + err)
+        self.assertIn("this would be removed", out)                             # the key was read and used
 
     def test_a_line_under_another_comment_is_pointed_out(self):
         renamed = self.gone_key.replace("wol@mini", "wol@old-name")

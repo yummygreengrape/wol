@@ -1507,8 +1507,8 @@ def ensure_path(os_name=None, home=None, zsh_entries=None, windows_path=None):
 # set. Registering the line is a security setting and is left to the user.
 # ---------------------------------------------------------------------------
 
-PUBKEY_RE = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) ([A-Za-z0-9+/]+={0,3})(?: [\x21-\x7e]{1,64})?")
-KEY_COMMENT_MAX = 64
+PUBKEY_RE = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) ([A-Za-z0-9+/]+={0,3})(?: [\x21-\x7e]{1,67})?")
+KEY_COMMENT_MAX = 67                              # "wol@" and the longest node name
 # Characters that mean nothing to authorized_keys, sh, cmd or PowerShell, so
 # the command needs no quoting at any layer: no space, quote, $, %, `, ^, !,
 # ;, &, |, <, >, *, ?, =, ~, + and no non-ASCII (@ only on macOS/Linux, for
@@ -1625,7 +1625,7 @@ def serve_inventory_path():
 # ---------------------------------------------------------------------------
 
 SAFE_PUBKEY_RE = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) "
-                            r"([A-Za-z0-9+/]+={0,3})(?: ([A-Za-z0-9@._-]{1,64}))?")
+                            r"([A-Za-z0-9+/]+={0,3})(?: ([A-Za-z0-9@._-]{1,67}))?")
 SERVE_LINE_RE = re.compile(r'restrict,command="([^"]* -I [^"]* serve)"[ \t]+(\S+)[ \t]+(\S+)(?:[ \t]+(\S.*))?')
 TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 AUTHKEYS_MAX_BYTES = 1024 * 1024
@@ -1697,10 +1697,10 @@ def serve_line_change(action, pubkey, line=None):
     """change(old bytes) -> (new bytes or None, what happened) for
     edit_authorized_keys. action "add": append `line` unless a line with that
     command and key is there, whatever its comment ("already"); the same key
-    under another command is "differs" and nothing is appended (sshd would
-    use the first one). action
-    "remove": drop every serve-form line of that key; lines that give the
-    same key a full login (no restrict,command=) are not serve lines and stay."""
+    under another command is "differs" and nothing is appended (sshd goes by
+    the first line that accepts a key). action "remove": drop every
+    serve-form line of that key; lines that give the same key a full login
+    (no restrict,command=) are not serve lines and stay."""
     key = check_safe_pubkey(pubkey)[:2]
 
     def change(old):
@@ -1835,15 +1835,19 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None, copy_group
             try:
                 os.rename(old_name, path)         # error 1177: the replaced file was left under the backup name
             except OSError as exc:
-                raise OSError("ReplaceFileW failed (error %d) and left the file as %s; moving it back failed (%s). "
-                              "Rename it to %s by hand" % (error, old_name, exc, path))
+                raise ChangeNotUndone("ReplaceFileW failed (error %d) and left the file as %s; moving it back failed "
+                                      "(%s). Rename it to %s by hand" % (error, old_name, exc, path))
         raise OSError("ReplaceFileW failed (error %d); %s is as it was" % (error, path))
     try:
         same = _sddl_key(security(path)) == _sddl_key(before)
     except OSError:
         same = False                              # cannot tell: treat it as changed
     if not same:
-        os.replace(old_name, path)                # a moved file keeps its own owner and ACL
+        try:
+            os.replace(old_name, path)            # a moved file keeps its own owner and ACL
+        except OSError as exc:
+            raise ChangeNotUndone("owner, group or ACL of %s changed with the replacement and the old file could not be "
+                                  "moved back (%s); it is at %s" % (path, exc, old_name))
         raise LocalConfigError("owner, group or ACL of %s changed with the replacement (or could not be read); the old "
                                "file was put back" % path)
     with contextlib.suppress(OSError):            # the change is in place and checked; a left-over copy of the old
@@ -1889,35 +1893,51 @@ def write_in_place_of(path, data, os_name=None, replace=None):
 
 def edit_authorized_keys(path, change, backup_dir, os_name=None, replace=None):
     """Apply change() to the file. Returns (what happened, old bytes, backup
-    path or None when nothing was changed). The old content is in backup_dir
-    before anything is replaced."""
+    path or None when nothing was changed, new bytes or None). The old
+    content is in backup_dir before anything is replaced.
+
+    What it raises says where the file stands: LocalConfigError = the file
+    is as it was (also every file error up to and including the replacement
+    itself, which either happens or does not); ChangeNotUndone = it was
+    changed or moved aside and could not be put back."""
     if os.path.islink(path):
         raise LocalConfigError("%s is a symbolic link; change the file it points to by hand" % path)
-    old = b""
-    if os.path.exists(path):
-        if os.path.getsize(path) > AUTHKEYS_MAX_BYTES:
-            raise LocalConfigError("%s is larger than %d bytes; change it by hand" % (path, AUTHKEYS_MAX_BYTES))
-        with open(path, "rb") as fh:
-            old = fh.read()
-    new, what = change(old)
-    if new is None:
-        return what, old, None
-    if not os.path.exists(path) and (os_name or this_os()) == "windows":
-        raise LocalConfigError("%s does not exist; create it by hand with the right owner and ACL, then run this "
-                               "again" % path)
-    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
-    backup = os.path.join(backup_dir, "authorized_keys-%d-%s" % (now_ms(), os.urandom(3).hex()))
-    with open(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as fh:
-        fh.write(old)
-    before = os.stat(path) if os.path.exists(path) else None
-    write_in_place_of(path, new, os_name, replace)
-    after = os.stat(path)
-    if before is not None and (os_name or this_os()) != "windows" and \
-            (after.st_mode, after.st_uid, after.st_gid) != (before.st_mode, before.st_uid, before.st_gid):
-        write_in_place_of(path, old, os_name, replace)
+    try:
+        old = b""
+        if os.path.exists(path):
+            if os.path.getsize(path) > AUTHKEYS_MAX_BYTES:
+                raise LocalConfigError("%s is larger than %d bytes; change it by hand" % (path, AUTHKEYS_MAX_BYTES))
+            with open(path, "rb") as fh:
+                old = fh.read()
+        new, what = change(old)
+        if new is None:
+            return what, old, None, None
+        if not os.path.exists(path) and (os_name or this_os()) == "windows":
+            raise LocalConfigError("%s does not exist; create it by hand with the right owner and ACL, then run this "
+                                   "again" % path)
+        os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        backup = os.path.join(backup_dir, "authorized_keys-%d-%s" % (now_ms(), os.urandom(3).hex()))
+        with open(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as fh:
+            fh.write(old)
+        before = os.stat(path) if os.path.exists(path) else None
+        write_in_place_of(path, new, os_name, replace)
+    except OSError as exc:
+        raise LocalConfigError("%s could not be changed (%s: %s)" % (path, type(exc).__name__, exc))
+    try:
+        after = os.stat(path)
+        same = (after.st_mode, after.st_uid, after.st_gid) == (before.st_mode, before.st_uid, before.st_gid) \
+            if before is not None else True
+    except OSError:
+        same = False                              # cannot tell: treat it as changed
+    if before is not None and (os_name or this_os()) != "windows" and not same:
+        try:
+            write_in_place_of(path, old, os_name, replace)
+        except (OSError, InventoryError) as exc:
+            raise ChangeNotUndone("owner or mode of %s changed with the edit and the old content could not be put back "
+                                  "(%s); a copy of it is %s" % (path, exc, backup))
         raise LocalConfigError("owner or mode of %s changed with the edit; the old content was put back (copy: %s)"
                                % (path, backup))
-    return what, old, backup
+    return what, old, backup, new
 
 
 def _marker(pending_dir, kind, token):
@@ -1926,6 +1946,11 @@ def _marker(pending_dir, kind, token):
 
 PUT_BACK_TEXT = "the old content was put back"
 NOT_PUT_BACK_TEXT = "the old content could NOT be put back"
+UNCHANGED_TEXT = "authorized_keys was not changed"
+
+
+class ChangeNotUndone(Exception):
+    """The file was changed (or moved aside) and could not be put back."""
 
 
 def _rename_marker(pending_dir, token, old, new):
@@ -1952,6 +1977,18 @@ def confirm_change(token, pending_dir=None):
     done, else False ("not yet")."""
     _need(_is_str(token) and TOKEN_RE.fullmatch(token) is not None, "the confirmation token is 32 hex digits")
     return _rename_marker(pending_dir or os.path.join(config_dir(), "pending"), token, "seen", "confirmed")
+
+
+def other_lines_of_key(data, pubkey):
+    """Lines that carry this key but are not wol's serve line, whatever
+    options they have (none, no-pty, from=, another command=). sshd stops at
+    the first line that accepts a key (OpenSSH auth2-pubkeyfile.c,
+    auth_check_authkeys_file: after a match the rest of the file is only
+    read through), so such a line before ours decides what the key may do."""
+    kind, blob = check_safe_pubkey(pubkey)[:2]
+    wanted = re.compile(r"(?:^|[ \t])%s[ \t]+%s(?:[ \t]|$)" % (re.escape(kind), re.escape(blob)))
+    return [row for row in _lines(data.decode("utf-8", "surrogateescape"))
+            if not row.lstrip().startswith("#") and _serve_key(row) is None and wanted.search(row.strip("\r\n"))]
 
 
 def _undo_change(path, action, pubkey, old, written, existed, os_name, replace):
@@ -2025,28 +2062,23 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                     if os.path.exists(_marker(pending_dir, kind, token)):
                         raise LocalConfigError("a change with this confirmation token was already started; use a new token")
             existed = os.path.exists(path)
-            what, old, backup = edit_authorized_keys(path, serve_line_change(action, pubkey, line), backup_dir, os_name, replace)
+            what, old, backup, written = edit_authorized_keys(path, serve_line_change(action, pubkey, line), backup_dir,
+                                                              os_name, replace)
             if what == "differs":
-                say("%s: this key already has a wol line with another command; remove that line first" % path)
+                say("%s: %s: this key already has a wol line with another command; remove that line first"
+                    % (path, UNCHANGED_TEXT))
                 return EXIT_FAIL
             if backup is None:
                 say("%s: %s" % (path, what))
                 return EXIT_OK
-            with open(path, "rb") as fh:
-                written = fh.read()
-            if action == "add":
-                key = check_safe_pubkey(pubkey)[:2]
-                plain = [row for row in _lines(written.decode("utf-8", "surrogateescape"))
-                         if not row.lstrip().startswith("#") and _serve_key(row) is None
-                         and tuple(row.split()[:2]) == key]
-                if plain:
-                    say("%s: WARNING: this key also has a line without restrict,command= in this file. sshd uses the first "
-                        "line that matches a key, so that line may give this key a full login; remove it if it is not "
-                        "meant to be there" % path)
+            if action == "add" and other_lines_of_key(written, pubkey):
+                say("%s: WARNING: this key also has a line in this file that is not the wol line. sshd goes by the first "
+                    "line that accepts a key, so that line may give this key more than wol requests (even a full login); "
+                    "remove it if it is not meant to be there" % path)
             if token is None:
                 say("%s: %s (the content before is in %s)" % (path, what, backup))
                 return EXIT_OK
-            confirmed = False
+            confirmed, trouble = False, ""
             try:
                 with open(_marker(pending_dir, "replaced", token), "w"):
                     pass
@@ -2056,6 +2088,8 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                         confirmed = True
                         break
                     sleep(CONFIRM_POLL)
+            except OSError as exc:                # e.g. the marker could not be written: the same as no confirmation,
+                trouble = " (%s: %s)" % (type(exc).__name__, exc)      # and never a way past the put-back report below
             finally:
                 if not confirmed:                 # from here on both steps answer "not yet" ...
                     if not (_rename_marker(pending_dir, token, "replaced", "expired")
@@ -2074,15 +2108,26 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                 say("%s: %s; a new login was confirmed (the content before is in %s)" % (path, what, backup))
                 return EXIT_OK
             if problem is not None:
-                say("%s: no new login was confirmed, and %s (%s). The changed file is in place; the content before "
-                    "is in %s" % (path, NOT_PUT_BACK_TEXT, problem, backup))
+                say("%s: no new login was confirmed, and %s (%s). Look at the file: it may still have the change. The "
+                    "content before is in %s" % (path, NOT_PUT_BACK_TEXT, problem, backup))
                 return EXIT_FAIL
             say("%s: no new login confirmed%s; %s"
-                % (path, " (stopped by a signal)" if stopped else " within %ds" % wait_seconds, PUT_BACK_TEXT))
+                % (path, trouble or (" (stopped by a signal)" if stopped else " within %ds" % wait_seconds), PUT_BACK_TEXT))
             return EXIT_FAIL
     finally:
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
+
+
+def _read_authkeys_text(path):
+    """The file as text for the read-only questions (a symbolic link is read
+    like any file; only changing it is refused). "" if there is none."""
+    if not os.path.exists(path):
+        return ""
+    if os.path.getsize(path) > AUTHKEYS_MAX_BYTES:
+        raise LocalConfigError("%s is larger than %d bytes; look at it by hand" % (path, AUTHKEYS_MAX_BYTES))
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", "surrogateescape")
 
 
 def serve_line_candidates(comment, path=None):
@@ -2090,11 +2135,7 @@ def serve_line_candidates(comment, path=None):
     comment is exactly `comment`: for removing a node whose key cannot be
     read. Lines are the ones remove would see; a key that is not of the
     form wol passes on is left out."""
-    path = path or authorized_keys_path()
-    if not os.path.exists(path):
-        return []
-    with open(path, "rb") as fh:
-        text = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "surrogateescape")
+    text = _read_authkeys_text(path or authorized_keys_path())
     found = []
     for row in _lines(text):
         parts = _serve_parts(row)
@@ -2107,11 +2148,7 @@ def serve_lines_of(pubkey, path=None):
     """The serve lines of this key that are in the file (what remove would
     take out), each in the form wol writes them. Reads only."""
     key = check_safe_pubkey(pubkey)[:2]
-    path = path or authorized_keys_path()
-    if not os.path.exists(path):                  # (a symbolic link is read like any file; only changing it is refused)
-        return []
-    with open(path, "rb") as fh:
-        text = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "surrogateescape")
+    text = _read_authkeys_text(path or authorized_keys_path())
     found = []
     for row in _lines(text):                      # written out with single blanks, whatever separated the fields
         parts = _serve_parts(row)
@@ -2124,11 +2161,7 @@ def serve_line_state(pubkey, line, path=None):
     """"present" (a line with that command and key is there, whatever its
     comment), "differs" (the key has a wol line with another command) or
     "absent". Reads only."""
-    path = path or authorized_keys_path()
-    old = b""
-    if os.path.exists(path):
-        with open(path, "rb") as fh:
-            old = fh.read(AUTHKEYS_MAX_BYTES + 1)
+    old = _read_authkeys_text(path or authorized_keys_path()).encode("utf-8", "surrogateescape")
     new, what = serve_line_change("add", pubkey, line)(old)
     return {"already": "present", "differs": "differs"}.get(what, "absent")
 
@@ -2394,7 +2427,7 @@ def parse_probe(text):
     """The answer of `setup probe`, checked field by field."""
     try:
         data = json.loads(text.strip().splitlines()[-1]) if text.strip() else None
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     _need(isinstance(data, dict), "no usable answer from wol on that node")
     out = {}
@@ -2475,9 +2508,7 @@ class NodeSetup:
             status, text, err = self.run(dest, os_name, ["authorize", "--check"], pubkey.encode() + b"\n")
             state = text.strip()
             if status != EXIT_OK or state not in ("present", "absent", "differs"):
-                why = ("not reachable with your normal ssh" if status == 255 else
-                       "wol there did not answer the question (another version? wol setup install updates it)")
-                self.say("  %s: %s (%s)" % (holder, why, err or "exit %s" % status))
+                self.say("  %s: %s (%s)" % (holder, self.why_no_answer(status), err or "exit %s" % status))
                 self.later("on %s, %s the wol line for %s's key: run this command again when %s can be reached, or run "
                            "there: wol setup authorize '%s' and edit authorized_keys" % (holder, verb, whose, holder, pubkey))
                 return "skipped"
@@ -2496,7 +2527,7 @@ class NodeSetup:
                                            else "no line for %s's key" % whose))
             return "already"
         self.say("  %s: this line would be %s %s:\n      %s" % (holder, "added to" if action == "add" else "removed from",
-                                                           where, _clean(line, 600)))
+                                                           where, _clean(line, 2000)))
         if not _ask_yes(self.ask, "  %s it on %s?" % ("Add" if action == "add" else "Remove", holder)):
             self.later("on %s, %s this line %s authorized_keys yourself:  %s" % (
                 holder, verb, "to" if action == "add" else "from", line))
@@ -2510,6 +2541,19 @@ class NodeSetup:
             return "done"
         return self.confirm_remote(holder, dest, os_name, action, pubkey)
 
+    @staticmethod
+    def why_no_answer(status):
+        return ("not reachable with your normal ssh" if status == 255 else
+                "wol there did not answer the question (another version? wol setup install updates it)")
+
+    @staticmethod
+    def read_here(read):
+        """(result, status, why) of a read-only look at this node's own file."""
+        try:
+            return read(), EXIT_OK, ""
+        except (OSError, InventoryError) as exc:
+            return [], EXIT_FAIL, "%s" % exc
+
     def change_here(self, action, pubkey):
         """This node's own authorized_keys, without waiting. A file wol does
         not change (a symbolic link, ...) becomes a to-do."""
@@ -2517,10 +2561,15 @@ class NodeSetup:
             if apply_authorized_keys(action, pubkey, self.out) == EXIT_OK:
                 return "done"
             why = "see above"
+        except ChangeNotUndone as exc:
+            raise StepFailed("authorized_keys on this node: %s" % exc)
+        except OSError as exc:
+            raise StepFailed("authorized_keys on this node: %s: %s. Whether the file was changed is not known: look at it "
+                             "(wol keeps the content before a change under ~/.config/wol/backup/)" % (type(exc).__name__, exc))
         except (LocalConfigError, LockBusy) as exc:
             why = str(exc)
-        self.say("  %s: did not change its authorized_keys: %s" % (self.me, why))
-        self.later("on this node, authorized_keys could not be changed by wol (%s); do it by hand" % why)
+        self.say("  %s: %s: %s" % (self.me, UNCHANGED_TEXT, why))
+        self.later("on this node, wol did not change authorized_keys (%s); do it by hand" % why)
         return "skipped"
 
     def confirm_remote(self, holder, dest, os_name, action, pubkey):
@@ -2557,23 +2606,25 @@ class NodeSetup:
                 self.sleep(CONFIRM_RETRY)
         worker.join(SSH_REQUEST_TIMEOUT + REMOTE_STEP_TIMEOUT)
         status, text, err = result.get("answer", (255, "", "no answer"))
-        said = _clean(text.strip().splitlines()[-1]) if text.strip() else ""
-        verb = "added" if action == "add" else "removed"
+        said = _clean(text.strip().splitlines()[-1], 600) if text.strip() else ""
+        # What happened is what the node itself says about its file (exit status and its fixed phrases), never
+        # what the confirming logins answered.
         if status == EXIT_OK:
-            self.say("  %s: %s; a new login was confirmed" % (holder, verb))
+            self.say("  %s: %s" % (holder, said or "done"))
             return "done"
         if NOT_PUT_BACK_TEXT in text:
             raise StepFailed("%s: %s" % (holder, said))
         if PUT_BACK_TEXT in text:
             raise StepFailed("a new login to %s could not be confirmed (%s); %s put the old authorized_keys back"
                              % (holder, _clean(last) or "no answer", holder))
-        if status == 255 or not (said or err):
-            raise StepFailed("the connection to %s was lost while its authorized_keys was being changed (%s). Whether the "
-                             "old content was put back is not known: look at the file on %s (wol keeps the content "
-                             "before a change under ~/.config/wol/backup/ there)" % (holder, err or "no answer", holder))
-        self.say("  %s: did not change its authorized_keys: %s" % (holder, said or err))      # refused before changing
-        self.later("on %s, authorized_keys could not be changed by wol (%s); do it there by hand" % (holder, said or err))
-        return "skipped"
+        if UNCHANGED_TEXT in text:                # refused before anything was changed: a to-do, and the run goes on
+            self.say("  %s: %s" % (holder, said))
+            self.later("on %s, wol did not change authorized_keys (%s); do it there by hand" % (holder, said))
+            return "skipped"
+        raise StepFailed("%s while its authorized_keys was being changed (%s). Whether the file was changed or put back is "
+                         "not known: look at it on %s (wol keeps the content before a change under ~/.config/wol/backup/ "
+                         "there)" % ("the connection to %s was lost" % holder if status == 255 else
+                                     "%s did not say what happened" % holder, said or err or "no answer", holder))
 
     # -- remove node: its key lines on the other nodes ---------------------------------
 
@@ -2607,12 +2658,12 @@ class NodeSetup:
     def candidate(self, holder, holder_data, name):
         """The one key on `holder` whose serve line has the comment wol@<name>, else None."""
         if holder == self.me:
-            found, status, err = serve_line_candidates("wol@%s" % name), EXIT_OK, ""
+            found, status, err = self.read_here(lambda: serve_line_candidates("wol@%s" % name))
         else:
             status, text, err = self.run(self.reach(holder, holder_data), holder_data["os"], ["authorize", "--candidates", name])
             found = [row.strip() for row in text.splitlines() if row.strip()]
         if status != EXIT_OK:
-            self.say("  %s: not reachable with your normal ssh (%s)" % (holder, err or "exit %s" % status))
+            self.say("  %s: %s (%s)" % (holder, self.why_no_answer(status), err or "exit %s" % status))
             self.later("on %s, remove the wol line with the comment wol@%s from authorized_keys" % (holder, name))
             return None
         keys = []
@@ -2637,13 +2688,13 @@ class NodeSetup:
     def unregister(self, holder, holder_data, pubkey, whose):
         """Remove the serve line(s) of pubkey on `holder` after showing them and asking."""
         if holder == self.me:
-            lines, status, err = serve_lines_of(pubkey), EXIT_OK, ""
+            lines, status, err = self.read_here(lambda: serve_lines_of(pubkey))
         else:
             dest, os_name = self.reach(holder, holder_data), holder_data["os"]
             status, text, err = self.run(dest, os_name, ["authorize", "--lines"], pubkey.encode() + b"\n")
             lines = [row.strip() for row in text.splitlines() if row.strip()]
         if status != EXIT_OK:
-            self.say("  %s: not reachable with your normal ssh (%s)" % (holder, err or "exit %s" % status))
+            self.say("  %s: %s (%s)" % (holder, self.why_no_answer(status), err or "exit %s" % status))
             self.later("on %s, remove the wol line of %s's key from authorized_keys:  %s" % (holder, whose, pubkey))
             return "skipped"
         if not lines:
@@ -2654,11 +2705,12 @@ class NodeSetup:
             raise StepFailed("%s answered with something that is not a wol line for this key" % holder)
         self.say("  %s: this would be removed from authorized_keys:" % holder)
         for row in lines:
-            self.say("      %s" % _clean(row, 600))
+            self.say("      %s" % _clean(row, 2000))
             if _serve_parts(row)[3] != "wol@%s" % whose:
                 self.say("      (its comment is not wol@%s: make sure it is the line you mean)" % whose)
         if not _ask_yes(self.ask, "  Remove it on %s?" % holder):
-            self.later("on %s, remove this line from authorized_keys yourself:  %s" % (holder, _clean(lines[0], 600)))
+            for row in lines:
+                self.later("on %s, remove this line from authorized_keys yourself:  %s" % (holder, _clean(row, 2000)))
             return "skipped"
         if holder == self.me:
             if self.change_here("remove", pubkey) == "skipped":
@@ -2783,6 +2835,9 @@ class NodeSetup:
                         continue
                 else:
                     seen_other, why = self.probe(self.reach(other, other_data), other_data["os"])
+                    if seen_other and seen_other["node"] != other:
+                        seen_other, why = None, "the machine at its address says it is the node %s" % (
+                            seen_other["node"] or "(no name)")
                     key = seen_other["pubkey"] if seen_other else None
                     if key is None:
                         self.say("  %s: its key could not be read with your normal ssh (%s)" % (other, why or "it has none"))
@@ -2848,8 +2903,9 @@ class NodeSetup:
         status = admin_main(["trust", name], out, out, runner=self.runner, now=self.now)
         for line in out.getvalue().splitlines()[:4]:
             self.say("  %s" % _clean(line))
-        if status != EXIT_OK:
-            raise StepFailed("this node could not reach %s with the wol key" % name)
+        if status != EXIT_OK:                     # e.g. this node's key line is not on that node (declined, refused)
+            self.say("  this node could not reach %s with the wol key" % name)
+            self.later("when this node's key line is on %s, run here: wol setup trust %s" % (name, name))
 
     def trust_from(self, holder, dest, os_name, target):
         if holder == self.me:
@@ -3072,7 +3128,16 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                 line = authorized_key_line(pubkey, python, body, this_os())
                 stdout.write((line if mode == "--print" else serve_line_state(pubkey, line)) + "\n")
                 return EXIT_OK
-            return apply_authorized_keys("add" if mode == "--apply" else "remove", pubkey, stdout, token)
+            try:                                  # the node that asked goes on only when it is told "not changed"
+                return apply_authorized_keys("add" if mode == "--apply" else "remove", pubkey, stdout, token)
+            except ChangeNotUndone as exc:
+                stdout.write("%s: %s\n" % (NOT_PUT_BACK_TEXT, exc))
+            except (LocalConfigError, LockBusy) as exc:        # raised only while the file is as it was
+                stdout.write("%s: %s\n" % (UNCHANGED_TEXT, exc))
+            except OSError as exc:                # anything else: say neither, so that nobody goes on as if it were known
+                stdout.write("authorized_keys: %s: %s; whether the file was changed is not known, look at it\n"
+                             % (type(exc).__name__, exc))
+            return EXIT_FAIL
         if argv[0] == "authorize":
             pubkey = " ".join(argv[1:]).strip()           # quoted as one argument or split by the shell
             _need(PUBKEY_RE.fullmatch(pubkey) is not None,

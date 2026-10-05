@@ -84,16 +84,18 @@ turned into `user@host`, which is what the other nodes use), the OS and the rout
   `~/.config/wol/backup/`; owner, group and mode stay, on Windows owner, group and ACL). That connection stays open
   while wol waits until the node says the file was replaced and then opens a new login, which has to succeed: sshd
   reads the file when a login starts, so only a login begun after the change shows that the changed file still lets
-  you in. If none does within 30 seconds, the node undoes the change by itself,
+  you in. If none does within 30 seconds, the node undoes the change by itself. wol goes by what the node says about
+  its own file: "not changed" is a to-do and the run goes on; put back, not put back, or no clear answer stops it
+  (in the last two cases it says that the file has to be looked at),
 - (f) adds the node to the list and sends the list, (e) records the host keys in both directions and shows the
-  fingerprints to compare,
+  fingerprints to compare (where the wol key is not let in yet, e.g. because you declined a line, that is a to-do),
 - (g) asks whether the node is also a device that can be woken.
 
 Steps that are already done are skipped, so the same command can be run again: after a failure, or later for a node
 that could not be reached (it says what is left to do by hand). It does not touch an `authorized_keys` that is a
 symbolic link, on Windows one that does not exist yet or belongs to another owner, or a line it was not asked to add;
-such a node becomes a to-do with the reason. If the key also has a line without `restrict,command=` in that file, it
-says so: sshd uses the first line that matches a key.
+such a node becomes a to-do with the reason. If the key also has another line in that file (with or without
+options), it says so: sshd goes by the first line that accepts a key.
 `wol remove node <name>` takes the entry out of the list and, if you say so, the node's key line out of the other
 nodes' `authorized_keys`: only `restrict,command=... serve` lines with that node's key, each shown first, with the
 same login check. If the key cannot be read from the node any more, a node's single line with the comment

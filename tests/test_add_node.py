@@ -63,6 +63,9 @@ class Fleet:
         self.lose = set()                     # machine names whose changing connection breaks
         self.trust_fails = set()              # destinations that do not answer the wol key
         self.differs = set()                  # machine names where the key has a wol line with another command
+        self.odd_failure = {}                 # machine name -> standard output of a changing step that failed oddly
+        self.nothing_to_do = {}               # machine name -> what a changing step that found nothing to change says
+        self.put_back_anyway = set()          # machine names that put the change back although a login confirmed
 
     def add(self, dest, machine):
         self.machines[machine.name] = machine
@@ -95,7 +98,9 @@ class Fleet:
         if "-i" in argv:                                        # the wol key: a request to a node
             host = dest.rsplit("@", 1)[-1]
             self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
-            if dest in self.trust_fails:
+            target = self.by_dest.get(dest)
+            registered = target is None or key_of("laptop").split()[1] in target.lines
+            if dest in self.trust_fails or not registered:   # the wol key is let in only where this node's line is
                 return Proc(255, err="Permission denied (publickey).")
             self.known_hosts.add(host)
             return Proc(0, "OK inventory\n{}\n")
@@ -176,8 +181,12 @@ class Fleet:
             return Proc(0, (m.line_for(pubkey) if self.odd_line is None else self.odd_line) + "\n")
         if step.startswith(("authorize --apply --wait", "authorize --remove --wait")):
             token, adding = step.split()[-1], "--apply" in step
-            if m.name in self.refuse:
-                return Proc(3, err=self.refuse[m.name])
+            if m.name in self.refuse:              # as the real step says it: on standard output, with the fixed words
+                return Proc(3, "%s: %s\n" % (wol.UNCHANGED_TEXT, self.refuse[m.name]))
+            if m.name in self.odd_failure:
+                return Proc(3, self.odd_failure[m.name])
+            if m.name in self.nothing_to_do:
+                return Proc(0, self.nothing_to_do[m.name])
             if m.name in self.lose:
                 return Proc(255, err="Connection to %s closed by remote host." % m.name)
             time.sleep(self.replace_delay)
@@ -189,7 +198,7 @@ class Fleet:
                 m.lines[blob] = m.line_for(pubkey)
             else:
                 m.lines.pop(blob, None)
-            if event.wait(1.5):
+            if event.wait(1.5) and m.name not in self.put_back_anyway:
                 return Proc(0, "authorized_keys: changed; a new login was confirmed\n")
             m.lines = before
             return Proc(3, "authorized_keys: no new login confirmed within 30s; %s\n" % wol.PUT_BACK_TEXT)
@@ -454,12 +463,52 @@ class RerunTest(_Base):
         self.assertTrue([c for c in self.fleet.calls if c["step"].startswith("wol-key") and c["node"] == "admin@192.0.2.9"])
         self.assertIn("nas: host key recorded", out)
 
-    def test_this_node_that_cannot_reach_the_new_one_with_the_wol_key_stops(self):
+    def test_this_node_that_cannot_reach_the_new_one_with_the_wol_key_is_a_to_do(self):
         self.fleet.trust_fails.add("admin@192.0.2.9")
         status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)     # like a host key another node could not record
+        self.assertIn("this node could not reach nas with the wol key", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*run here: wol setup trust nas")
+        self.assertEqual(self.mini.trusted, {"nas"})                            # the other host key steps still ran
+
+    def test_when_this_nodes_line_was_declined_the_wol_key_is_not_let_in_and_that_is_a_to_do(self):
+        # answers: create the key / new key on laptop, mini / laptop's key on nas: no / mini's, old's: yes / a device: no
+        status, out, err = self.run_add(self.NEW + ["y", "y", "y", "n", "y", "y", "n"])
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        self.assertNotIn(key_of("laptop").split()[1], self.nas.lines)
+        self.assertIn("this node could not reach nas with the wol key", out)
+        self.assertRegex(out, r"when this node's key line is on nas, run here: wol setup trust nas")
+        self.assertIn("nas", wol.live(self.inv(), "node"))
+
+    def test_a_file_error_while_this_nodes_own_file_is_changed_stops_and_says_it_is_not_known(self):
+        with mock.patch.object(wol, "apply_authorized_keys", side_effect=PermissionError("somewhere")):
+            status, out, err = self.run_add(self.NEW + ["y", "y"])
         self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("could not reach nas with the wol key", err)
-        self.assertIn("not done yet: listed", out)
+        self.assertIn("authorized_keys on this node: PermissionError", err)
+        self.assertIn("not known", err)
+        self.assertNotIn(wol.UNCHANGED_TEXT, out)
+        with mock.patch.object(wol, "apply_authorized_keys", side_effect=wol.ChangeNotUndone("left as .wol-authkeys-old-x")):
+            status, out, err = self.run_add(self.NEW + ["y", "y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("authorized_keys on this node: left as .wol-authkeys-old-x", err)
+        self.assertNotIn(wol.UNCHANGED_TEXT, out)
+
+    def test_a_failure_outside_the_steps_still_prints_the_summary(self):
+        self.nas.sha = "same"                                                   # so that this node's own file is compared
+        os.remove(self.source)                                                  # ... and it is gone
+        status, out, err = self.run_add(self.NEW)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("wol: ", err)
+        self.assertIn("not done yet: installed, named, key, keys registered, listed", out)
+        self.assertIn("not finished; run the same command again", out)
+
+    def test_another_nodes_address_that_answers_as_a_different_node_does_not_supply_its_key(self):
+        self.mini.node = "someone-else"
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertNotIn(key_of("mini").split()[1], self.nas.lines)
+        self.assertIn("says it is the node someone-else", out)
+        self.assertRegex(out, r"register mini's key on nas")
 
     def test_host_keys_that_another_node_could_not_record_are_a_to_do(self):
         self.fleet.fail["trust"] = "mini"
@@ -551,16 +600,53 @@ class LoginConfirmationTest(_Base):
             self.assertIn("ControlPath=none", call["argv"])
 
     def test_a_node_that_refuses_to_change_its_file_is_a_to_do_with_its_reason(self):
-        self.fleet.refuse["mini"] = "wol: authorized_keys is a symbolic link; change the file it points to by hand"
+        self.fleet.refuse["mini"] = "authorized_keys is a symbolic link; change the file it points to by hand"
         self.win.reachable = False
         status, out, err = self.run_add(self.NEW + ["y", "y", "y", "n"])
         self.assertEqual(status, wol.EXIT_OK, out + err)                        # nothing was changed there: the run goes on
-        self.assertIn("mini: did not change its authorized_keys: wol: authorized_keys is a symbolic link", out)
-        self.assertRegex(out, r"left to do by hand:(.|\n)*on mini, authorized_keys could not be changed by wol")
+        self.assertIn("mini: authorized_keys was not changed: authorized_keys is a symbolic link", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on mini, wol did not change authorized_keys")
         self.assertNotIn("put the old authorized_keys back", out + err)         # it did not: nothing was changed
         self.assertEqual(self.mini.lines, {})
         self.assertEqual(self.confirms_on("mini"), [])
         self.assertIn("nas", wol.live(self.inv(), "node"))
+
+    def test_a_node_that_could_not_put_the_change_back_stops_the_run_with_its_words(self):
+        self.fleet.confirm_fails = True
+        self.fleet.odd_failure["mini"] = ("authorized_keys: no new login was confirmed, and %s (in use). Look at the file: "
+                                          "it may still have the change.\n" % wol.NOT_PUT_BACK_TEXT)
+        status, out, err = self.run_add(self.NEW + ["y", "y"])
+        self.assertEqual(status, wol.EXIT_FAIL)                                 # the worst case: never "go on"
+        self.assertIn("mini: authorized_keys: no new login was confirmed, and the old content could NOT be put back", err)
+        self.assertNotIn("left to do by hand", out)
+        self.assertNotIn("nas", wol.live(self.inv(), "node"))
+
+    def test_a_failure_that_does_not_say_the_file_is_unchanged_stops_the_run(self):
+        for said in ("PermissionError: [Errno 13] authorized_keys\n", ""):       # e.g. an error after the replacement
+            self.fleet.calls.clear()
+            self.fleet.odd_failure["mini"] = said
+            status, out, err = self.run_add(self.NEW + ["y", "y"])
+            self.assertEqual(status, wol.EXIT_FAIL, repr(said))
+            self.assertIn("mini did not say what happened", err)
+            self.assertIn("not known", err)
+            self.assertNotIn("was not changed", out + err)
+            self.assertNotIn("nas", wol.live(self.inv(), "node"))
+
+    def test_a_node_that_found_nothing_to_change_is_reported_in_its_own_words(self):
+        self.fleet.nothing_to_do["mini"] = "authorized_keys: the line is already there; nothing was changed\n"
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "y", "y", "y", "n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("mini: authorized_keys: the line is already there; nothing was changed", out)
+        self.assertNotIn("mini: authorized_keys: changed", out)                  # no login was confirmed: none is claimed
+        self.assertEqual(self.confirms_on("mini"), [])                          # nothing was replaced: no confirming login
+
+    def test_what_the_node_says_decides_not_what_the_confirming_login_answered(self):
+        self.fleet.put_back_anyway.add("mini")                                  # the login said "confirmed", the node put it back
+        status, out, err = self.run_add(self.NEW + ["y", "y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("put the old authorized_keys back", err)
+        self.assertTrue([c for c in self.confirms_on("mini") if c["out"].strip() == "confirmed"])
 
     def test_a_lost_connection_does_not_claim_the_file_was_put_back(self):
         self.fleet.lose.add("mini")

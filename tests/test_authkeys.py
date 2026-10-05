@@ -114,6 +114,13 @@ class AppendTest(_Base):
         self.assertIn("full login", out)
         self.write(("# " + plain + "\n" + LOGIN + "\n").encode())              # only in a comment: no warning
         self.assertNotIn("WARNING", self.apply("add", KEY_A)[1])
+        for options in ("no-pty", 'from="192.0.2.*"', 'command="/bin/date"', 'restrict,command="/usr/bin/id"',
+                        "no-pty\t"):                                           # with options too, tab-separated too
+            self.write((options + " " + plain + "\n").encode())
+            self.assertIn("WARNING", self.apply("add", KEY_A)[1], options)
+        self.write((line_for(KEY_B) + "\n" + LOGIN + "\n").encode())           # other keys' lines: no warning
+        self.assertNotIn("WARNING", self.apply("add", KEY_A)[1])
+        self.assertEqual(wol.other_lines_of_key((line_for(KEY_A) + "\n").encode(), KEY_A), [])   # our own line is not "another"
 
     def test_the_same_key_under_another_command_is_not_added_twice(self):
         other = wol.authorized_key_line(KEY_A, "/opt/old/python3", BODY, "macos")
@@ -191,17 +198,46 @@ class AppendTest(_Base):
 
         def failing(tmp, path):
             raise OSError("disk full")
-        with self.assertRaises(OSError):
+        with self.assertRaises(wol.LocalConfigError) as caught:          # "the file is as it was", not a bare file error
             self.apply("add", KEY_A, replace=failing)
+        self.assertIn("disk full", str(caught.exception))
         self.assertEqual(self.read(), old)
         self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])
         with mock.patch.object(wol.os, "fsync", side_effect=OSError("i/o error")):
-            with self.assertRaises(OSError):
+            with self.assertRaises(wol.LocalConfigError):
                 self.apply("add", KEY_A)
         self.assertEqual(self.read(), old)
         self.assertEqual(sorted(os.listdir(self.ssh)), ["authorized_keys"])
 
     @unittest.skipIf(sys.platform.startswith("win"), "POSIX owner and mode")
+    def test_a_mode_that_changed_with_the_replacement_is_caught_and_undone(self):
+        old = (LOGIN + "\n").encode()
+        self.write(old, 0o600)
+
+        def replace(tmp, path):                  # something (an odd file system, another tool) leaves another mode
+            os.replace(tmp, path)
+            os.chmod(path, 0o644)
+        with self.assertRaises(wol.LocalConfigError) as caught:
+            self.apply("add", KEY_A, replace=replace)
+        self.assertIn("owner or mode", str(caught.exception))
+        self.assertEqual(self.read(), old)                                      # the old content was put back
+
+    def test_reading_back_is_not_needed_after_the_replacement(self):
+        # (what was written is known; nothing is read again outside the part that undoes the change on failure)
+        self.write((LOGIN + "\n").encode())
+        real_open, opened = open, []
+
+        def spy(file, mode="r", *a, **k):
+            if file == self.path:
+                opened.append(mode)
+            return real_open(file, mode, *a, **k)
+        t = {"now": 0.0}
+        with mock.patch("builtins.open", spy):
+            status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"],
+                                     sleep=lambda s: t.__setitem__("now", t["now"] + s))
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(opened, ["rb", "rb"])                                  # once to change it, once to undo it
+
     def test_a_file_of_another_owner_is_left_alone(self):
         self.write((LOGIN + "\n").encode())
         real = os.stat(self.path)
@@ -249,6 +285,13 @@ class RemoveTest(_Base):
         self.apply("remove", KEY_A.replace("wol@mini", "wol@renamed"))
         self.assertEqual(self.read(), b"")
 
+    def test_a_file_too_large_to_look_at_is_said_not_read_in_part(self):
+        self.write(b"#" * (wol.AUTHKEYS_MAX_BYTES + 1) + b"\n" + line_for(KEY_A).encode() + b"\n")
+        for look in (lambda: wol.serve_lines_of(KEY_A, self.path), lambda: wol.serve_line_candidates("wol@mini", self.path),
+                     lambda: wol.serve_line_state(KEY_A, line_for(KEY_A), self.path)):
+            with self.assertRaises(wol.LocalConfigError):
+                look()
+
     def test_candidates_by_comment(self):
         tabbed = line_for(KEY_B).replace("wol@win", "wol@mini").replace('serve" ', 'serve"\t')
         self.write("\n".join([LOGIN, line_for(KEY_A), line_for(KEY_B), LOGIN.replace("me@laptop", "wol@mini"), tabbed,
@@ -284,7 +327,7 @@ class ConfirmTest(_Base):
         self.assertEqual((t["check"], t["confirm"]), (True, [True]))
         self.assertIn(line_for(KEY_A).encode(), self.read())
         self.assertIn("confirmed", out)
-        self.assertEqual(os.listdir(self.pending), [])                          # both markers are gone
+        self.assertEqual(os.listdir(self.pending), [])                          # no marker is left
 
     def test_not_confirmed_is_put_back_and_exit_3(self):
         old = (LOGIN + "\n").encode()
@@ -429,6 +472,61 @@ class ConfirmTest(_Base):
         self.assertEqual(os.listdir(self.pending), [])                          # no marker a later confirm could find
 
     @unittest.skipIf(sys.platform.startswith("win"), "POSIX signals")
+    def test_a_marker_that_cannot_be_written_is_no_confirmation_and_the_file_is_put_back(self):
+        old = (LOGIN + "\n").encode()
+        self.write(old)
+        real_open = open
+
+        def no_marker(name, *a, **k):
+            if os.path.basename(str(name)).startswith("replaced-"):
+                raise PermissionError("pending folder is read-only")
+            return real_open(name, *a, **k)
+        with mock.patch("builtins.open", no_marker):
+            status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1)        # no exception past the report
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn(wol.PUT_BACK_TEXT, out)
+        self.assertIn("PermissionError", out)
+        self.assertEqual(self.read(), old)
+
+    def test_a_marker_that_cannot_be_written_and_a_put_back_that_fails_is_said_as_not_put_back(self):
+        old = (LOGIN + "\n").encode()
+        self.write(old)
+        real_open, calls = open, []
+
+        def no_marker(name, *a, **k):
+            if os.path.basename(str(name)).startswith("replaced-"):
+                raise PermissionError("pending folder is read-only")
+            return real_open(name, *a, **k)
+
+        def once(tmp, path):
+            calls.append(path)
+            if len(calls) > 1:
+                raise OSError("disk full")
+            os.replace(tmp, path)
+        with mock.patch("builtins.open", no_marker):
+            status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, replace=once)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn(wol.NOT_PUT_BACK_TEXT, out)                               # never an exception that reads "not changed"
+        self.assertNotIn(wol.UNCHANGED_TEXT, out)
+        self.assertIn(line_for(KEY_A).encode(), self.read())
+
+    @unittest.skipIf(os.name == "nt", "owner and mode are compared on macOS and Linux only")
+    def test_a_file_that_cannot_be_looked_at_after_the_replacement_is_put_back(self):
+        old = (LOGIN + "\n").encode()
+        self.write(old)
+        real_stat, seen = os.stat, []
+
+        def stat_fails_once_after(path, *a, **k):
+            if path == self.path and line_for(KEY_A).encode() in self.read() and not seen:
+                seen.append(1)
+                raise PermissionError("stat")
+            return real_stat(path, *a, **k)
+        with mock.patch.object(wol.os, "stat", stat_fails_once_after):
+            with self.assertRaises(wol.LocalConfigError) as caught:
+                self.apply("add", KEY_A)
+        self.assertIn("put back", str(caught.exception))
+        self.assertEqual((seen, self.read()), ([1], old))
+
     def test_a_signal_while_the_file_is_being_replaced_puts_it_back(self):
         import signal
         old = (LOGIN + "\n").encode()
@@ -559,6 +657,42 @@ class CommandTest(_Base):
         self.assertEqual((status, out), (wol.EXIT_OK, "confirmed\n"))
         self.assertEqual(os.listdir(self.pending), ["confirmed-" + TOKEN])     # renamed: a second confirm finds nothing
         self.assertEqual(self.run_cli(["confirm", TOKEN])[0], wol.EXIT_TIMEOUT)
+
+    def test_the_step_says_in_fixed_words_whether_the_file_was_changed(self):
+        """What the node that asked goes by: "not changed" means it may go on; anything else means look."""
+        old = (LOGIN + "\n").encode()
+        self.write(old)
+        os.rename(self.path, self.path + ".real")
+        os.symlink(self.path + ".real", self.path) if hasattr(os, "symlink") and os.name == "posix" else None
+        if os.path.islink(self.path):
+            status, out, err = self.run_cli(["authorize", "--apply", "--wait", TOKEN], KEY_A.encode())
+            self.assertEqual(status, wol.EXIT_FAIL)
+            self.assertIn(wol.UNCHANGED_TEXT, out)
+            self.assertIn("symbolic link", out)
+            os.remove(self.path)
+        os.rename(self.path + ".real", self.path)
+        other = wol.authorized_key_line(KEY_A, "/opt/old/python3", "/opt/wol/share/wol.py", "macos")
+        self.write((other + "\n").encode())                                     # the key under another command
+        status, out, err = self.run_cli(["authorize", "--apply"], KEY_A.encode())
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn(wol.UNCHANGED_TEXT, out)
+        self.write(old)
+        with mock.patch.object(wol, "apply_authorized_keys", side_effect=wol.ChangeNotUndone("left as .wol-authkeys-old-x")):
+            status, out, err = self.run_cli(["authorize", "--apply"], KEY_A.encode())
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn(wol.NOT_PUT_BACK_TEXT, out)
+        self.assertNotIn(wol.UNCHANGED_TEXT, out)
+        with mock.patch.object(wol, "apply_authorized_keys", side_effect=wol.LockBusy("locked")):
+            status, out, err = self.run_cli(["authorize", "--remove"], KEY_A.encode())
+        self.assertIn(wol.UNCHANGED_TEXT, out)
+        with mock.patch.object(wol, "apply_authorized_keys", side_effect=PermissionError("somewhere")):
+            status, out, err = self.run_cli(["authorize", "--apply"], KEY_A.encode())
+        self.assertEqual(status, wol.EXIT_FAIL)                                  # a bare file error: neither phrase
+        self.assertIn("not known", out)
+        self.assertNotIn(wol.UNCHANGED_TEXT, out)
+        self.assertNotIn(wol.PUT_BACK_TEXT, out)
+        status, out, err = self.run_cli(["authorize", "--apply"], b"not a key")   # a usage error says neither
+        self.assertEqual((status, out), (wol.EXIT_USAGE, ""))
 
     def test_a_key_longer_than_the_limit_is_refused(self):
         self.write((LOGIN + "\n").encode())
@@ -698,8 +832,6 @@ class WindowsBranchTest(_Base):
         def left_under_the_backup_name(path, tmp, old_name):                    # error 1177
             os.rename(path, old_name)
             return 0, 1177
-        with mock.patch.object(wol.os, "rename", side_effect=[None, PermissionError("in use")]):
-            pass
         real_rename = os.rename
         seen = []
 
@@ -709,10 +841,17 @@ class WindowsBranchTest(_Base):
                 raise PermissionError("in use")
             return real_rename(a, b)
         with mock.patch.object(wol.os, "rename", rename):
-            with self.assertRaises(OSError) as caught:
+            with self.assertRaises(wol.ChangeNotUndone) as caught:              # not "nothing was changed"
                 self.replace(lambda p: "O:BAG:DUD:P", left_under_the_backup_name)
         self.assertIn(".wol-authkeys-old-", str(caught.exception))              # says where the file is now
         self.assertIn("by hand", str(caught.exception))
+
+    def test_a_mismatch_that_cannot_be_undone_is_not_reported_as_unchanged(self):
+        answers = iter(["O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:AI", "O:BAG:DUD:AI(A;ID;FA;;;AU)"])
+        with mock.patch.object(wol.os, "replace", side_effect=PermissionError("in use")):
+            with self.assertRaises(wol.ChangeNotUndone) as caught:
+                self.replace(lambda p: next(answers), self.fake_replace([]))
+        self.assertIn("could not be moved back", str(caught.exception))
 
     def test_a_changed_owner_or_acl_afterwards_puts_the_old_file_back(self):
         answers = iter(["O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:AI", "O:BAG:DUD:AI(A;ID;FA;;;AU)"])   # path, tmp, path after
@@ -899,7 +1038,7 @@ class RealWindowsAclTest(unittest.TestCase):
     def test_a_file_that_is_held_open_is_left_as_it_was(self):
         before, old = self.sddl(), self.content()
         with open(self.path, "rb"):                                             # no delete sharing: the replace fails
-            with self.assertRaises(OSError):
+            with self.assertRaises(wol.LocalConfigError):
                 self.apply("add")
         self.assertEqual((self.sddl(), self.content()), (before, old))
         self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])

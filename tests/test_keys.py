@@ -253,8 +253,9 @@ class KeyCliTest(unittest.TestCase):
         status, _, err = self.run_cli("keygen", runner=self.keygen_runner(calls))
         self.assertEqual(status, wol.EXIT_OK, err)
         comment = calls[0][calls[0].index("-C") + 1]
-        self.assertLessEqual(len(comment), 64)
-        self.assertTrue(comment.startswith("wol@n"))
+        self.assertEqual(comment, "wol@" + "n" * 63)                         # the whole name: other nodes look for this comment
+        self.assertLessEqual(len(comment), wol.KEY_COMMENT_MAX)
+        self.assertEqual(wol.rewrite_key_comment("ssh-ed25519 %s x" % B64, "n" * 63), "ssh-ed25519 %s wol@%s" % (B64, "n" * 63))
         with open(wol.key_path() + ".pub") as fh:
             pub = fh.read().strip()
         self.install_body()
@@ -296,6 +297,18 @@ class KeyCliTest(unittest.TestCase):
         self.assertEqual(calls[-1], ["ssh-keygen", "-F", "192.0.2.3", "-l"])
         self.assertIn("StrictHostKeyChecking=accept-new", calls[1])
         self.assertIn("host key already known", out)
+
+    def test_trust_goes_by_what_ssh_keygen_prints_not_only_its_exit_status(self):
+        self.write_trust_setup()
+
+        def runner(argv, data):
+            if argv[:2] == ["ssh-keygen", "-F"] and len(argv) == 3:
+                return Proc(0, b"")                                             # exit 0 but nothing found
+            if argv[0] == "ssh-keygen":
+                return Proc(0, b"192.0.2.3 ED25519 SHA256:" + b"x" * 43 + b"\n")
+            return Proc(0, b"OK 1\n{}\n")
+        status, out, err = self.run_cli("trust", "mini", runner=runner)
+        self.assertIn("host key recorded", out)
 
     def test_trust_says_when_the_host_key_was_new(self):
         self.write_trust_setup()
