@@ -3183,6 +3183,8 @@ class NodeSetup:
 #   wol add router|device      sync, ask for the values, save, sync again
 #   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
 #   wol remove <kind> <name>   sync, show the entry, ask y/N, mark deleted, sync again
+#   wol shutdown|reboot <name> sync, say who is logged in there, ask for the name again, ask the
+#                              node to shut itself down / restart, wait until it is down (and up again)
 #   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
 #   wol help | -h | --help | --version
 #   wol serve                  what the restricted key runs (no sync)
@@ -3203,6 +3205,8 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol edit                      edit networks, devices and nodes as a table
        wol add router|node|device    add an entry by answering questions (node: also sets that machine up)
        wol remove router|node|device <name>
+       wol shutdown <name>           turn off a Windows node that is also a device (asks first)
+       wol reboot <name>             restart it and wait until it is back
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
@@ -3447,9 +3451,144 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
         return EXIT_FAIL
 
 
+def parse_who_answer(first, body):
+    """([(name, kind)], unreadable sessions) from a node's answer to who.
+    Anything that is not exactly the form raises ValueError: an answer that
+    cannot be read is never "nobody is logged in"."""
+    m = re.fullmatch(r"OK who users ([0-9]{1,5}) unparsed ([0-9]{1,5})", first)
+    if m is None:
+        raise ValueError("not an answer to who")
+    rows = body.decode("utf-8", "replace").split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()
+    users = []
+    for row in rows:
+        r = re.fullmatch(r"user (\S{1,64}) (%s)" % "|".join(WHO_KINDS), row)
+        if r is None or not _login_name(r.group(1)):
+            raise ValueError("odd line in the answer to who")
+        users.append((r.group(1), r.group(2)))
+    if len(users) != int(m.group(1)):
+        raise ValueError("the answer to who does not have the number of lines it announces")
+    return users, int(m.group(2))
+
+
+OLD_VERSION_ANSWER = "ERR bad-request not a wol request"      # what a wol from before these requests says to them
+
+
+def _why_not(name, status, first, errtext):
+    """One line for an answer that is not OK, with a hint when it looks like an older wol."""
+    if first.startswith("ERR "):
+        text = "%s refused: %s" % (name, _clean(first[4:]))
+        if first == OLD_VERSION_ANSWER:
+            text += "\n     the wol on %s may be an older version that does not know this request; update it" % name
+        return text
+    last = _clean(errtext.splitlines()[-1]) if errtext.strip() else ""
+    if status == EXIT_OK:
+        return "%s answered with something that is not an answer to this request" % name
+    return "%s cannot be reached with the wol key (ssh exit %s)%s" % (name, status, ": " + last if last else "")
+
+
+def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=None, sleep_fn=None, clock=None,
+                  wait_seconds=None, sync_fn=None):
+    """wol shutdown|reboot <name>. Returns the exit status: 0 done or
+    cancelled, 1 waited without seeing it go down (or come back), 2 not a
+    thing this can be asked of, 3 it could not be asked or did not do it."""
+    transport, check_fn = transport or ssh_transport, check_fn or check_up
+    sleep_fn, clock = sleep_fn or time.sleep, clock or time.monotonic
+    wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
+    nodes, devs = live(inv, "node"), live(inv, "dev")
+    if name not in nodes or name not in devs:     # it has to run wol (to be asked) and be a device (to be woken again)
+        what = "only a node" if name in nodes else "only a device" if name in devs else "not in the inventory"
+        err.write("wol: %s works on a machine that is both a node and a device; %s is %s\n" % (op, name, what))
+        return EXIT_USAGE
+    if name == me:
+        err.write("wol: %s is this node; wol does not %s the machine it runs on\n" % (name, op))
+        return EXIT_USAGE
+    node = nodes[name]
+    if node["os"] != "windows":                   # nothing at all is sent, not even the question who is logged in
+        err.write("wol: %s of a %s node is not in this version of wol yet (it needs the administrator's password "
+                  "there); nothing was sent to %s\n" % (op, node["os"], name))
+        return EXIT_FAIL
+    if not node["accept"]:
+        err.write("wol: %s does not accept requests; nothing was sent\n" % name)
+        return EXIT_FAIL
+
+    # Who is logged in comes first, and without that answer nothing goes on: the check must not quietly drop out.
+    status, first, body, errtext = transport(node["ssh"], format_request("who"))
+    try:
+        if status != EXIT_OK:
+            raise ValueError("not ok")
+        users, unparsed = parse_who_answer(first, body)
+    except ValueError:
+        err.write("wol: could not find out who is logged in on %s: %s\nnothing was sent to %s it\n"
+                  % (name, _why_not(name, status, first, errtext), op))
+        return EXIT_FAIL
+    shown = ["%s (%s)" % (_clean(user), kind) for user, kind in users]
+    if unparsed:
+        shown.append("%d session(s) wol could not read" % unparsed)
+    out.write("logged in on %s: %s\n" % (name, ", ".join(shown)) if shown else "nobody is logged in on %s\n" % name)
+    try:
+        typed = ask("Type the name of the machine to %s (%s), or nothing to cancel: " % (op, name)).strip()
+    except EOFError:
+        typed = ""
+    if typed != name:
+        out.write("cancelled; nothing was sent\n")
+        return EXIT_OK
+    if shown and not _ask_yes(ask, "Someone is logged in on %s. Programs there are closed without asking and unsaved "
+                              "work is lost. %s it anyway?" % (name, op.capitalize())):
+        out.write("cancelled; nothing was sent\n")
+        return EXIT_OK
+
+    status, first, _, errtext = transport(node["ssh"], format_request(op))
+    if status != EXIT_OK or not first.startswith("OK "):
+        err.write("wol: %s\n" % _why_not(name, status, first, errtext))
+        err.write("     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
+                  if first.startswith("ERR power-unknown") or not first.startswith("ERR ") else
+                  "     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else "")
+        return EXIT_FAIL
+    out.write("%s: %s\n" % (name, _clean(first[3:])))
+    check = devs[name].get("check", "")
+    if not check:
+        out.write("(no check for %s; not waiting)\n" % name)
+        return EXIT_OK
+
+    def wait_until(up, what):
+        out.write("Waiting for %s to %s (up to %ds)" % (name, what, wait_seconds))
+        out.flush()
+        start = clock()
+        while clock() - start < wait_seconds:
+            if bool(check_fn(check)) == up:
+                out.write("\n")
+                return int(clock() - start)
+            out.write(".")
+            out.flush()
+            sleep_fn(WAIT_INTERVAL)
+        out.write("\n")
+        return None
+    took = wait_until(False, "go down")
+    if took is None:                              # never seen down: nothing is said about a restart either
+        err.write("wol: %s was still answering after %ds; whether it %s is not known.\n"
+                  % (name, wait_seconds, "went down" if op == "shutdown" else "restarted"))
+        return EXIT_TIMEOUT
+    out.write("%s is down (%ds).\n" % (name, took))
+    if op == "shutdown":
+        return EXIT_OK
+    took = wait_until(True, "come back")
+    if took is None:
+        err.write("wol: %s went down and did not come back within %ds.\n" % (name, wait_seconds))
+        return EXIT_TIMEOUT
+    out.write("%s is up again (%ds).\n" % (name, took))
+    if sync_fn is not None:                       # a node that was off catches up with the list
+        try:
+            _print_sync_problems(sync_fn(), err)
+        except (InventoryError, OSError, UnicodeDecodeError) as exc:
+            err.write("wol: sync after the restart of %s: %s\n" % (name, exc))
+    return EXIT_OK
+
+
 # Positional arguments each action takes: (fewest, most).
 _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0), "edit": (0, 0), "help": (0, 0),
-                "version": (0, 0), "add": (1, 1), "remove": (2, 2)}
+                "version": (0, 0), "add": (1, 1), "remove": (2, 2), "shutdown": (1, 1), "reboot": (1, 1)}
 
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
@@ -3598,7 +3737,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         report = sync_fn()
         _print_sync_problems(report, stderr)
         inv = load_inventory_file(inventory_path())
-        me = self_name() if action == "nodes" else None
+        me = self_name() if action == "nodes" or action in POWER_OPS else None
     except InventoryError as exc:
         stderr.write("wol: local inventory: %s\n" % exc)
         return EXIT_FAIL
@@ -3612,6 +3751,12 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     if action == "nodes":
         stdout.write(format_node_list(inv, report, me))
         return EXIT_OK
+    if action in POWER_OPS:
+        if me is None:                            # then "is it this node" cannot be answered
+            stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
+            return EXIT_FAIL
+        return power_command(action, name, inv, me, ask_fn, stdout, stderr, None, check_fn, sleep_fn, clock,
+                             wait_seconds, sync_fn)
 
     devs = live(inv, "dev")
     if action == "status" and name is None:       # every device; the exit code says only that the list was read

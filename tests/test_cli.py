@@ -280,12 +280,20 @@ class CommandWordsTest(_CliBase):
                          wake_fn=self.wake_fn, check_fn=self.check_fn)
                 self.assertFalse([e for e in self.events if e.startswith("wake:")], word)
 
-    def test_words_not_built_yet_are_usage_errors(self):
-        for word in ("add", "remove", "shutdown", "reboot"):
+    def test_add_and_remove_without_a_kind_are_usage_errors(self):
+        for word in ("add", "remove"):
             self.events.clear()
             status, _, err = self.run_cli(word, "pc")
             self.assertEqual(status, wol.EXIT_USAGE, word)
             self.assertEqual(self.events, [], word)
+
+    def test_shutdown_and_reboot_take_exactly_one_name_and_no_no_wait(self):
+        for argv in (["shutdown"], ["reboot"], ["shutdown", "pc", "mini"], ["-n", "shutdown", "pc"], ["reboot", "--no-wait", "pc"],
+                     ["shutdown", "-x"], ["reboot", "../pc"]):
+            self.events.clear()
+            status, _, err = self.run_cli(*argv)
+            self.assertEqual(status, wol.EXIT_USAGE, argv)
+            self.assertEqual(self.events, [], argv)                             # nothing was synced or sent
 
 PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMgaXMgbm90IGEgcmVhbCBrZXkgYXQgYWxs wol@mini"
 

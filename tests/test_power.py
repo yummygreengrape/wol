@@ -1,19 +1,31 @@
-"""QA-9: the requests who, shutdown and reboot on the node that receives them.
+"""QA-9 and QA-10 (without the password of a macOS node, which is not in this
+version).
+
+QA-9: the requests who, shutdown and reboot on the node that receives them.
 Every program serve starts is started by its absolute path with an
 environment made by serve (nothing from the session); who answers with names
 and kinds of session only; "nobody is logged in" is said only when the
 program said so in the known form; Windows shuts down or restarts without a
 password; a macOS or Linux node refuses shutdown and reboot in this version
-without running anything or reading its standard input."""
+without running anything or reading its standard input.
+
+QA-10: `wol shutdown|reboot <name>` on the node that asks. Only a machine
+that is both a node and a device, never this node; who is logged in is shown
+first and nothing goes on without that answer; the name has to be typed
+again; with someone logged in there is one more y/N (default no); a macOS or
+Linux node gets no request at all; then it waits until the machine is down
+(and, for reboot, up again)."""
 
 import io
 import os
+import shutil
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
 
-from helpers import NOW, sample_inventory, wol
+from helpers import NET_HOME, DEV_PC, NODE_LAPTOP, NODE_MINI, NODE_WIN, NOW, entry, inventory, wol
 
 # macOS `who` (LC_ALL=C): the console line is real output of this project's MacBook with the name replaced; the
 # other lines are made up from who(1) ("login name, tty name, date and time of login and remote hostname if not
@@ -271,6 +283,301 @@ class RunnersTest(unittest.TestCase):
             self.skipTest("no /usr/bin/who")
         users, unparsed = wol.who_here()
         self.assertTrue(all(kind in wol.WHO_KINDS for name, kind in users))
+
+
+def dev(n, check=True):
+    return dict(DEV_PC, mac="00:00:5e:00:53:%02x" % n, check="tcp:192.0.2.%d:22" % n if check else "")
+
+
+class CommandTest(unittest.TestCase):
+    """`wol shutdown|reboot <name>` through main(), with a stand-in for the wol-key connection."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.patches = [mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp}),
+                        mock.patch.object(wol, "ssh_transport", self.transport)]
+        for p in self.patches:
+            p.start()
+        with open(os.path.join(self.tmp, "node"), "w") as fh:
+            fh.write("laptop\n")
+        win = dict(NODE_WIN)
+        wol.save_inventory_file(wol.inventory_path(), wol.validate_inventory(inventory(
+            entry("net", "home", NET_HOME),
+            entry("dev", "pc", dev(0x10)), entry("node", "pc", win),                                    # Windows, node and device
+            entry("dev", "mini", dev(0x11)), entry("node", "mini", NODE_MINI),                          # macOS, node and device
+            entry("dev", "tux", dev(0x12)), entry("node", "tux", dict(NODE_MINI, ssh="user@192.0.2.6", os="linux")),
+            entry("dev", "laptop", dev(0x13)), entry("node", "laptop", NODE_LAPTOP),                    # this node
+            entry("dev", "nas", dev(0x14)),                                                             # only a device
+            entry("node", "relay", dict(win, ssh="User@192.0.2.20")),                                   # only a node
+            entry("dev", "quiet", dev(0x15, check=False)), entry("node", "quiet", dict(win, ssh="User@192.0.2.21")),
+            entry("dev", "deaf", dev(0x16)), entry("node", "deaf", dict(win, ssh="User@192.0.2.22", accept=False))), NOW))
+        self.sent, self.prompts, self.events = [], [], []
+        self.who = (0, "OK who users 0 unparsed 0", b"", "")
+        self.answer = None                        # what the node says to shutdown / reboot (default: OK)
+        self.states = []                          # what the check says, call by call; the last one repeats
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.tmp)
+
+    def transport(self, dest, request, stdin_bytes=b"", **kw):
+        self.sent.append((dest, request, stdin_bytes))
+        self.events.append(request)
+        if request == "wol/1 who":
+            return self.who
+        return self.answer or (0, "OK %s in 5 seconds" % request.split()[1], b"", "")
+
+    def check_fn(self, check):
+        self.events.append("check")
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def sync_fn(self):
+        self.events.append("sync")
+        return []
+
+    def run_cli(self, argv, answers=(), wait_seconds=30):
+        answers = list(answers)
+        out, err = io.StringIO(), io.StringIO()
+        t = {"now": 0.0}
+
+        def ask(prompt):
+            self.prompts.append(prompt)
+            self.events.append("ask")
+            if not answers:
+                raise EOFError
+            return answers.pop(0)
+        status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=ask, check_fn=self.check_fn,
+                          sleep_fn=lambda s: t.__setitem__("now", t["now"] + s), clock=lambda: t["now"],
+                          wait_seconds=wait_seconds, wake_fn=lambda *a: self.fail("woke something"))
+        self.left = answers
+        return status, out.getvalue(), err.getvalue()
+
+    def requests(self):
+        return [request for dest, request, body in self.sent]
+
+    def test_only_a_machine_that_is_both_a_node_and_a_device_and_never_this_node(self):
+        for name, why in (("nas", "only a device"), ("relay", "only a node"), ("ghost", "not in the inventory"),
+                          ("laptop", "is this node")):
+            for op in ("shutdown", "reboot"):
+                status, out, err = self.run_cli([op, name], [name, "y"])
+                self.assertEqual(status, wol.EXIT_USAGE, name)
+                self.assertIn(why, err)
+        self.assertEqual((self.sent, self.prompts), ([], []))                   # nothing was sent, nothing was asked
+
+    def test_a_macos_or_linux_node_gets_no_request_at_all_in_this_version(self):
+        for name, os_name in (("mini", "macos"), ("tux", "linux")):
+            for op in ("shutdown", "reboot"):
+                status, out, err = self.run_cli([op, name], [name, "y"])
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertIn("%s of a %s node is not in this version of wol yet" % (op, os_name), err)
+                self.assertIn("nothing was sent", err)
+        self.assertEqual((self.sent, self.prompts), ([], []))                   # not even the question who is logged in
+
+    def test_a_node_that_accepts_no_requests_is_not_asked(self):
+        status, out, err = self.run_cli(["shutdown", "deaf"], ["deaf"])
+        self.assertEqual((status, self.sent), (wol.EXIT_FAIL, []))
+        self.assertIn("does not accept requests", err)
+
+    def test_shutdown_with_nobody_logged_in(self):
+        self.states = [True, True, False]
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertEqual((status, err, self.left), (wol.EXIT_OK, "", []))
+        self.assertEqual(self.sent, [("User@192.0.2.10", "wol/1 who", b""), ("User@192.0.2.10", "wol/1 shutdown", b"")])
+        self.assertEqual(self.events[:4], ["sync", "wol/1 who", "ask", "wol/1 shutdown"])     # who, then the question, then the request
+        self.assertLess(out.index("nobody is logged in on pc"), out.index("pc: shutdown in 5 seconds"))
+        self.assertEqual(len(self.prompts), 1)                                  # nobody there: no second question
+        self.assertIn("Type the name of the machine to shutdown (pc)", self.prompts[0])
+        self.assertIn("pc is down (6s).", out)                                  # two checks still up, 3 s apart
+        self.assertNotIn("up again", out)
+        self.assertEqual(self.events.count("sync"), 1)
+
+    def test_reboot_waits_until_it_is_down_and_up_again_then_syncs(self):
+        self.states = [True, False, False, False, True]
+        status, out, err = self.run_cli(["reboot", "pc"], ["pc"])
+        self.assertEqual((status, err), (wol.EXIT_OK, ""))
+        self.assertEqual(self.requests(), ["wol/1 who", "wol/1 reboot"])
+        self.assertLess(out.index("pc is down (3s)."), out.index("pc is up again (6s)."))
+        self.assertEqual(self.events[-1], "sync")                               # the node that was off catches up
+        self.assertEqual(self.events.count("sync"), 2)
+
+    def test_the_name_has_to_be_typed_again(self):
+        for typed in ([], [""], ["y"], ["yes"], ["PC"], ["pc2"], ["mini"], ["  "]):
+            self.sent.clear()
+            status, out, err = self.run_cli(["shutdown", "pc"], typed + ["y"] if typed else [])
+            self.assertEqual(status, wol.EXIT_OK, typed)                        # cancelled is not an error
+            self.assertIn("cancelled; nothing was sent", out)
+            self.assertEqual(self.requests(), ["wol/1 who"], typed)             # only the question was sent
+        self.states = [False]
+        status, out, err = self.run_cli(["shutdown", "pc"], [" pc "])           # blanks around it are not part of a name
+        self.assertIn("wol/1 shutdown", self.requests())
+
+    def test_someone_logged_in_means_one_more_question_with_no_as_the_default(self):
+        self.who = (0, "OK who users 2 unparsed 0", b"user alice console\nuser bob remote\n", "")
+        self.states = [False]
+        for answers, goes_on in ((["pc"], False), (["pc", ""], False), (["pc", "n"], False), (["pc", "pc"], False),
+                                 (["pc", "y"], True), (["pc", "YES"], True)):
+            self.sent.clear()
+            self.prompts.clear()
+            status, out, err = self.run_cli(["reboot", "pc"], answers, wait_seconds=3)
+            self.assertIn("logged in on pc: alice (console), bob (remote)", out)
+            self.assertEqual("wol/1 reboot" in self.requests(), goes_on, answers)
+            self.assertEqual(len(self.prompts), 2)
+            self.assertIn("unsaved work is lost", self.prompts[1])              # what going on means for whoever is there
+            self.assertIn("[y/N]", self.prompts[1])
+            if not goes_on:
+                self.assertEqual(status, wol.EXIT_OK)
+                self.assertIn("cancelled; nothing was sent", out)
+
+    def test_sessions_that_could_not_be_read_count_as_someone_being_there(self):
+        self.who = (0, "OK who users 0 unparsed 2", b"", "")
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertIn("logged in on pc: 2 session(s) wol could not read", out)
+        self.assertEqual((len(self.prompts), self.requests()), (2, ["wol/1 who"]))
+
+    def test_without_an_answer_to_who_nothing_goes_on(self):
+        old = "ERR bad-request not a wol request"
+        for who, text, exit_of_ssh in (((2, old, b"", ""), "older version", None),
+                                       ((3, "ERR query-failed quser listed nothing and did not say that nobody is logged in (exit 0)", b"", ""),
+                                        "pc refused: query-failed", None),
+                                       ((255, "", b"", "ssh: connect to host 192.0.2.10 port 22: Operation timed out"), "cannot be reached", 255),
+                                       ((0, "OK inventory", b"{}", ""), "not an answer to this request", None),
+                                       ((0, "OK who users 1 unparsed 0", b"", ""), "not an answer to this request", None),
+                                       ((0, "OK who users 0 unparsed 0", b"user alice console\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0", b"user alice console extra\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0", b"user alice root\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0", b"user ali\x1b[31mce console\n", ""), "not an answer", None),
+                                       ((0, "OK who users 0 unparsed 0 ", b"", ""), "not an answer", None),
+                                       ((0, "OK who users 0 unparsed x", b"", ""), "not an answer", None),
+                                       ((3, "OK who users 0 unparsed 0", b"", ""), "cannot be reached", 3)):
+            self.sent.clear()
+            self.prompts.clear()
+            self.who = who
+            status, out, err = self.run_cli(["shutdown", "pc"], ["pc", "y"])
+            self.assertEqual(status, wol.EXIT_FAIL, who)
+            self.assertEqual((self.requests(), self.prompts), (["wol/1 who"], []), who)     # no question, no second request
+            self.assertIn("could not find out who is logged in on pc", err)
+            self.assertIn(text, err)
+            self.assertIn("nothing was sent to shutdown it", err)
+            self.assertNotIn("nobody is logged in", out)
+            self.assertEqual("older version" in err, who[1] == old)
+
+    def test_what_the_node_answers_is_cleaned_before_it_is_shown(self):
+        self.who = (3, "ERR query-failed \x1b[2Jboo\x07", b"", "")
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertNotIn("\x1b", out + err)
+        self.assertNotIn("\x07", out + err)
+        self.who = (255, "", b"", "warning\n\x1b]0;title\x07 Permission denied (publickey).")
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertNotIn("\x1b", out + err)
+        self.assertIn("Permission denied", err)
+        self.who = (0, "OK who users 0 unparsed 0", b"", "")
+        self.answer = (0, "OK shutdown \x1b[31min 5 seconds", b"", "")
+        self.states = [False]
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertNotIn("\x1b", out + err)
+
+    def test_a_node_that_did_not_do_it_or_does_not_know(self):
+        for answer, text, unknown in (((3, "ERR power-failed shutdown.exe exited 1190; nothing was scheduled", b"", ""), "pc refused: power-failed", False),
+                                      ((3, "ERR power-unknown shutdown.exe had not ended after 10s; whether the shutdown is going to happen is not known", b"", ""),
+                                       "power-unknown", True),
+                                      ((255, "", b"", "Connection to 192.0.2.10 closed by remote host."), "cannot be reached", True),
+                                      ((0, "", b"", ""), "not an answer to this request", True),
+                                      ((2, "ERR bad-request not a wol request", b"", ""), "older version", False)):
+            self.answer, self.states = answer, [True]
+            self.events.clear()
+            status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+            self.assertEqual(status, wol.EXIT_FAIL, answer)
+            self.assertIn(text, err)
+            self.assertEqual("it is not known whether pc is going down" in err, unknown, answer)
+            self.assertNotIn("check", self.events)                              # no waiting for something that was not started
+            self.assertNotIn("is down", out)
+
+    def test_a_machine_without_a_check_is_asked_and_not_waited_for(self):
+        self.states = [True]
+        status, out, err = self.run_cli(["reboot", "quiet"], ["quiet"])
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(self.requests(), ["wol/1 who", "wol/1 reboot"])
+        self.assertIn("quiet: reboot in 5 seconds", out)
+        self.assertIn("(no check for quiet; not waiting)", out)
+        self.assertNotIn("check", self.events)
+
+    def test_a_machine_that_never_goes_down_or_never_comes_back(self):
+        self.states = [True]                                                    # still answering after the whole wait
+        for op, word in (("shutdown", "went down"), ("reboot", "restarted")):
+            status, out, err = self.run_cli([op, "pc"], ["pc"], wait_seconds=9)
+            self.assertEqual(status, wol.EXIT_TIMEOUT)
+            self.assertIn("pc was still answering after 9s; whether it %s is not known" % word, err)
+            self.assertNotIn("is down", out)
+            self.assertNotIn("up again", out + err)                             # never seen down: no word about a restart
+        self.states = [False]                                                   # down, and stays down
+        self.events.clear()
+        status, out, err = self.run_cli(["reboot", "pc"], ["pc"], wait_seconds=9)
+        self.assertEqual(status, wol.EXIT_TIMEOUT)
+        self.assertIn("pc is down (0s).", out)
+        self.assertIn("pc went down and did not come back within 9s", err)
+        self.assertEqual(self.events.count("sync"), 1)                          # no sync with a node that is not there
+
+    def test_this_node_without_a_name_does_not_ask_anyone(self):
+        os.remove(os.path.join(self.tmp, "node"))
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertEqual((status, self.sent), (wol.EXIT_FAIL, []))
+        self.assertIn("this node has no name yet", err)
+
+    def test_the_request_goes_out_with_the_wol_key_and_nothing_on_standard_input(self):
+        for p in reversed(self.patches[1:]):                                    # the real ssh_transport, a stand-in for ssh
+            p.stop()
+        self.patches = self.patches[:1]
+        with open(wol.key_path(), "w") as fh:
+            fh.write("stand-in\n")
+        ran = []
+
+        class Proc:
+            returncode, stderr = 0, b""
+
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        def run_captured(argv, data=None, timeout=None, platform=None):
+            ran.append((argv, data))
+            return Proc(b"OK who users 0 unparsed 0\n" if argv[-1] == "wol/1 who" else b"OK shutdown in 5 seconds\n")
+        self.states = [False]
+        with mock.patch.object(wol, "run_captured", run_captured):
+            status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertEqual([argv[-1] for argv, data in ran], ["wol/1 who", "wol/1 shutdown"])
+        for argv, data in ran:
+            self.assertEqual(argv[argv.index("-i") + 1], wol.key_path())        # the wol key and only it
+            self.assertIn("IdentitiesOnly=yes", argv)
+            self.assertIn("BatchMode=yes", argv)
+            self.assertEqual(argv[-3:-1], ["--", "User@192.0.2.10"])
+            self.assertEqual(data, b"")                                         # no body: Windows takes no password
+
+
+class WhoAnswerTest(unittest.TestCase):
+    def test_exactly_the_form(self):
+        self.assertEqual(wol.parse_who_answer("OK who users 0 unparsed 0", b""), ([], 0))
+        self.assertEqual(wol.parse_who_answer("OK who users 2 unparsed 1", b"user a console\nuser b.c-d other\n"),
+                         ([("a", "console"), ("b.c-d", "other")], 1))
+        for first, body in (("OK who", b""), ("OK who users 0 unparsed", b""), ("ERR who users 0 unparsed 0", b""),
+                            ("OK who users 1 unparsed 0", b"user a console"[:-1] + b"\n"), ("OK who users 1 unparsed 0", b"user a console\n\n"),
+                            ("OK who users 1 unparsed 0", b" user a console\n"), ("OK who users 1 unparsed 0", b"user a console\r\n"),
+                            ("OK who users 1 unparsed 0", b"user  console\n"), ("OK who users 1 unparsed 0", b"user a\tb console\n"),
+                            ("OK who users 1 unparsed 0", b"user " + b"n" * 65 + b" console\n"),
+                            ("OK who users 1 unparsed 0", b"user \xff\xfe console\n"), ("OK who users 100000 unparsed 0", b"")):
+            with self.assertRaises(ValueError, msg=(first, body)):
+                wol.parse_who_answer(first, body)
+
+    def test_what_serve_writes_is_what_the_asking_side_reads(self):
+        for os_name, answer in (("macos", (0, WHO_MAC.encode(), b"")), ("windows", (0, QUSER_USERS.encode(), b"")),
+                                ("windows", QUSER_NOBODY), ("linux", (0, WHO_LINUX.encode(), b""))):
+            out = io.BytesIO()
+            with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
+                wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 who"}, None, out, "x", now=NOW, os_name=os_name,
+                          query=lambda argv, env: answer)
+            first, _, body = out.getvalue().partition(b"\n")
+            users, unparsed = wol.parse_who_answer(first.decode(), body)
+            self.assertEqual(len(users), int(first.split()[3]))
 
 
 if __name__ == "__main__":

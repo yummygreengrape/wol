@@ -50,6 +50,8 @@ wol edit              edit networks, devices and nodes as a table
 wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port
 wol add device        add a device: asks for its name, MAC, router and what to check to see that it is up
 wol remove router|node|device <name>
+wol shutdown <name>   turn off a machine that is both a node and a device (Windows nodes in this version)
+wol reboot <name>     restart it and wait until it is back
 wol help
 ```
 
@@ -57,6 +59,13 @@ wol help
 `[brackets]` on an empty answer. `add router` offers what it can read from the network this node is on now (default
 route, that interface's broadcast address, the gateway's ARP entry). `wol remove` shows the entry and asks `y/N`
 (default no); a router that still has devices or nodes is not removed, and a node is never removed from itself.
+
+`wol shutdown` and `wol reboot` first ask the machine who is logged in there and show it; without that answer
+nothing goes on. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
+there is one more `y/N`, default no: Windows closes programs without asking after the 5 seconds it waits, so
+unsaved work is lost. The request goes to the machine itself with the wol key. Afterwards wol waits until the
+machine's check stops answering (and, for `reboot`, answers again; up to 3 minutes each). It never does this to the
+node it runs on, and a macOS or Linux node gets no request at all in this version.
 
 Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`, `--version`). The flag forms of
 version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
