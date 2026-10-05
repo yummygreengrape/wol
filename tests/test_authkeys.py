@@ -105,6 +105,16 @@ class AppendTest(_Base):
             self.assertIn("already", out)
             self.assertEqual(self.read(), old, existing)                        # sshd reads it as the same line: nothing added
 
+    def test_a_plain_login_line_of_the_same_key_is_pointed_out(self):
+        plain = KEY_A.replace("wol@mini", "full-login")
+        self.write((plain + "\n" + LOGIN + "\n").encode())
+        status, out = self.apply("add", KEY_A)
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("WARNING", out)
+        self.assertIn("full login", out)
+        self.write(("# " + plain + "\n" + LOGIN + "\n").encode())              # only in a comment: no warning
+        self.assertNotIn("WARNING", self.apply("add", KEY_A)[1])
+
     def test_the_same_key_under_another_command_is_not_added_twice(self):
         other = wol.authorized_key_line(KEY_A, "/opt/old/python3", BODY, "macos")
         self.write((other + "\n").encode())
@@ -261,7 +271,8 @@ class ConfirmTest(_Base):
         def sleep(seconds):
             t["now"] += seconds
             t["polls"] += 1
-            if confirm_after is not None and t["polls"] == confirm_after:
+            if confirm_after is not None and t["polls"] == confirm_after:      # a new login asks, a later one confirms
+                t["check"] = wol.change_replaced(TOKEN, self.pending)
                 t["confirm"].append(wol.confirm_change(TOKEN, self.pending))
         status, out = self.apply(action, key, TOKEN, wait_seconds=wait_seconds, clock=lambda: t["now"], sleep=sleep)
         return status, out, t
@@ -270,7 +281,7 @@ class ConfirmTest(_Base):
         self.write((LOGIN + "\n").encode())
         status, out, t = self.run_waiting("add", KEY_A, confirm_after=3)
         self.assertEqual(status, wol.EXIT_OK, out)
-        self.assertEqual(t["confirm"], [True])
+        self.assertEqual((t["check"], t["confirm"]), (True, [True]))
         self.assertIn(line_for(KEY_A).encode(), self.read())
         self.assertIn("confirmed", out)
         self.assertEqual(os.listdir(self.pending), [])                          # both markers are gone
@@ -304,32 +315,99 @@ class ConfirmTest(_Base):
     def test_a_confirmation_before_the_file_was_replaced_does_not_count(self):
         self.write((LOGIN + "\n").encode())
         os.makedirs(self.pending)
-        self.assertFalse(wol.confirm_change(TOKEN, self.pending))               # nothing waits for it yet: "not yet"
-        self.assertEqual(os.listdir(self.pending), [])                          # and it leaves nothing behind
+        self.assertFalse(wol.change_replaced(TOKEN, self.pending))              # nothing waits for it yet
+        self.assertFalse(wol.confirm_change(TOKEN, self.pending))
+        self.assertEqual(os.listdir(self.pending), [])                          # and neither leaves anything behind
         answers = []
 
         def replace(tmp, path):          # called just before the file is replaced, and again when it is put back
-            answers.append(wol.confirm_change(TOKEN, self.pending))
+            answers.append((wol.change_replaced(TOKEN, self.pending), wol.confirm_change(TOKEN, self.pending)))
             os.replace(tmp, path)
         t = {"now": 0.0}
         status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"],
                                  sleep=lambda s: t.__setitem__("now", t["now"] + s), replace=replace)
-        self.assertEqual(answers, [False, False])        # too early, and too late (the wait had given up): both "not yet"
+        self.assertEqual(answers, [(False, False), (False, False)])   # too early, and too late (the wait had given up)
         self.assertEqual(status, wol.EXIT_FAIL)                                 # so it was not kept
         self.assertEqual(self.read(), (LOGIN + "\n").encode())
         self.assertEqual(os.listdir(self.pending), [])
+
+    def test_one_confirm_right_after_the_replacement_is_not_enough(self):
+        # A login that authenticated against the OLD file may run its command after the file was replaced.
+        # Its confirm must not count: the node that asked has to hear "replaced" first and then log in again.
+        self.write((LOGIN + "\n").encode())
+        t = {"now": 0.0, "answers": []}
+
+        def sleep(seconds):
+            t["now"] += seconds
+            t["answers"].append(wol.confirm_change(TOKEN, self.pending))        # every poll: a confirm, never a check
+        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=2, clock=lambda: t["now"], sleep=sleep)
+        self.assertTrue(t["answers"])
+        self.assertEqual(set(t["answers"]), {False})
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(self.read(), (LOGIN + "\n").encode())
+
+    def test_the_check_step_alone_does_not_keep_the_change(self):
+        self.write((LOGIN + "\n").encode())
+        t = {"now": 0.0, "answers": []}
+
+        def sleep(seconds):
+            t["now"] += seconds
+            t["answers"].append(wol.change_replaced(TOKEN, self.pending))
+        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=2, clock=lambda: t["now"], sleep=sleep)
+        self.assertEqual(set(t["answers"]), {True})                             # asked again: still "replaced"
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(self.read(), (LOGIN + "\n").encode())
+        self.assertEqual(os.listdir(self.pending), [])
+        self.assertFalse(wol.change_replaced(TOKEN, self.pending))              # after giving up: "not yet" again
+        self.assertFalse(wol.confirm_change(TOKEN, self.pending))
+
+    def test_a_confirm_that_comes_while_the_change_is_being_undone_is_not_told_confirmed(self):
+        self.write((LOGIN + "\n").encode())
+        t = {"now": 0.0, "late": []}
+
+        def sleep(seconds):
+            t["now"] += seconds
+            wol.change_replaced(TOKEN, self.pending)                            # the first step was done ...
+
+        def replace(tmp, path):
+            if t["now"] > 0:                                                    # ... and the confirm arrives during the put-back
+                t["late"].append(wol.confirm_change(TOKEN, self.pending))
+            os.replace(tmp, path)
+        status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"], sleep=sleep, replace=replace)
+        self.assertEqual(t["late"], [False])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(self.read(), (LOGIN + "\n").encode())
 
     def test_a_confirmation_that_wins_the_race_at_the_limit_is_kept(self):
         self.write((LOGIN + "\n").encode())
         t = {"now": 0.0}
 
-        def sleep(seconds):                              # the confirm lands in the last poll interval
+        def sleep(seconds):                              # the two steps land in the last poll interval
             t["now"] += seconds
             if t["now"] >= 1:
+                self.assertTrue(wol.change_replaced(TOKEN, self.pending))
                 self.assertTrue(wol.confirm_change(TOKEN, self.pending))
         status, out = self.apply("add", KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"], sleep=sleep)
         self.assertEqual(status, wol.EXIT_OK, out)       # whoever was told "confirmed" was told the truth
         self.assertIn(line_for(KEY_A).encode(), self.read())
+
+    def test_someone_elses_edit_during_the_wait_survives_the_put_back(self):
+        old = (LOGIN + "\n").encode()
+        added_by_hand = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFkZGVkIGJ5IGhhbmQgZHVyaW5nIHRoZSB3YWl0ISE someone@else\n"
+        for action, start in (("add", old), ("remove", old + line_for(KEY_A).encode() + b"\n")):
+            self.write(start)
+            t = {"now": 0.0}
+
+            def sleep(seconds):
+                if t["now"] == 0.0:
+                    with open(self.path, "ab") as fh:                           # e.g. the user in another terminal
+                        fh.write(added_by_hand)
+                t["now"] += seconds
+            status, out = self.apply(action, KEY_A, TOKEN, wait_seconds=1, clock=lambda: t["now"], sleep=sleep)
+            self.assertEqual(status, wol.EXIT_FAIL, action)
+            self.assertIn(added_by_hand, self.read(), action)                   # their line is still there
+            self.assertEqual(self.read().count(line_for(KEY_A).encode()), 0 if action == "add" else 1, action)
+            self.assertTrue(self.read().startswith(old), action)
 
     def test_a_put_back_that_fails_is_said_plainly(self):
         self.write((LOGIN + "\n").encode())
@@ -375,7 +453,7 @@ class ConfirmTest(_Base):
     def test_markers_left_from_before_refuse_the_change(self):
         self.write((LOGIN + "\n").encode())
         os.makedirs(self.pending)
-        for kind in ("replaced", "confirmed", "expired"):
+        for kind in ("replaced", "seen", "confirmed", "expired"):
             marker = os.path.join(self.pending, "%s-%s" % (kind, TOKEN))
             open(marker, "w").close()
             with self.assertRaises(wol.LocalConfigError):
@@ -465,10 +543,18 @@ class CommandTest(_Base):
         self.assertEqual(self.read(), (LOGIN + "\n").encode())
 
     def test_confirm_step(self):
-        status, out, _ = self.run_cli(["confirm", TOKEN])
-        self.assertEqual((status, out), (wol.EXIT_TIMEOUT, "not yet\n"))
+        for argv in (["confirm", TOKEN], ["confirm", "--check", TOKEN]):
+            status, out, _ = self.run_cli(argv)
+            self.assertEqual((status, out), (wol.EXIT_TIMEOUT, "not yet\n"), argv)
         os.makedirs(self.pending)
         open(os.path.join(self.pending, "replaced-" + TOKEN), "w").close()
+        status, out, _ = self.run_cli(["confirm", TOKEN])                       # without the check step first: not yet
+        self.assertEqual((status, out), (wol.EXIT_TIMEOUT, "not yet\n"))
+        self.assertEqual(os.listdir(self.pending), ["replaced-" + TOKEN])
+        for _ in range(2):                                                      # asking twice is fine
+            status, out, _ = self.run_cli(["confirm", "--check", TOKEN])
+            self.assertEqual((status, out), (wol.EXIT_OK, "replaced\n"))
+        self.assertEqual(os.listdir(self.pending), ["seen-" + TOKEN])
         status, out, _ = self.run_cli(["confirm", TOKEN])
         self.assertEqual((status, out), (wol.EXIT_OK, "confirmed\n"))
         self.assertEqual(os.listdir(self.pending), ["confirmed-" + TOKEN])     # renamed: a second confirm finds nothing
@@ -490,7 +576,9 @@ class CommandTest(_Base):
                             (["authorize", "--apply", "--wait", "short"], KEY_A), (["authorize", "--print", "--wait", TOKEN], KEY_A),
                             (["authorize", "--apply"], ""), (["authorize", "--apply"], "not a key"),
                             (["authorize", "--candidates"], ""), (["authorize", "--candidates", "a;b"], ""),
-                            (["confirm"], ""), (["confirm", "short"], ""), (["confirm", TOKEN, "x"], "")):
+                            (["confirm"], ""), (["confirm", "short"], ""), (["confirm", TOKEN, "x"], ""),
+                            (["confirm", "--check"], ""), (["confirm", "--check", "../x"], ""),
+                            (["confirm", "--check", TOKEN, "x"], "")):
             status, _, err = self.run_cli(argv, stdin.encode())
             self.assertEqual(status, wol.EXIT_USAGE, (argv, err))
             self.assertEqual(self.read(), (LOGIN + "\n").encode(), argv)
@@ -507,8 +595,8 @@ class CommandTest(_Base):
         worker.start()
         answers, deadline = [], time.time() + 8
         while time.time() < deadline:
-            answers.append(wol.confirm_change(TOKEN, self.pending))
-            if answers[-1]:
+            if wol.change_replaced(TOKEN, self.pending):
+                answers.append(wol.confirm_change(TOKEN, self.pending))
                 break
             time.sleep(0.05)
         worker.join(10)
@@ -591,6 +679,40 @@ class WindowsBranchTest(_Base):
             self.replace(lambda p: "O:BAG:DUD:P", left_under_the_backup_name)
         self.assertEqual(self.read(), b"old\n")                                            # moved back under its name
         self.assertEqual(sorted(n for n in os.listdir(self.ssh) if "old" in n), [])
+
+    def test_a_descriptor_that_cannot_be_read_afterwards_puts_the_old_file_back(self):
+        calls = []
+
+        def security(path):
+            calls.append(path)
+            if len(calls) == 3:
+                raise OSError("cannot read the owner and ACL (error 5)")
+            return "O:BAG:DUD:P(A;;FA;;;SY)"
+        with self.assertRaises(wol.LocalConfigError) as caught:
+            self.replace(security, self.fake_replace([]))
+        self.assertIn("put back", str(caught.exception))
+        self.assertEqual(self.read(), b"old\n")
+        self.assertEqual(sorted(n for n in os.listdir(self.ssh) if n != ".wol-authkeys-tmp"), ["authorized_keys"])
+
+    def test_a_file_left_under_the_backup_name_that_cannot_be_moved_back_is_named(self):
+        def left_under_the_backup_name(path, tmp, old_name):                    # error 1177
+            os.rename(path, old_name)
+            return 0, 1177
+        with mock.patch.object(wol.os, "rename", side_effect=[None, PermissionError("in use")]):
+            pass
+        real_rename = os.rename
+        seen = []
+
+        def rename(a, b):
+            seen.append((a, b))
+            if len(seen) == 2:                                                  # the move back
+                raise PermissionError("in use")
+            return real_rename(a, b)
+        with mock.patch.object(wol.os, "rename", rename):
+            with self.assertRaises(OSError) as caught:
+                self.replace(lambda p: "O:BAG:DUD:P", left_under_the_backup_name)
+        self.assertIn(".wol-authkeys-old-", str(caught.exception))              # says where the file is now
+        self.assertIn("by hand", str(caught.exception))
 
     def test_a_changed_owner_or_acl_afterwards_puts_the_old_file_back(self):
         answers = iter(["O:BAG:DUD:P(A;;FA;;;SY)", "O:BAG:DUD:AI", "O:BAG:DUD:AI(A;ID;FA;;;AU)"])   # path, tmp, path after
@@ -757,13 +879,14 @@ class RealWindowsAclTest(unittest.TestCase):
         tmp = os.path.join(self.tmp, ".wol-authkeys-tmp")
         with open(tmp, "wb") as fh:
             fh.write(b"new\r\n")
+        real_before = wol._win_security(self.path)
         calls = []
 
         def security(path):
             calls.append(path)
-            if len(calls) <= 2:                  # the two looks beforehand (the file, the temporary file) are told "same",
-                return "O:same-owner-and-group"  # so the replacement really happens
-            return wol._win_security(path)       # afterwards the real API decides: the owner did change
+            if len(calls) == 2:                  # only the look at the temporary file is told "like the file",
+                return real_before               # so the owner check lets the replacement happen;
+            return wol._win_security(path)       # before and after are the real descriptors: the real comparison decides
         with self.assertRaises(wol.LocalConfigError) as caught:
             wol._replace_keeping_acl(tmp, self.path, security=security)
         self.assertEqual(len(calls), 3)

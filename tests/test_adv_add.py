@@ -180,6 +180,8 @@ class HostileNodeAnswersTest(_NodeBase):
                               sync_fn=lambda: [], sleep=lambda s: None, source=self.source)
         self.assertEqual(setup.add_node(), wol.EXIT_FAIL)
         self.assertNotIn("nas;id", " ".join(" ".join(c["argv"]) for c in self.fleet.calls))
+        self.assertNotIn("nas;id", out.getvalue() + err.getvalue())            # nor shown
+        self.assertIn("odd 'node' in the node's answer", err.getvalue())
         self.assertEqual(self.fleet.words("name"), [])
 
     def test_terminal_control_characters_from_a_node_are_not_printed(self):

@@ -400,6 +400,22 @@ class AddDeviceTest(_Base):
         self.assertEqual(self.node_calls, ["nas"])
         self.assertIn("nas", wol.live(self.inv(), "dev"))                     # the device was saved before the node steps
 
+    def test_yes_reaches_the_real_node_steps_with_the_same_name(self):
+        seen = []
+        answers = ["nas", "00:00:5e:00:53:20", "", "", "y"]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wol.NodeSetup, "add_node", lambda setup, name=None: seen.append((setup.me, name)) or wol.EXIT_OK):
+            status = wol.main(["add", "device"], stdout=out, stderr=err, ask_fn=lambda p: answers.pop(0),
+                              detect_fn=dict, sync_fn=lambda: [])
+        self.assertEqual((status, seen), (wol.EXIT_OK, [("laptop", "nas")]))    # not None: the name is not asked again
+
+    def test_add_node_reaches_the_real_node_steps(self):
+        seen = []
+        with mock.patch.object(wol.NodeSetup, "add_node", lambda setup, name=None: seen.append((setup.me, name)) or wol.EXIT_OK):
+            status = wol.main(["add", "node"], stdout=io.StringIO(), stderr=io.StringIO(), ask_fn=lambda p: self.fail("asked"),
+                              sync_fn=lambda: self.events.append("sync") or [])
+        self.assertEqual((status, seen, self.events), (wol.EXIT_OK, [("laptop", None)], ["sync"]))
+
     def test_a_device_that_is_already_a_node_is_not_asked(self):
         status, _, err, prompts = self.run_cli(["add", "device"], ["mini", "00:00:5e:00:53:21", "", ""])
         self.assertEqual(status, wol.EXIT_OK, err)

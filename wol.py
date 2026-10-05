@@ -1611,14 +1611,17 @@ def serve_inventory_path():
 # to invent), and one whose owner is not the owner this account's new files
 # get is left alone.
 #
-# Asked from another node, the step keeps its connection open and waits: it
-# makes the marker "replaced-<token>", and `setup confirm <token>`, run over
-# a NEW login, renames that to "confirmed-<token>". No confirmation within
-# the limit (or SIGTERM/SIGHUP while waiting) puts the old content back, so
-# a change that locked the key login out does not stay. A confirmation only
-# counts after the file was replaced (before that there is no marker to
-# rename) and before the wait gave up (giving up renames the marker to
-# "expired-<token>" first, so a late confirm is told "not yet").
+# Asked from another node, the step keeps its connection open and waits. sshd
+# reads authorized_keys when a connection authenticates, so what has to be
+# shown is a login that was let in by the file as it is AFTER the change. Two
+# steps, each over a new login, do that: `setup confirm --check <token>`
+# answers "replaced" once the file is replaced (marker replaced -> seen), and
+# only a login opened after that answer runs `setup confirm <token>` (seen ->
+# confirmed). A confirm without the first step, or before the replacement, is
+# "not yet". No confirmation within the limit (or SIGTERM/SIGHUP while
+# waiting) undoes the change, and from then on both steps answer "not yet"
+# (the marker is renamed to "expired" first; every step is one rename, so
+# either the confirm or the giving-up wins, never both).
 # ---------------------------------------------------------------------------
 
 SAFE_PUBKEY_RE = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) "
@@ -1627,7 +1630,7 @@ SERVE_LINE_RE = re.compile(r'restrict,command="([^"]* -I [^"]* serve)"[ \t]+(\S+
 TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 AUTHKEYS_MAX_BYTES = 1024 * 1024
 CONFIRM_POLL = 0.2
-MARKER_KINDS = ("replaced", "confirmed", "expired")
+MARKER_KINDS = ("replaced", "seen", "confirmed", "expired")
 
 
 def check_safe_pubkey(text):
@@ -1829,11 +1832,20 @@ def _replace_keeping_acl(tmp, path, security=None, replace_file=None, copy_group
     ok, error = replace_file(path, tmp, old_name)
     if not ok:
         if not os.path.exists(path) and os.path.exists(old_name):
-            os.rename(old_name, path)             # error 1177: the replaced file was left under the backup name
+            try:
+                os.rename(old_name, path)         # error 1177: the replaced file was left under the backup name
+            except OSError as exc:
+                raise OSError("ReplaceFileW failed (error %d) and left the file as %s; moving it back failed (%s). "
+                              "Rename it to %s by hand" % (error, old_name, exc, path))
         raise OSError("ReplaceFileW failed (error %d); %s is as it was" % (error, path))
-    if _sddl_key(security(path)) != _sddl_key(before):
+    try:
+        same = _sddl_key(security(path)) == _sddl_key(before)
+    except OSError:
+        same = False                              # cannot tell: treat it as changed
+    if not same:
         os.replace(old_name, path)                # a moved file keeps its own owner and ACL
-        raise LocalConfigError("owner or ACL of %s changed with the replacement; the old file was put back" % path)
+        raise LocalConfigError("owner, group or ACL of %s changed with the replacement (or could not be read); the old "
+                               "file was put back" % path)
     with contextlib.suppress(OSError):            # the change is in place and checked; a left-over copy of the old
         os.unlink(old_name)                       # file (same ACL as the file had) is not a reason to fail
 
@@ -1912,17 +1924,60 @@ def _marker(pending_dir, kind, token):
     return os.path.join(pending_dir, "%s-%s" % (kind, token))
 
 
-def confirm_change(token, pending_dir=None):
-    """`setup confirm <token>`, run over a new login: True once the change
-    that waits for this token has replaced the file, False ("not yet")
-    before that. Proves that a login still works after the change."""
-    _need(_is_str(token) and TOKEN_RE.fullmatch(token) is not None, "the confirmation token is 32 hex digits")
-    pending_dir = pending_dir or os.path.join(config_dir(), "pending")
-    try:                                          # one rename: either this or the waiting side's "expired" wins
-        os.rename(_marker(pending_dir, "replaced", token), _marker(pending_dir, "confirmed", token))
+PUT_BACK_TEXT = "the old content was put back"
+NOT_PUT_BACK_TEXT = "the old content could NOT be put back"
+
+
+def _rename_marker(pending_dir, token, old, new):
+    try:
+        os.rename(_marker(pending_dir, old, token), _marker(pending_dir, new, token))
     except OSError:
         return False
     return True
+
+
+def change_replaced(token, pending_dir=None):
+    """`setup confirm --check <token>`, run over a new login: True once the
+    change that waits for this token has replaced the file. The node that
+    asked opens the login that confirms only after this answer, so that
+    login is one that authenticated against the file after the change."""
+    _need(_is_str(token) and TOKEN_RE.fullmatch(token) is not None, "the confirmation token is 32 hex digits")
+    pending_dir = pending_dir or os.path.join(config_dir(), "pending")
+    return _rename_marker(pending_dir, token, "replaced", "seen") or os.path.exists(_marker(pending_dir, "seen", token))
+
+
+def confirm_change(token, pending_dir=None):
+    """`setup confirm <token>`, run over a login opened after `--check` said
+    "replaced": True if the change is still waiting and that first step was
+    done, else False ("not yet")."""
+    _need(_is_str(token) and TOKEN_RE.fullmatch(token) is not None, "the confirmation token is 32 hex digits")
+    return _rename_marker(pending_dir or os.path.join(config_dir(), "pending"), token, "seen", "confirmed")
+
+
+def _undo_change(path, action, pubkey, old, written, existed, os_name, replace):
+    """Put back what the change did. If the file is still what was written,
+    that is the old content exactly; if someone changed it meanwhile, only
+    the change itself is undone (our line taken out, or the removed lines
+    appended again) and their edit stays."""
+    with open(path, "rb") as fh:
+        current = fh.read()
+    if current == written:
+        if existed:
+            write_in_place_of(path, old, os_name, replace)
+        else:
+            os.unlink(path)
+        return
+    if action == "add":
+        undone, _ = serve_line_change("remove", pubkey)(current)
+    else:
+        key = check_safe_pubkey(pubkey)[:2]
+        text = current.decode("utf-8", "surrogateescape")
+        removed = [row.strip("\r\n") for row in _lines(old.decode("utf-8", "surrogateescape")) if _serve_key(row) == key]
+        eol = "\r\n" if text.endswith("\r\n") else "\n"
+        undone = (text + (eol if text and not text.endswith("\n") else "") + "".join(row + eol for row in removed)
+                  ).encode("utf-8", "surrogateescape")
+    if undone is not None:
+        write_in_place_of(path, undone, os_name, replace)
 
 
 def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir=None, pending_dir=None, line=None,
@@ -1977,6 +2032,17 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
             if backup is None:
                 say("%s: %s" % (path, what))
                 return EXIT_OK
+            with open(path, "rb") as fh:
+                written = fh.read()
+            if action == "add":
+                key = check_safe_pubkey(pubkey)[:2]
+                plain = [row for row in _lines(written.decode("utf-8", "surrogateescape"))
+                         if not row.lstrip().startswith("#") and _serve_key(row) is None
+                         and tuple(row.split()[:2]) == key]
+                if plain:
+                    say("%s: WARNING: this key also has a line without restrict,command= in this file. sshd uses the first "
+                        "line that matches a key, so that line may give this key a full login; remove it if it is not "
+                        "meant to be there" % path)
             if token is None:
                 say("%s: %s (the content before is in %s)" % (path, what, backup))
                 return EXIT_OK
@@ -1991,18 +2057,14 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                         break
                     sleep(CONFIRM_POLL)
             finally:
-                if not confirmed:
-                    try:                          # from here on a confirm is "not yet" ...
-                        os.rename(_marker(pending_dir, "replaced", token), _marker(pending_dir, "expired", token))
-                    except OSError:               # ... unless it got there first
-                        confirmed = os.path.exists(_marker(pending_dir, "confirmed", token))
+                if not confirmed:                 # from here on both steps answer "not yet" ...
+                    if not (_rename_marker(pending_dir, token, "replaced", "expired")
+                            or _rename_marker(pending_dir, token, "seen", "expired")):
+                        confirmed = os.path.exists(_marker(pending_dir, "confirmed", token))    # ... unless the confirm got there first
                 problem = None
                 if not confirmed:                 # first the file, then anything else
                     try:
-                        if existed:
-                            write_in_place_of(path, old, os_name, replace)
-                        else:
-                            os.unlink(path)
+                        _undo_change(path, action, pubkey, old, written, existed, os_name, replace)
                     except (OSError, InventoryError) as exc:
                         problem = exc
                 for kind in MARKER_KINDS:
@@ -2012,11 +2074,11 @@ def apply_authorized_keys(action, pubkey, out, token=None, path=None, backup_dir
                 say("%s: %s; a new login was confirmed (the content before is in %s)" % (path, what, backup))
                 return EXIT_OK
             if problem is not None:
-                say("%s: no new login was confirmed, and the old content could NOT be put back (%s). The changed file "
-                    "is in place; the content before is in %s" % (path, problem, backup))
+                say("%s: no new login was confirmed, and %s (%s). The changed file is in place; the content before "
+                    "is in %s" % (path, NOT_PUT_BACK_TEXT, problem, backup))
                 return EXIT_FAIL
-            say("%s: no new login confirmed%s; the old content was put back"
-                % (path, " (stopped by a signal)" if stopped else " within %ds" % wait_seconds))
+            say("%s: no new login confirmed%s; %s"
+                % (path, " (stopped by a signal)" if stopped else " within %ds" % wait_seconds, PUT_BACK_TEXT))
             return EXIT_FAIL
     finally:
         for signum, handler in handlers.items():
@@ -2029,7 +2091,7 @@ def serve_line_candidates(comment, path=None):
     read. Lines are the ones remove would see; a key that is not of the
     form wol passes on is left out."""
     path = path or authorized_keys_path()
-    if not os.path.exists(path) or os.path.islink(path):
+    if not os.path.exists(path):
         return []
     with open(path, "rb") as fh:
         text = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "surrogateescape")
@@ -2046,7 +2108,7 @@ def serve_lines_of(pubkey, path=None):
     take out), each in the form wol writes them. Reads only."""
     key = check_safe_pubkey(pubkey)[:2]
     path = path or authorized_keys_path()
-    if not os.path.exists(path) or os.path.islink(path):
+    if not os.path.exists(path):                  # (a symbolic link is read like any file; only changing it is refused)
         return []
     with open(path, "rb") as fh:
         text = fh.read(AUTHKEYS_MAX_BYTES + 1).decode("utf-8", "surrogateescape")
@@ -2059,11 +2121,12 @@ def serve_lines_of(pubkey, path=None):
 
 
 def serve_line_state(pubkey, line, path=None):
-    """"present" (that exact line is there), "differs" (the key has a wol
-    line with another command) or "absent". Reads only."""
+    """"present" (a line with that command and key is there, whatever its
+    comment), "differs" (the key has a wol line with another command) or
+    "absent". Reads only."""
     path = path or authorized_keys_path()
     old = b""
-    if os.path.exists(path) and not os.path.islink(path):
+    if os.path.exists(path):
         with open(path, "rb") as fh:
             old = fh.read(AUTHKEYS_MAX_BYTES + 1)
     new, what = serve_line_change("add", pubkey, line)(old)
@@ -2301,7 +2364,7 @@ def remote_setup_argv(dest, os_name, args, new_connection=False):
     check_ssh_dest(dest) if "@" in dest or NUMERIC_HOST_RE.fullmatch(dest) else check_name(dest, "ssh alias")
     program = ('python "%USERPROFILE%\\.local\\share\\wol\\wol.py"' if os_name == "windows"
                else '/usr/bin/python3 "$HOME/%s/wol.py"' % PROGRAM_DIR)
-    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT]
+    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "ForwardAgent=no"]
     if new_connection:                            # never an already open (multiplexed) connection
         options += ["-o", "ControlPath=none", "-o", "ControlMaster=no"]
     return ["ssh"] + options + ["--", dest, "%s setup %s" % (program, " ".join(args))]
@@ -2374,8 +2437,8 @@ class NodeSetup:
 
     def run(self, dest, os_name, args, data=None, new_connection=False):
         """One remote setup step. Returns (exit status, stdout text, last stderr line), cleaned."""
-        try:
-            proc = self.runner(remote_setup_argv(dest, os_name, args, new_connection), data)
+        try:                                      # never this process's own standard input (the answers may be piped in)
+            proc = self.runner(remote_setup_argv(dest, os_name, args, new_connection), b"" if data is None else data)
         except subprocess.TimeoutExpired:
             return 255, "", "timed out"
         except OSError as exc:
@@ -2412,7 +2475,9 @@ class NodeSetup:
             status, text, err = self.run(dest, os_name, ["authorize", "--check"], pubkey.encode() + b"\n")
             state = text.strip()
             if status != EXIT_OK or state not in ("present", "absent", "differs"):
-                self.say("  %s: not reachable with your normal ssh (%s)" % (holder, err or "exit %s" % status))
+                why = ("not reachable with your normal ssh" if status == 255 else
+                       "wol there did not answer the question (another version? wol setup install updates it)")
+                self.say("  %s: %s (%s)" % (holder, why, err or "exit %s" % status))
                 self.later("on %s, %s the wol line for %s's key: run this command again when %s can be reached, or run "
                            "there: wol setup authorize '%s' and edit authorized_keys" % (holder, verb, whose, holder, pubkey))
                 return "skipped"
@@ -2437,20 +2502,37 @@ class NodeSetup:
                 holder, verb, "to" if action == "add" else "from", line))
             return "skipped"
         if holder == self.me:
-            status = apply_authorized_keys(action, pubkey, self.out)
-            if status != EXIT_OK:
-                raise StepFailed("authorized_keys on this node was not changed")
+            if self.change_here(action, pubkey) == "skipped":
+                return "skipped"
             if self.env.get("SSH_CONNECTION"):
                 self.say("  this node's authorized_keys was changed from inside an ssh session: before closing this session, "
                          "open a new connection to this node and check that you can still log in")
             return "done"
-        self.confirm_remote(holder, dest, os_name, action, pubkey)
-        return "done"
+        return self.confirm_remote(holder, dest, os_name, action, pubkey)
+
+    def change_here(self, action, pubkey):
+        """This node's own authorized_keys, without waiting. A file wol does
+        not change (a symbolic link, ...) becomes a to-do."""
+        try:
+            if apply_authorized_keys(action, pubkey, self.out) == EXIT_OK:
+                return "done"
+            why = "see above"
+        except (LocalConfigError, LockBusy) as exc:
+            why = str(exc)
+        self.say("  %s: did not change its authorized_keys: %s" % (self.me, why))
+        self.later("on this node, authorized_keys could not be changed by wol (%s); do it by hand" % why)
+        return "skipped"
 
     def confirm_remote(self, holder, dest, os_name, action, pubkey):
         """Change the file on `holder` over one connection that stays open,
-        and prove with new logins that logging in still works; the node puts
-        the old content back by itself if no login confirms."""
+        and prove with a new login that logging in still works; the node
+        puts the old content back by itself if no login confirms.
+
+        The confirming login is opened only after the node has said that the
+        file was replaced (a read-only question, asked over new connections):
+        sshd reads authorized_keys when a connection authenticates, so a
+        login that started earlier could have been let in by the old file.
+        Returns "done", or "skipped" when the node refused to change the file."""
         import threading
         token = os.urandom(16).hex()
         result = {}
@@ -2460,21 +2542,38 @@ class NodeSetup:
                                                         "--wait", token], pubkey.encode() + b"\n")
         worker = threading.Thread(target=change, daemon=True)
         worker.start()
-        deadline, confirmed, last = self.clock() + SSH_REQUEST_TIMEOUT, False, ""
-        while worker.is_alive() and self.clock() < deadline and not confirmed:
-            status, text, err = self.run(dest, os_name, ["confirm", token], new_connection=True)
+        deadline, replaced, confirmed, last = self.clock() + SSH_REQUEST_TIMEOUT, False, False, ""
+        while worker.is_alive() and self.clock() < deadline and not replaced:
+            status, text, err = self.run(dest, os_name, ["confirm", "--check", token], new_connection=True)
+            replaced = status == EXIT_OK and text.strip() == "replaced"
+            last = err or text.strip()
+            if not replaced:
+                self.sleep(CONFIRM_RETRY)
+        while replaced and worker.is_alive() and self.clock() < deadline and not confirmed:
+            status, text, err = self.run(dest, os_name, ["confirm", token], new_connection=True)     # started after "replaced"
             confirmed = status == EXIT_OK and text.strip() == "confirmed"
             last = err or text.strip()
             if not confirmed:
                 self.sleep(CONFIRM_RETRY)
         worker.join(SSH_REQUEST_TIMEOUT + REMOTE_STEP_TIMEOUT)
         status, text, err = result.get("answer", (255, "", "no answer"))
+        said = _clean(text.strip().splitlines()[-1]) if text.strip() else ""
+        verb = "added" if action == "add" else "removed"
         if status == EXIT_OK:
-            self.say("  %s: %s; a new login was confirmed" % (holder, "added" if action == "add" else "removed"))
-            return
-        raise StepFailed("a new login to %s could not be confirmed (%s); %s put the old authorized_keys back"
-                         % (holder, _clean(last) or "no answer", holder) if not confirmed else
-                         "%s reported a failure after the login was confirmed: %s" % (holder, _clean(text.strip() or err)))
+            self.say("  %s: %s; a new login was confirmed" % (holder, verb))
+            return "done"
+        if NOT_PUT_BACK_TEXT in text:
+            raise StepFailed("%s: %s" % (holder, said))
+        if PUT_BACK_TEXT in text:
+            raise StepFailed("a new login to %s could not be confirmed (%s); %s put the old authorized_keys back"
+                             % (holder, _clean(last) or "no answer", holder))
+        if status == 255 or not (said or err):
+            raise StepFailed("the connection to %s was lost while its authorized_keys was being changed (%s). Whether the "
+                             "old content was put back is not known: look at the file on %s (wol keeps the content "
+                             "before a change under ~/.config/wol/backup/ there)" % (holder, err or "no answer", holder))
+        self.say("  %s: did not change its authorized_keys: %s" % (holder, said or err))      # refused before changing
+        self.later("on %s, authorized_keys could not be changed by wol (%s); do it there by hand" % (holder, said or err))
+        return "skipped"
 
     # -- remove node: its key lines on the other nodes ---------------------------------
 
@@ -2487,6 +2586,8 @@ class NodeSetup:
         there). Raises StepFailed if a change had to be put back."""
         self.say("the wol key of %s on the other nodes" % name)
         seen, why = self.probe(self.reach(name, data), data["os"])
+        if seen and seen["node"] != name:         # another machine answers at that address: its key is not this node's
+            seen, why = None, "the machine at its address says it is the node %s" % (seen["node"] or "(no name)")
         key = rewrite_key_comment(seen["pubkey"], name) if seen and seen["pubkey"] else None
         if key is None:
             self.say("  the key of %s could not be read from it (%s); looking for lines with the comment wol@%s instead"
@@ -2529,6 +2630,8 @@ class NodeSetup:
                        % (holder, name))
         else:
             self.say("  %s: no wol line with the comment wol@%s" % (holder, name))
+            self.later("on %s, no wol line has the comment wol@%s; if a key of %s is registered there under another "
+                       "comment, remove that line by hand" % (holder, name, name))
         return None
 
     def unregister(self, holder, holder_data, pubkey, whose):
@@ -2552,18 +2655,19 @@ class NodeSetup:
         self.say("  %s: this would be removed from authorized_keys:" % holder)
         for row in lines:
             self.say("      %s" % _clean(row, 600))
+            if _serve_parts(row)[3] != "wol@%s" % whose:
+                self.say("      (its comment is not wol@%s: make sure it is the line you mean)" % whose)
         if not _ask_yes(self.ask, "  Remove it on %s?" % holder):
-            self.later("on %s, remove that line from authorized_keys yourself" % holder)
+            self.later("on %s, remove this line from authorized_keys yourself:  %s" % (holder, _clean(lines[0], 600)))
             return "skipped"
         if holder == self.me:
-            if apply_authorized_keys("remove", pubkey, self.out) != EXIT_OK:
-                raise StepFailed("authorized_keys on this node was not changed")
+            if self.change_here("remove", pubkey) == "skipped":
+                return "skipped"
             if self.env.get("SSH_CONNECTION"):
                 self.say("  this node's authorized_keys was changed from inside an ssh session: before closing this session, "
                          "open a new connection to this node and check that you can still log in")
             return "done"
-        self.confirm_remote(holder, dest, os_name, "remove", pubkey)
-        return "done"
+        return self.confirm_remote(holder, dest, os_name, "remove", pubkey)
 
     # -- add node ----------------------------------------------------------------
 
@@ -2577,14 +2681,19 @@ class NodeSetup:
             return self.finish(done, EXIT_OK)
         except Refused:
             raise
-        except (StepFailed, InventoryError) as exc:      # includes an answer of a node that is not what it should be
+        except (StepFailed, InventoryError, OSError) as exc:     # includes an answer of a node that is not what it should be
             self.err.write("wol: %s\n" % exc)
             return self.finish(done, EXIT_FAIL)
         return self.finish(done, EXIT_OK)
 
+    STEPS = ("installed", "named", "key", "keys registered", "listed")
+
     def finish(self, done, status):
         if done:
             self.say("done: %s" % ", ".join(done))
+        left = [step for step in self.STEPS if step not in done]
+        if left and status != EXIT_OK:
+            self.say("not done yet: %s" % ", ".join(left))
         if self.todo:
             self.say("left to do by hand:")
             for item in self.todo:
@@ -2613,8 +2722,14 @@ class NodeSetup:
         self.say("(a) wol on %s" % name)
         seen, why = self.probe(dest, os_name)
         if seen is None or seen["sha256"] != file_sha256(self.source):
-            self.say("  installing (%s)" % ("this version is not there yet" if seen is None else "another version is there"))
-            if run_install(install_steps(dest, os_name, "wol", source=self.source), self.runner, self.out) != EXIT_OK:
+            if seen is not None and seen["sha256"] is not None:      # wol is there, but not this file: it may be newer
+                self.say("  another version of wol is there (it says %s; this node has %s)" % (seen["wol"], VERSION))
+                if not _ask_yes(self.ask, "  Replace it with this node's version?"):
+                    raise StepFailed("wol on %s is another version; make both the same, then run this command again" % name)
+            self.say("  installing (%s)" % ("this version is not there yet" if seen is None or seen["sha256"] is None
+                                           else "another version is there"))
+            if run_install(install_steps(dest, os_name, "wol", source=self.source),
+                           lambda argv, data: self.runner(argv, b"" if data is None else data), self.out) != EXIT_OK:
                 raise StepFailed("installing on %s failed; is `ssh %s` possible without typing anything?" % (name, dest))
             seen, why = self.probe(dest, os_name)
             if seen is None:
@@ -2707,7 +2822,7 @@ class NodeSetup:
             if "@" not in value and not NUMERIC_HOST_RE.fullmatch(value):
                 target = (self.alias_target or ssh_alias_target)(check_name(value, "ssh alias"))
                 if target:                        # an alias of this machine: other nodes need user@host
-                    return ("%s@%s" % target if target[0] else target[1], value)
+                    return (check_ssh_dest("%s@%s" % target if target[0] else target[1]), value)
             return (check_ssh_dest(value), value)
         ssh, reach = _ask_value(self.ask, self.out, "ssh destination (user@host, or an ssh alias of this machine)", destination)
         if ssh != reach:
@@ -2788,7 +2903,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
-       wol setup confirm TOKEN | setup probe | setup name NODE
+       wol setup confirm [--check] TOKEN | setup probe | setup name NODE
                                      (steps that `wol add node` runs on the other node; key on standard input)
        wol help | --version
        wol serve                     (run by the restricted wol key)"""
@@ -2916,6 +3031,11 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                 fh.write(wanted + "\n")
             stdout.write("node name: set to %s\n" % wanted)
             return EXIT_OK
+        if argv[0] == "confirm" and argv[1:2] == ["--check"]:
+            _need(len(argv) == 3, "usage: wol setup confirm --check TOKEN")
+            replaced = change_replaced(argv[2])
+            stdout.write("replaced\n" if replaced else "not yet\n")
+            return EXIT_OK if replaced else EXIT_TIMEOUT
         if argv[0] == "confirm":
             _need(len(argv) == 2, "usage: wol setup confirm TOKEN")
             if confirm_change(argv[1]):
@@ -2974,7 +3094,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             dest = nodes[a.node]["ssh"]
             stdout.write("%s: connecting to %s (from the inventory) with the wol key\n" % (a.node, dest))
             host = dest.rsplit("@", 1)[-1]
-            known = runner(["ssh-keygen", "-F", host], None).returncode == 0
+            before = runner(["ssh-keygen", "-F", host], None)          # prints the entries it finds, nothing if none
+            known = before.returncode == 0 and bool((before.stdout or b"").strip())
             proc = runner(trust_argv(dest), b"")
             first = (proc.stdout or b"").split(b"\n", 1)[0].decode("utf-8", "replace")
             if proc.returncode != 0 or not first.startswith("OK "):

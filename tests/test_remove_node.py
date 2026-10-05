@@ -81,7 +81,7 @@ class RemoveNodeKeysTest(_Base):
         self.assertIn(self.local_line, self.local_text())
         self.assertNotIn(self.blob, self.win.lines)
         self.assertIn("old: no line for mini's key (already)", out)
-        self.assertIn("remove that line from authorized_keys yourself", out)
+        self.assertRegex(out, r"on laptop, remove this line from authorized_keys yourself:\s+restrict,command=")
         self.assertFalse([c for c in self.fleet.calls if c["node"] == "old" and c["step"].startswith("authorize --remove")])
 
     def test_a_node_that_cannot_be_reached_becomes_a_to_do(self):
@@ -136,6 +136,104 @@ class RemoveNodeKeysTest(_Base):
         self.assertIn(self.blob, self.win.lines)
         self.assertFalse([c for c in self.fleet.calls if c["step"].startswith("authorize --remove") and c["node"] != "laptop"])
         self.assertIn("left to do by hand", out)
+
+    def test_no_candidate_is_a_to_do_too(self):
+        self.mini.reachable = False
+        for machine in (self.win, self.old):                                    # registered by hand under another comment
+            machine.lines[self.blob] = machine.line_for(self.gone_key.replace("wol@mini", "wol"))
+        with open(self.authkeys, "w") as fh:
+            fh.write(self.local_line.replace("wol@mini", "wol") + "\n")
+        failed, out, err = self.run_remove([])
+        self.assertEqual(failed, None, out + err)
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(out.count("no wol line with the comment wol@mini"), 3)
+        self.assertIn("left to do by hand", out)
+        for holder in ("laptop", "win", "old"):
+            self.assertRegex(out, r"- on %s, no wol line has the comment wol@mini; if a key of mini is registered" % holder)
+        self.assertIn(self.blob, self.win.lines)
+
+    def test_a_machine_that_says_it_is_another_node_does_not_supply_the_key(self):
+        self.mini.node, self.mini.pubkey = "someone-else", key_of("laptop")     # e.g. an old entry for an address now used otherwise
+        failed, out, err = self.run_remove(["y", "y", "y"])
+        self.assertEqual(failed, None, out + err)
+        self.assertIn("says it is the node someone-else", out)
+        self.assertIn(key_of("laptop").split()[1], self.win.lines)              # laptop's line was not taken for mini's
+        self.assertNotIn(self.blob, self.win.lines)                             # mini's own line went, found by its comment
+        self.assertTrue([c for c in self.fleet.calls if c["step"] == "authorize --candidates mini"])
+
+    def test_a_symbolic_link_here_is_read_shown_and_left_as_a_to_do(self):
+        real = os.path.join(self.tmp, "dotfiles-authorized_keys")
+        os.rename(self.authkeys, real)
+        os.symlink(real, self.authkeys)
+        with open(real, "rb") as fh:
+            before = fh.read()
+        failed, out, err = self.run_remove(["y", "n", "n"])
+        self.assertEqual(failed, None, out + err)
+        self.assertIn(self.local_line, out)                                     # the line was found through the link and shown
+        self.assertIn("laptop: did not change its authorized_keys", out)
+        self.assertIn("symbolic link", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on this node, authorized_keys could not be changed by wol")
+        with open(real, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertTrue(os.path.islink(self.authkeys))
+
+    def test_a_line_under_another_comment_is_pointed_out(self):
+        renamed = self.gone_key.replace("wol@mini", "wol@old-name")
+        self.win.lines[self.blob] = self.win.line_for(renamed)
+        failed, out, err = self.run_remove(["n", "n", "n"])
+        self.assertIn("its comment is not wol@mini", out)
+        self.assertEqual(out.count("its comment is not wol@mini"), 1)
+
+    def test_candidates_from_a_node_are_checked_and_unreachable_ones_are_to_dos(self):
+        self.mini.reachable = False
+        self.old.reachable = False
+        real = self.fleet.answer
+
+        def odd(m, step, data, command):
+            if step.startswith("authorize --candidates"):
+                return type(real(m, "probe", None, ""))(0, "ssh-ed25519 AAAA wol@mini;id\n")
+            return real(m, step, data, command)
+        self.fleet.answer = odd
+        failed, out, err = self.run_remove(["n"])
+        self.assertIn("answered with something that is not a public key", failed or "")
+        self.assertNotIn(";id", out + err)
+        self.fleet.answer = real
+        failed, out, err = self.run_remove(["n", "n"])
+        self.assertEqual(failed, None)
+        self.assertIn("old: not reachable", out)
+        self.assertRegex(out, r"on old, remove the wol line with the comment wol@mini")
+
+    def test_control_characters_in_a_shown_line_are_not_printed(self):
+        self.fleet.odd_line = self.win.line_for(self.gone_key) + " \x1b[31mred\x07"
+        failed, out, err = self.run_remove(["n", "n", "n"])
+        self.assertNotIn("\x1b", out + err + (failed or ""))
+        self.assertNotIn("\x07", out + err + (failed or ""))
+
+    def test_through_the_command(self):
+        answers = ["y", "y", "y", "y", "y"]                 # remove? / key lines too? / the three lines (mini is no device)
+        out, err = io.StringIO(), io.StringIO()
+        from unittest import mock
+        with mock.patch.object(wol, "run_captured", lambda argv, data=None, timeout=None, platform=None: self.fleet(argv, data)), \
+                mock.patch.object(wol, "ssh_alias_target", lambda n, runner=None: None), mock.patch.object(wol, "CONFIRM_RETRY", 0.01):
+            status = wol.main(["remove", "node", "mini"], stdout=out, stderr=err, ask_fn=lambda p: answers.pop(0),
+                              sync_fn=lambda: [])
+        self.assertEqual((status, answers), (wol.EXIT_OK, []), out.getvalue() + err.getvalue())
+        self.assertNotIn(self.blob, self.win.lines)
+        self.assertNotIn(self.blob, self.old.lines)
+        self.assertNotIn("mini", wol.live(self.inv(), "node"))
+
+    def test_through_the_command_an_unconfirmed_change_keeps_the_entry(self):
+        from unittest import mock
+        self.fleet.confirm_fails = True
+        answers = ["y", "y", "n", "y"]                      # remove? / key lines too? / this node: no / the next node: yes
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wol, "run_captured", lambda argv, data=None, timeout=None, platform=None: self.fleet(argv, data)), \
+                mock.patch.object(wol, "ssh_alias_target", lambda n, runner=None: None), mock.patch.object(wol, "CONFIRM_RETRY", 0.01):
+            status = wol.main(["remove", "node", "mini"], stdout=out, stderr=err, ask_fn=lambda p: answers.pop(0),
+                              sync_fn=lambda: [])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("nothing was removed from the list", err.getvalue())
+        self.assertIn("mini", wol.live(self.inv(), "node"))
 
     def test_an_answer_that_is_not_a_wol_line_for_the_key_removes_nothing(self):
         for odd in (self.win.line_for(key_of("laptop")), self.gone_key, "no-pty," + self.win.line_for(self.gone_key),

@@ -57,6 +57,12 @@ class Fleet:
         self.fail = {}                        # step word -> machine name that fails it once
         self.odd_line = None                  # what --print answers instead of the real line
         self.known_hosts = set()
+        self.seen = set()                     # tokens whose "replaced" was asked for and answered
+        self.replace_delay = 0.0              # how long the changing step takes before the file is replaced
+        self.refuse = {}                      # machine name -> what its wol says instead of changing the file
+        self.lose = set()                     # machine names whose changing connection breaks
+        self.trust_fails = set()              # destinations that do not answer the wol key
+        self.differs = set()                  # machine names where the key has a wol line with another command
 
     def add(self, dest, machine):
         self.machines[machine.name] = machine
@@ -75,7 +81,7 @@ class Fleet:
         if argv[0] == "ssh-keygen":
             host = argv[2]
             if len(argv) == 3:
-                return Proc(0 if host in self.known_hosts else 1)
+                return Proc(0, "# Host %s found: line 1\n%s ssh-ed25519 AAAA\n" % (host, host)) if host in self.known_hosts else Proc(1)
             return Proc(0, "%s ED25519 SHA256:%s\n" % (host, "f" * 43))
         if argv[0] == "scp":
             dest = argv[-1].split(":")[0]
@@ -89,6 +95,8 @@ class Fleet:
         if "-i" in argv:                                        # the wol key: a request to a node
             host = dest.rsplit("@", 1)[-1]
             self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
+            if dest in self.trust_fails:
+                return Proc(255, err="Permission denied (publickey).")
             self.known_hosts.add(host)
             return Proc(0, "OK inventory\n{}\n")
         m = self.by_dest[dest]
@@ -96,7 +104,9 @@ class Fleet:
         call = {"step": step, "node": m.name, "argv": argv, "data": data, "t": time.time(), "end": None}
         self.calls.append(call)
         try:
-            return self.answer(m, step, data, command)
+            proc = self.answer(m, step, data, command)
+            call["out"], call["rc"] = proc.stdout.decode(), proc.returncode
+            return proc
         finally:
             call["end"] = time.time()
 
@@ -104,9 +114,10 @@ class Fleet:
         if not m.reachable:
             return Proc(255, err="ssh: connect to host %s port 22: Operation timed out" % m.name)
         word = step.split()[0]
-        if self.fail.get(word) == m.name:
-            del self.fail[word]
-            return Proc(3, err="wol: something went wrong on %s" % m.name)
+        for key in (word, step):
+            if self.fail.get(key) == m.name:
+                del self.fail[key]
+                return Proc(3, err="wol: something went wrong on %s" % m.name)
         if word == "install":
             if command.endswith("--version"):
                 return Proc(0, "wol %s (inventory format 1, protocol 1)\n" % wol.VERSION)
@@ -129,22 +140,30 @@ class Fleet:
             return Proc(0, "%s: host key recorded, wol key accepted. Known host key(s) for 192.0.2.9:\n  192.0.2.9 ED25519 SHA256:%s\n"
                         % (step.split()[1], "e" * 43))
         if word == "confirm":
-            token = step.split()[1]
+            check = step.split()[1] == "--check"
+            token = step.split()[-1]
             if self.confirm_fails:
                 return Proc(255, err="Permission denied (publickey).")
             with self.lock:
+                event = self.pending.get(token)
+                if check:
+                    if event is None:
+                        return Proc(1, "not yet\n")
+                    self.seen.add(token)
+                    return Proc(0, "replaced\n")
+                if event is None or token not in self.seen:        # no confirm without the check step first
+                    return Proc(1, "not yet\n")
                 if self.confirm_answers:
                     answer = self.confirm_answers.pop(0)
                     if answer != "confirmed":
                         return Proc(1, "not yet\n")
-                event = self.pending.get(token)
-            if event is None:
-                return Proc(1, "not yet\n")
             event.set()
             return Proc(0, "confirmed\n")
         pubkey = (data or b"").decode().strip()
         blob = pubkey.split()[1] if len(pubkey.split()) > 1 else ""
         if step == "authorize --check":
+            if m.name in self.differs:
+                return Proc(0, "differs\n")
             return Proc(0, ("present" if blob in m.lines else "absent") + "\n")
         if step == "authorize --lines":
             if self.odd_line is not None:
@@ -157,6 +176,11 @@ class Fleet:
             return Proc(0, (m.line_for(pubkey) if self.odd_line is None else self.odd_line) + "\n")
         if step.startswith(("authorize --apply --wait", "authorize --remove --wait")):
             token, adding = step.split()[-1], "--apply" in step
+            if m.name in self.refuse:
+                return Proc(3, err=self.refuse[m.name])
+            if m.name in self.lose:
+                return Proc(255, err="Connection to %s closed by remote host." % m.name)
+            time.sleep(self.replace_delay)
             event = threading.Event()
             with self.lock:
                 self.pending[token] = event
@@ -168,7 +192,7 @@ class Fleet:
             if event.wait(1.5):
                 return Proc(0, "authorized_keys: changed; a new login was confirmed\n")
             m.lines = before
-            return Proc(3, "authorized_keys: no new login confirmed within 30s; the old content was put back\n")
+            return Proc(3, "authorized_keys: no new login confirmed within 30s; %s\n" % wol.PUT_BACK_TEXT)
         return Proc(2, err="wol: unknown step")
 
 
@@ -361,6 +385,7 @@ class RerunTest(_Base):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("could not set the node name", err)
         self.assertIn("done: installed", out)
+        self.assertIn("not done yet: named, key, keys registered, listed", out)
         self.assertIn("run the same command again", out)
         self.assertIsNone(self.nas.pubkey)                                      # later steps did not run
         self.assertNotIn("nas", wol.live(self.inv(), "node"))
@@ -382,12 +407,92 @@ class RerunTest(_Base):
         self.assertIn(key_of("win").split()[1], self.nas.lines)
         self.assertEqual(len([c for c in self.fleet.changing()]), 2)
 
-    def test_another_version_is_replaced(self):
-        self.nas.sha, self.nas.node, self.nas.pubkey = "older", "nas", key_of("nas")
-        status, out, err = self.run_add(self.NEW + ["y"] * 5 + ["n"])
+    def test_another_version_is_replaced_only_after_asking(self):
+        self.nas.sha, self.nas.node, self.nas.pubkey = "other", "nas", key_of("nas")
+        status, out, err = self.run_add(self.NEW + ["n"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("another version", out + err)
+        self.assertEqual((self.nas.sha, self.fleet.words("install")), ("other", []))     # it may be the newer one: not overwritten
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
         self.assertEqual(status, wol.EXIT_OK, out + err)
-        self.assertIn("another version is there", out)
         self.assertEqual(self.nas.sha, "same")
+
+    def failing_step(self, step, machine, text):
+        self.fleet.fail[step] = machine
+        status, out, err = self.run_add(self.NEW + ["y"] * 3)
+        self.assertEqual(status, wol.EXIT_FAIL, step)
+        self.assertIn(text, err, step)
+        self.assertNotIn("nas", wol.live(self.inv(), "node"), step)
+
+    def test_a_failed_install_stops_the_run(self):
+        self.failing_step("install", "nas", "installing on nas failed")
+
+    def test_a_failed_key_creation_stops_the_run(self):
+        self.failing_step("keygen", "nas", "creating the key on nas failed")
+
+    def test_a_node_that_does_not_say_its_line_stops_the_run(self):
+        self.failing_step("authorize --print", "mini", "did not say which line")
+
+    def test_a_machine_with_another_os_than_was_said(self):
+        status, out, err = self.run_add(["nas", "admin@192.0.2.9", "macos", "home"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("says its OS is linux, not macos", err)
+        self.assertEqual(self.fleet.words("name"), [])
+
+    def test_a_key_registered_there_under_another_command_is_a_to_do(self):
+        self.fleet.differs.add("mini")
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "y", "y", "y", "n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("already has a wol line with another command", out)
+        self.assertRegex(out, r"on mini, remove the old wol line of nas's key")
+        self.assertFalse([c for c in self.fleet.calls if c["node"] == "mini" and c["step"].startswith("authorize --apply")])
+
+    def test_host_keys_this_node_to_the_new_one(self):
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertTrue([c for c in self.fleet.calls if c["step"].startswith("wol-key") and c["node"] == "admin@192.0.2.9"])
+        self.assertIn("nas: host key recorded", out)
+
+    def test_this_node_that_cannot_reach_the_new_one_with_the_wol_key_stops(self):
+        self.fleet.trust_fails.add("admin@192.0.2.9")
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could not reach nas with the wol key", err)
+        self.assertIn("not done yet: listed", out)
+
+    def test_host_keys_that_another_node_could_not_record_are_a_to_do(self):
+        self.fleet.fail["trust"] = "mini"
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("on mini run: wol setup trust nas", out)
+
+    def test_this_node_without_a_wol_key_is_a_to_do(self):
+        os.remove(wol.key_path() + ".pub")
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4)
+        self.assertIn("this node has no wol key", out)
+        self.assertNotIn(key_of("laptop").split()[1], self.nas.lines)
+
+    def test_a_node_that_does_not_accept_requests_gets_no_keys_registered_on_it(self):
+        status, out, err = self.run_add(["old", "y", "y", "n"])                 # it is in the list: its key on this node and mini
+        self.assertEqual(self.old.lines, {})
+        self.assertFalse([c for c in self.fleet.calls if c["node"] == "old" and c["step"].startswith("authorize")])
+        self.assertIn(key_of("old").split()[1], self.mini.lines)
+
+    def test_wol_there_that_does_not_know_the_question_is_not_called_unreachable(self):
+        self.fleet.fail["authorize --check"] = "mini"
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "y", "y", "y", "n"])
+        self.assertIn("mini: wol there did not answer the question", out)
+        self.assertIn("win: not reachable with your normal ssh", out)
+
+    def test_no_remote_step_inherits_this_process_standard_input_or_forwards_the_agent(self):
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        for call in self.fleet.calls:
+            self.assertIsNotNone(call["data"], call["step"])                    # b"" at least: the answers may be piped in
+            if " setup " in call["argv"][-1] and "-i" not in call["argv"] and call["step"] != "path":    # (path: part of the install)
+                self.assertIn("ForwardAgent=no", call["argv"], call["step"])
 
     def test_a_machine_that_is_another_node_is_refused(self):
         self.nas.sha, self.nas.node = "same", "other-name"
@@ -410,7 +515,11 @@ class LoginConfirmationTest(_Base):
         return [c for c in self.fleet.calls if c["node"] == name and c["step"].startswith("authorize --apply")]
 
     def confirms_on(self, name):
-        return [c for c in self.fleet.calls if c["node"] == name and c["step"].startswith("confirm")]
+        return [c for c in self.fleet.calls if c["node"] == name and c["step"].startswith("confirm")
+                and "--check" not in c["step"]]
+
+    def checks_on(self, name):
+        return [c for c in self.fleet.calls if c["node"] == name and c["step"].startswith("confirm --check")]
 
     def test_the_confirming_login_happens_while_the_change_is_still_open(self):
         status, out, err = self.run_add(self.NEW + ["y"] * 3 + ["n"])
@@ -422,6 +531,45 @@ class LoginConfirmationTest(_Base):
         self.assertLess(confirms[-1]["t"], change["end"])                       # and before it returned
         self.assertEqual(confirms[-1]["step"].split()[1], change["step"].split()[-1])   # the same token
         self.assertRegex(change["step"].split()[-1], r"^[0-9a-f]{32}$")
+
+    def test_the_confirming_login_is_opened_only_after_the_node_said_replaced(self):
+        # sshd reads authorized_keys when a connection authenticates: a login that was opened before the file was
+        # replaced proves nothing about the new file, even if its command runs afterwards.
+        self.fleet.replace_delay = 0.15
+        status, out, err = self.run_add(self.NEW + ["y"] * 3 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        for name in ("mini", "nas"):
+            checks, confirms = self.checks_on(name), self.confirms_on(name)
+            self.assertTrue([c for c in checks if c["out"].strip() == "not yet"], name)      # it asked before the replacement
+            replaced = [c for c in checks if c["out"].strip() == "replaced"]
+            self.assertTrue(replaced, name)
+            first_answer = min(c["end"] for c in replaced)
+            self.assertTrue(confirms, name)
+            for c in confirms:
+                self.assertGreater(c["t"], first_answer, name)                  # started after the answer "replaced" was back
+        for call in self.checks_on("mini"):
+            self.assertIn("ControlPath=none", call["argv"])
+
+    def test_a_node_that_refuses_to_change_its_file_is_a_to_do_with_its_reason(self):
+        self.fleet.refuse["mini"] = "wol: authorized_keys is a symbolic link; change the file it points to by hand"
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y", "y", "y", "n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)                        # nothing was changed there: the run goes on
+        self.assertIn("mini: did not change its authorized_keys: wol: authorized_keys is a symbolic link", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on mini, authorized_keys could not be changed by wol")
+        self.assertNotIn("put the old authorized_keys back", out + err)         # it did not: nothing was changed
+        self.assertEqual(self.mini.lines, {})
+        self.assertEqual(self.confirms_on("mini"), [])
+        self.assertIn("nas", wol.live(self.inv(), "node"))
+
+    def test_a_lost_connection_does_not_claim_the_file_was_put_back(self):
+        self.fleet.lose.add("mini")
+        status, out, err = self.run_add(self.NEW + ["y", "y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("connection to mini was lost", err)
+        self.assertIn("not known", err)
+        self.assertNotIn("put the old authorized_keys back", err)
+        self.assertNotIn("nas", wol.live(self.inv(), "node"))
 
     def test_the_confirming_login_is_a_new_connection_with_the_normal_key(self):
         self.run_add(self.NEW + ["y"] * 3 + ["n"])
@@ -440,6 +588,7 @@ class LoginConfirmationTest(_Base):
         status, out, err = self.run_add(self.NEW + ["y", "y", "n", "n"])        # laptop, mini, (decline the rest)
         self.assertEqual(status, wol.EXIT_OK, out + err)
         self.assertEqual(len(self.confirms_on("mini")), 3)
+        self.assertEqual([c["out"].strip() for c in self.confirms_on("mini")], ["not yet", "not yet", "confirmed"])
         self.assertIn(self.nas.pubkey.split()[1], self.mini.lines)
 
     def test_no_confirmation_means_put_back_and_nothing_further(self):
@@ -583,6 +732,16 @@ class AskNodeTest(_Base):
         installs = [c for c in self.fleet.calls if c["step"].startswith("install")]
         self.assertTrue(installs)
         self.assertTrue(all("nas-alias" in " ".join(c["argv"]) for c in installs))      # this machine used its alias
+
+    def test_an_alias_that_points_at_something_wol_cannot_use_is_asked_again(self):
+        answers = ["nas", "v6-alias", "admin@192.0.2.9", "linux", "", "n"]
+        out, err = io.StringIO(), io.StringIO()
+        setup = wol.NodeSetup("laptop", lambda p: answers.pop(0), out, err, runner=self.fleet,
+                              alias_target=lambda n: ("admin", "fe80::1") if n == "v6-alias" else None,
+                              sync_fn=lambda: [], sleep=lambda s: time.sleep(0.01), source=self.source)
+        self.assertEqual(setup.add_node(), wol.EXIT_FAIL)                       # stopped at the key question
+        self.assertEqual(answers, [])
+        self.assertIn("bad ssh host", out.getvalue())
 
     def test_badly_formed_answers_are_asked_again(self):
         answers = ["-x", "list", "nas", "-oProxyCommand=x", "a b", "admin@192.0.2.9", "beos", "linux", "garage", "home", "n"]
