@@ -1267,7 +1267,7 @@ def _not_ours_text(name, shown, replace):
                 % (shown, shown))
     other = "install under another name with --name wol-next, or " if name == "wol" else ""
     return ("existing %s is not a wol launcher, %sadd --replace to keep it as %s.bash-bak and put wol in its place"
-            % (shown, other, name))
+            % (shown, other, shown.rsplit("/", 1)[-1]))
 
 
 def install_steps(dest, os_name, name="wol", source=None, replace=False):
@@ -1330,10 +1330,10 @@ def install_steps(dest, os_name, name="wol", source=None, replace=False):
 def run_install(steps, runner=None, out=None):
     out = out or sys.stdout
     runner = runner or (lambda argv, data: run_captured(argv, data, 60))
-    for step in steps:
-        data = None
-        if isinstance(step, tuple):
-            _, text, step = step
+    for item in steps:
+        step, data = item, None
+        if isinstance(item, tuple):
+            _, text, step = item
             data = text.encode("utf-8")
         try:
             proc = runner(step, data)
@@ -1346,8 +1346,15 @@ def run_install(steps, runner=None, out=None):
         if proc.returncode != 0:
             err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
             out.write("install failed at: %s\n  %s\n" % (" ".join(step[:3]), _clean(err[-1]) if err else "exit %s" % proc.returncode))
+            if item is steps[-1]:
+                out.write("  the files are in place, but a one-line ssh command does not find the command: is ~/.local/bin\n"
+                          "  on the PATH of non-login shells there? (wol setup path on that node says what it did)\n")
             return EXIT_FAIL
     last = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    if not last.startswith("wol %s " % VERSION):
+        out.write("install failed at: %s\n  it answered %r, not as this version (wol %s): another program of that name "
+                  "may come first on the PATH there\n" % (" ".join(step[:4]), _clean(last)[:80], VERSION))
+        return EXIT_FAIL
     out.write("installed: %s\n" % _clean(last))
     return EXIT_OK
 
@@ -1370,21 +1377,47 @@ def startup_files(os_name, home):
     return [os.path.join(home, n) for n in names]
 
 
-def ensure_startup_path(path):
-    """Put ~/.local/bin on the PATH in a shell startup file unless a line
-    there already does. Returns "already" or "added"."""
+_PATH_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:PATH|path)\s*\+?=")
+_LOCAL_BIN_RE = re.compile(r"\.local/bin(?!/?[A-Za-z0-9_.-])")
+
+
+def ensure_startup_path(path, present=None):
+    """Put ~/.local/bin on the PATH in a shell startup file. Returns
+    "already" or "added".
+
+    present: what a real shell said (True: it is on the PATH, leave the file
+    alone; False: it is not, whatever the file looks like). None: nobody
+    could be asked, so the file is read instead: a line that is not a comment
+    and assigns PATH (or zsh's path array) with .local/bin in it counts."""
     data = b""
     if os.path.exists(path):
         with open(path, "rb") as fh:
             data = fh.read()
-    for line in data.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if not line.startswith("#") and ".local/bin" in line and "PATH" in line:
-            return "already"
+    lines = [line.split(" #")[0].strip() for line in data.decode("utf-8", "replace").splitlines()]
+    lines = [line for line in lines if not line.startswith("#")]
+    if present or PATH_LINE in lines:
+        return "already"
+    if present is None and any(_PATH_ASSIGN_RE.search(line) and _LOCAL_BIN_RE.search(line) for line in lines):
+        return "already"
     text = "# added by wol setup: ~/.local/bin on the PATH of every shell\n%s\n" % PATH_LINE
     with open(path, "ab") as fh:
         fh.write((b"\n" if data and not data.endswith(b"\n") else b"") + text.encode("utf-8"))
     return "added"
+
+
+def zsh_path_entries(home, runner=None):
+    """The PATH of a zsh that is neither a login shell nor interactive and is
+    given nothing but HOME: what `ssh <node> wol ...` runs in on macOS. None
+    when it cannot be asked."""
+    runner = runner or (lambda argv: subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10))
+    try:
+        proc = runner(["/usr/bin/env", "-i", "HOME=%s" % home, "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "/bin/zsh", "-c",
+                       "print -r -- $PATH"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or b"").decode("utf-8", "replace").strip().split(":")
 
 
 def _win_dir_key(text, env=None):
@@ -1396,10 +1429,17 @@ def _win_dir_key(text, env=None):
 
 
 def _notify_environment_change():
-    """Tell running programs that the environment changed (WM_SETTINGCHANGE)."""
+    """Tell running programs that the environment changed: WM_SETTINGCHANGE
+    to every top-level window this session can reach (from an ssh session
+    that may not include the desktop of a person who is logged in). Returns
+    what SendMessageTimeoutW returned (0 = failed or timed out)."""
     import ctypes
+    send = ctypes.windll.user32.SendMessageTimeoutW
+    send.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_uint,
+                     ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = ctypes.c_size_t
     result = ctypes.c_size_t()
-    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
+    return send(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))    # HWND_BROADCAST, SMTO_ABORTIFHUNG
 
 
 def ensure_windows_path(entry, reg=None, notify=None, backup_dir=None, subkey="Environment", env=None):
@@ -1429,13 +1469,27 @@ def ensure_windows_path(entry, reg=None, notify=None, backup_dir=None, subkey="E
     return "added"
 
 
-def ensure_path(os_name=None, home=None):
-    """[(where, "already" | "added")] for this node."""
+def ensure_path(os_name=None, home=None, zsh_entries=None, windows_path=None):
+    """[(where, "already" | "added" | "not seen")] for this node. On macOS a
+    real non-login zsh is asked before and after: "not seen" means the line
+    is in the file and that shell still does not have ~/.local/bin."""
     os_name, home = os_name or this_os(), home or home_dir()
     if os_name == "windows":
-        entry = os.path.join(home, ".local", "bin")
-        return [("the user PATH (%s)" % entry, ensure_windows_path(entry))]
-    return [(path, ensure_startup_path(path)) for path in startup_files(os_name, home)]
+        import ntpath
+        entry = ntpath.join(home, ".local", "bin")
+        if not re.fullmatch(r"[A-Za-z]:\\.+", entry):
+            raise LocalConfigError("cannot tell the absolute path of %r for the user PATH" % entry)
+        return [("the user PATH (%s)" % entry, (windows_path or ensure_windows_path)(entry))]
+    if os_name != "macos":
+        return [(path, ensure_startup_path(path)) for path in startup_files(os_name, home)]
+    zsh_entries = zsh_entries or zsh_path_entries
+    wanted, path = os.path.join(home, ".local", "bin"), startup_files(os_name, home)[0]
+    before = zsh_entries(home)
+    if before is None or wanted in before:
+        return [(path, ensure_startup_path(path, None if before is None else True))]
+    result = ensure_startup_path(path, False)
+    after = zsh_entries(home)
+    return [(path, "not seen" if after is None or wanted not in after else result)]
 
 
 # ---------------------------------------------------------------------------
@@ -1832,10 +1886,17 @@ def admin_main(argv, stdout, stderr, runner=None, now=None):
             return EXIT_OK
         if argv[0] == "path":
             _need(len(argv) == 1, "usage: wol setup path")
+            status = EXIT_OK
             for where, result in ensure_path():
-                stdout.write("PATH: %s\n" % ("already set in %s" % where if result == "already"
-                                             else "added to %s (new shells and terminals see it)" % where))
-            return EXIT_OK
+                if result == "not seen":
+                    stderr.write("wol: the line is in %s, but a non-login shell still has no ~/.local/bin on its PATH "
+                                 "(something after it in the startup files resets PATH?)\n" % where)
+                    status = EXIT_FAIL
+                else:
+                    stdout.write("PATH: %s\n" % ("already set in %s" % where if result == "already" else
+                                                 "added to %s (programs started from now on get it; a terminal that is "
+                                                 "already open has to be closed first)" % where))
+            return status
         if argv[0] == "authorize":
             pubkey = " ".join(argv[1:]).strip()           # quoted as one argument or split by the shell
             _need(PUBKEY_RE.fullmatch(pubkey) is not None,

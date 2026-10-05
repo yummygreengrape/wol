@@ -34,7 +34,9 @@ To run `wol` over ssh as a one-line command (`ssh <node> wol <name>`), `~/.local
 non-login shells too. `wol setup install` takes care of it (it runs `wol setup path` on the node): on macOS a line in
 `~/.zshenv` (`~/.zprofile` is read by login shells only), on Linux in `~/.profile` and `~/.bashrc`, on Windows the
 absolute path appended to the user PATH, with the registry value's type kept and the old value saved in
-`~/.config/wol/user-path-backup-<time>.txt`. Nothing is changed where it is already there. On Linux this has not
+`~/.config/wol/user-path-backup-<time>.txt`. Nothing is changed where it is already there: on macOS a non-login
+zsh is asked for its PATH, so any way of setting it counts. On Windows a terminal that is already open keeps the
+old PATH until it is closed. On Linux this has not
 been run on a real node, and a `~/.bashrc` that returns early for non-interactive shells will not reach the line.
 
 ## Use
@@ -75,7 +77,8 @@ wol setup trust <node>                                          first contact: r
 
 `setup install` first looks at the destination: if a `wol` is already there that is not this program, nothing is
 copied and it says what can be done (`--name wol-next` to install next to it, `--replace` to keep the old file as
-`wol.bash-bak`).
+`wol.bash-bak`, on Windows `wol.cmd.bash-bak`). The last step runs `wol --version` there the way a one-line ssh
+command would; it fails if that does not answer as the version just installed.
 
 The wol key has no passphrase (nodes sync without a person present); what protects it is the authorized_keys line,
 which limits the key to `wol serve` (`restrict,command=...`). It contains the absolute path of that

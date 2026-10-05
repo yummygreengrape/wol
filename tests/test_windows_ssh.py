@@ -205,6 +205,8 @@ class RemoteSshUsesRunCapturedTest(unittest.TestCase):
             self.calls.append((argv[0], timeout))
             if argv[0] == "ssh-keygen":
                 return Proc(0, b"192.0.2.3 ED25519 SHA256:" + b"x" * 43 + b"\n")
+            if argv[-1].endswith("--version"):
+                return Proc(0, ("wol %s (inventory format 1, protocol 1)\n" % wol.VERSION).encode())
             return Proc(0, b"OK 1\n{}\n")
         self.patch = mock.patch.object(wol, "run_captured", fake)
         self.patch.start()

@@ -5,6 +5,7 @@ there, ends with the one-line ssh command, and reports failures."""
 
 import io
 import os
+import sys
 import unittest
 
 from helpers import wol
@@ -16,6 +17,7 @@ class Proc:
 
 
 LOOK, MKDIR, COPY, LAUNCHER, PATH, VERSION = range(6)       # the order of the install steps
+VERSION_LINE = ("wol %s (inventory format 1, protocol 1)\n" % wol.VERSION).encode()
 
 
 def remote(step):
@@ -65,14 +67,14 @@ class InstallTest(unittest.TestCase):
 
         def runner(argv, data):
             calls.append((argv, data))
-            return Proc(0, b"wol 0.1.0 (inventory format 1, protocol 1)\n")
+            return Proc(0, VERSION_LINE)
         out = io.StringIO()
         status = wol.run_install(wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s"), runner, out)
         self.assertEqual(status, wol.EXIT_OK)
         self.assertEqual([c[0][0] for c in calls], ["ssh", "ssh", "scp", "ssh", "ssh", "ssh"])
         self.assertIsNotNone(calls[LAUNCHER][1])
         self.assertIn(b"#!/bin/sh", calls[LAUNCHER][1])
-        self.assertIn("installed: wol 0.1.0", out.getvalue())
+        self.assertIn("installed: wol %s" % wol.VERSION, out.getvalue())
 
     def test_run_install_stops_at_first_failure(self):
         calls = []
@@ -193,7 +195,7 @@ class LookBeforeCopyTest(unittest.TestCase):
 
         def runner(argv, data):
             calls.append(argv)
-            return Proc(3, b"", err) if len(calls) - 1 == fail_at else Proc(0, b"wol 0.2.0\n")
+            return Proc(3, b"", err) if len(calls) - 1 == fail_at else Proc(0, VERSION_LINE)
         out = io.StringIO()
         return wol.run_install(steps, runner, out), calls, out.getvalue()
 
@@ -250,6 +252,82 @@ class LookBeforeCopyTest(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(os.path.join(home, ".local", "bin"))), before)   # looking changed nothing
             with open(target) as fh:
                 self.assertIn("some other script", fh.read())
+        finally:
+            shutil.rmtree(home)
+
+    def test_the_last_step_must_answer_as_this_version(self):
+        steps = wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s")
+        for answer in (b"wol 0.1.0 (inventory format 1, protocol 1)\n", b"wol: unknown host --version\n", b""):
+            out = io.StringIO()
+            status = wol.run_install(steps, lambda argv, data, a=answer: Proc(0, a), out)
+            self.assertEqual(status, wol.EXIT_FAIL, answer)
+            self.assertIn("not as this version", out.getvalue())
+            self.assertIn("PATH", out.getvalue())
+            self.assertNotIn("installed:", out.getvalue())
+
+    def test_a_last_step_that_finds_no_command_points_at_the_path(self):
+        steps = wol.install_steps("user@192.0.2.3", "macos", "wol", source="/s")
+        status, calls, out = self.run_install(steps, fail_at=VERSION, err=b"zsh:1: command not found: wol\n")
+        self.assertEqual((status, len(calls)), (wol.EXIT_FAIL, 6))
+        self.assertIn("command not found", out)
+        self.assertIn("wol setup path", out)
+        status, calls, out = self.run_install(steps, fail_at=COPY, err=b"scp: failed\n")    # other steps: no such hint
+        self.assertNotIn("wol setup path", out)
+
+    def test_the_refusal_names_the_backup_file_that_would_be_made(self):
+        self.assertIn("keep it as wol.bash-bak", wol._not_ours_text("wol", "~/.local/bin/wol", False))
+        self.assertIn("keep it as wol.cmd.bash-bak", wol._not_ours_text("wol", "wol.cmd", False))
+        win = remote(wol.install_steps("User@192.0.2.10", "windows", "wol-next", source="/s")[LOOK])
+        self.assertIn("wol-next.cmd.bash-bak", win)
+
+    @unittest.skipUnless(sys.platform.startswith("win"), "PowerShell steps need Windows")
+    def test_the_windows_steps_really_work_in_powershell(self):
+        import shutil
+        import subprocess
+        import tempfile
+        home = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(home, ".local", "bin"))
+            target = os.path.join(home, ".local", "bin", "wol.cmd")
+            drive, tail = os.path.splitdrive(home)
+            env = dict(os.environ, USERPROFILE=home, HOMEDRIVE=drive, HOMEPATH=tail)
+
+            def run(step, replace=False, name="wol"):
+                item = wol.install_steps("User@192.0.2.10", "windows", name, source="/s", replace=replace)[step]
+                data = item[1].encode() if isinstance(item, tuple) else None
+                return subprocess.run(remote(item), shell=True, env=env, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(run(LOOK).returncode, 0)                          # nothing there yet
+            r = run(LAUNCHER)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(target) as fh:
+                self.assertIn("share\\wol\\wol.py", fh.read())
+            self.assertEqual(run(LOOK).returncode, 0)                          # ours
+            with open(target, "w") as fh:
+                fh.write("@echo some other script\n")
+            before = sorted(os.listdir(os.path.dirname(target)))
+            r = run(LOOK)
+            self.assertEqual(r.returncode, 3)
+            self.assertIn(b"--name wol-next", r.stderr)
+            self.assertIn(b"wol.cmd.bash-bak", r.stderr)
+            self.assertEqual(run(LAUNCHER).returncode, 3)                      # the write step refuses too
+            self.assertEqual(sorted(os.listdir(os.path.dirname(target))), before)
+            with open(target) as fh:
+                self.assertIn("some other script", fh.read())
+            self.assertEqual(run(LOOK, replace=True).returncode, 0)
+            r = run(LAUNCHER, replace=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(target + ".bash-bak") as fh:
+                self.assertIn("some other script", fh.read())
+            with open(target) as fh:
+                self.assertIn("share\\wol\\wol.py", fh.read())
+            with open(target, "w") as fh:
+                fh.write("@echo yet another script\n")
+            r = run(LOOK, replace=True)                                        # a backup is already there
+            self.assertEqual(r.returncode, 3)
+            self.assertIn(b"already there", r.stderr)
+            self.assertEqual(run(LAUNCHER, replace=True).returncode, 3)
+            with open(target + ".bash-bak") as fh:
+                self.assertIn("some other script", fh.read())                  # the backup was not overwritten
         finally:
             shutil.rmtree(home)
 
