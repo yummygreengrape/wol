@@ -75,8 +75,10 @@ Run it on a machine whose normal ssh already reaches the new one without typing 
 sshd on there, are yours to set up). It asks for the name, the ssh destination (an ssh alias of this machine is
 turned into `user@host`, which is what the other nodes use), the OS and the router, and then:
 
-- (a) installs wol there and puts it on the PATH (if another version of wol is there, it asks first), (b) gives the
-  node its name,
+- (a) installs wol there and puts it on the PATH. A wol there that says it is another version is replaced only
+  after asking; a machine that does not answer the question at all (no wol, or one from before 0.2) gets this
+  version without asking; an answer that cannot be read stops the run and nothing is installed. (b) gives the node
+  its name,
 - (c) creates the node's own wol key, after asking. The key has no passphrase; what limits it is the line it is
   registered with,
 - (d) registers the keys both ways. Every `restrict,command=...` line is shown first and added only after `y`; the
@@ -88,7 +90,9 @@ turned into `user@host`, which is what the other nodes use), the OS and the rout
   its own file: "not changed" is a to-do and the run goes on; put back, not put back, or no clear answer stops it
   (in the last two cases it says that the file has to be looked at),
 - (f) adds the node to the list and sends the list, (e) records the host keys in both directions and shows the
-  fingerprints to compare (where the wol key is not let in yet, e.g. because you declined a line, that is a to-do),
+  fingerprints to compare. Where the wol key is not let in yet (you declined a line, the node refused to change its
+  file, this node has no wol key) that is a to-do; any other failure of this node's first contact, such as a host
+  key that is not the one already recorded, stops the run before another node is told to contact that address,
 - (g) asks whether the node is also a device that can be woken.
 
 Steps that are already done are skipped, so the same command can be run again: after a failure, or later for a node
@@ -98,8 +102,10 @@ such a node becomes a to-do with the reason. If the key also has another line in
 options), it says so: sshd goes by the first line that accepts a key.
 `wol remove node <name>` takes the entry out of the list and, if you say so, the node's key line out of the other
 nodes' `authorized_keys`: only `restrict,command=... serve` lines with that node's key, each shown first, with the
-same login check. If the key cannot be read from the node any more, a node's single line with the comment
-`wol@<name>` is offered instead; with none or several, nothing is removed there and it says what to look at.
+same login check on the other nodes (not for this node's own file: you are in front of it). If a change had to be
+put back or it is not known what happened to a file, the entry stays in the list and the command can be run again.
+If the key cannot be read from the node any more, a node's single line with the comment `wol@<name>` is offered
+instead; with none or several, nothing is removed there and it says what to look at.
 
 ## Set up a node by hand
 

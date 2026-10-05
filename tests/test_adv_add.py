@@ -143,6 +143,8 @@ class HostileNodeAnswersTest(_NodeBase):
                     self.mini.line_for(key_of("mini")),                         # another key than the one that was sent
                     self.mini.line_for(key_of("nas", "wol@nas extra")), good + " trailing",
                     good.replace("/usr/bin/python3", "/usr/bin/python3;id"), good.replace("/opt/wol/wol.py", "/opt/my wol/wol.py"),
+                    good.replace("/opt/wol/wol.py", '/opt/wol/wol.py",pty,command="/bin/sh'),    # an option hidden in the path
+                    good.replace("/usr/bin/python3", '/bin/sh",command="/usr/bin/python3'),
                     good.replace("/usr/bin/python3", "C:\\Python\\python.exe"),  # a Windows path from a macOS node
                     good + "\n" + key_of("mini"), key_of("nas"), "", "\x1b[2J" + good, "command=\"/bin/sh\" " + key_of("nas")):
             self.fleet.calls.clear()
@@ -183,6 +185,9 @@ class HostileNodeAnswersTest(_NodeBase):
         self.assertNotIn("nas;id", out.getvalue() + err.getvalue())            # nor shown
         self.assertIn("odd 'node' in the node's answer", err.getvalue())
         self.assertEqual(self.fleet.words("name"), [])
+        self.assertIn("nothing was installed over it", err.getvalue())         # an answer that cannot be read is not "no wol"
+        self.assertEqual(self.fleet.words("install"), [])
+        self.assertNotIn("installing", out.getvalue())
 
     def test_terminal_control_characters_from_a_node_are_not_printed(self):
         real = self.fleet.answer

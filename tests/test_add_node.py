@@ -66,6 +66,10 @@ class Fleet:
         self.odd_failure = {}                 # machine name -> standard output of a changing step that failed oddly
         self.nothing_to_do = {}               # machine name -> what a changing step that found nothing to change says
         self.put_back_anyway = set()          # machine names that put the change back although a login confirmed
+        self.warns = set()                    # machine names whose changing step writes a warning before its result
+        self.check_says = {}                  # machine name -> what authorize --check answers instead
+        self.keygen_does_nothing = False      # keygen says it worked, and there is still no key
+        self.host_key_changed = set()         # destinations whose host key is not the one recorded
 
     def add(self, dest, machine):
         self.machines[machine.name] = machine
@@ -100,8 +104,10 @@ class Fleet:
             self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
             target = self.by_dest.get(dest)
             registered = target is None or key_of("laptop").split()[1] in target.lines
+            if dest in self.host_key_changed:
+                return Proc(255, err="@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.")
             if dest in self.trust_fails or not registered:   # the wol key is let in only where this node's line is
-                return Proc(255, err="Permission denied (publickey).")
+                return Proc(255, err="%s: Permission denied (publickey)." % dest)
             self.known_hosts.add(host)
             return Proc(0, "OK inventory\n{}\n")
         m = self.by_dest[dest]
@@ -138,6 +144,8 @@ class Fleet:
             m.node = step.split()[1]
             return Proc(0, "node name: set to %s\n" % m.node)
         if step == "keygen":
+            if self.keygen_does_nothing:
+                return Proc(0, "wol key: created\n")
             m.pubkey = key_of(m.name, "wol@whatever")
             return Proc(0, "wol key: created\n")
         if word == "trust":
@@ -167,6 +175,8 @@ class Fleet:
         pubkey = (data or b"").decode().strip()
         blob = pubkey.split()[1] if len(pubkey.split()) > 1 else ""
         if step == "authorize --check":
+            if m.name in self.check_says:
+                return Proc(0, self.check_says[m.name])
             if m.name in self.differs:
                 return Proc(0, "differs\n")
             return Proc(0, ("present" if blob in m.lines else "absent") + "\n")
@@ -199,7 +209,9 @@ class Fleet:
             else:
                 m.lines.pop(blob, None)
             if event.wait(1.5) and m.name not in self.put_back_anyway:
-                return Proc(0, "authorized_keys: changed; a new login was confirmed\n")
+                warning = ("authorized_keys: WARNING: this key also has a line in this file that is not the wol line\n"
+                           if m.name in self.warns else "")
+                return Proc(0, warning + "authorized_keys: changed; a new login was confirmed\n")
             m.lines = before
             return Proc(3, "authorized_keys: no new login confirmed within 30s; %s\n" % wol.PUT_BACK_TEXT)
         return Proc(2, err="wol: unknown step")
@@ -518,13 +530,55 @@ class RerunTest(_Base):
 
     def test_this_node_without_a_wol_key_is_a_to_do(self):
         os.remove(wol.key_path() + ".pub")
-        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4)
+        os.remove(wol.key_path())
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)     # the rest is done; this is left to do
         self.assertIn("this node has no wol key", out)
         self.assertNotIn(key_of("laptop").split()[1], self.nas.lines)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*run here: wol setup trust nas")
+        self.assertEqual([c for c in self.fleet.calls if c["step"].startswith("wol-key")], [])    # no ssh without the key
+
+    def test_a_new_node_that_refuses_to_change_its_file_is_a_to_do_and_so_is_the_first_contact(self):
+        self.fleet.refuse["nas"] = "authorized_keys is a symbolic link; change the file it points to by hand"
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5 + ["n"])
+        self.assertEqual((status, self.left), (wol.EXIT_OK, []), out + err)
+        self.assertEqual(self.nas.lines, {})
+        self.assertIn("nas: authorized_keys was not changed", out)
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on nas, wol did not change authorized_keys")
+        self.assertRegex(out, r"left to do by hand:(.|\n)*run here: wol setup trust nas")
+
+    def test_a_host_key_that_is_not_the_recorded_one_stops_the_run(self):
+        self.fleet.host_key_changed.add("admin@192.0.2.9")
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 5)
+        self.assertEqual(status, wol.EXIT_FAIL)                                 # not a to-do: the user has to look first
+        self.assertIn("Host key verification failed", err)
+        self.assertIn("first contact with nas using the wol key failed", err)
+        self.assertEqual(self.mini.trusted, set())                              # no other node was told to trust that address
+        self.assertNotIn("run here: wol setup trust nas", out)
+        self.assertIn("not done yet: listed", out)
+
+    def test_an_answer_to_the_check_that_is_not_one_of_the_three_words_is_a_to_do(self):
+        self.fleet.check_says["mini"] = "maybe\n"
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertNotIn(key_of("nas").split()[1], self.mini.lines)
+        self.assertEqual([c for c in self.fleet.calls if c["node"] == "mini" and "--apply" in c["step"]], [])
+        self.assertRegex(out, r"left to do by hand:(.|\n)*on mini, add the wol line for nas's key")
+
+    def test_a_key_that_is_still_not_there_after_creating_it_stops(self):
+        self.fleet.keygen_does_nothing = True
+        status, out, err = self.run_add(self.NEW + ["y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("creating the key on nas failed", err)
+        self.assertNotIn("  created", out)
+        self.assertEqual(self.fleet.words("authorize"), [])
 
     def test_a_node_that_does_not_accept_requests_gets_no_keys_registered_on_it(self):
         status, out, err = self.run_add(["old", "y", "y", "n"])                 # it is in the list: its key on this node and mini
         self.assertEqual(self.old.lines, {})
+        self.assertNotIn("old", self.mini.trusted)                              # nobody sends it requests: no first contact
+        self.assertEqual([c for c in self.fleet.calls if c["node"] == "mini" and c["step"] == "trust old"], [])
         self.assertFalse([c for c in self.fleet.calls if c["node"] == "old" and c["step"].startswith("authorize")])
         self.assertIn(key_of("old").split()[1], self.mini.lines)
 
@@ -640,6 +694,14 @@ class LoginConfirmationTest(_Base):
         self.assertIn("mini: authorized_keys: the line is already there; nothing was changed", out)
         self.assertNotIn("mini: authorized_keys: changed", out)                  # no login was confirmed: none is claimed
         self.assertEqual(self.confirms_on("mini"), [])                          # nothing was replaced: no confirming login
+
+    def test_a_warning_the_node_writes_before_its_result_is_shown(self):
+        self.fleet.warns.add("mini")
+        self.win.reachable = False
+        status, out, err = self.run_add(self.NEW + ["y"] + ["y"] * 4 + ["n"])
+        self.assertEqual(status, wol.EXIT_OK, out + err)
+        self.assertIn("mini: authorized_keys: WARNING: this key also has a line in this file that is not the wol line", out)
+        self.assertIn("mini: authorized_keys: changed; a new login was confirmed", out)
 
     def test_what_the_node_says_decides_not_what_the_confirming_login_answered(self):
         self.fleet.put_back_anyway.add("mini")                                  # the login said "confirmed", the node put it back

@@ -203,6 +203,22 @@ class RemoveNodeKeysTest(_Base):
         self.assertNotIn(self.blob, self.old.lines)
         self.assertIs(wol.serve_lines_of, real)
 
+    def test_with_the_comment_way_an_unreadable_own_file_or_an_unanswered_question_is_a_to_do_too(self):
+        from unittest import mock
+        self.mini.reachable = False                                             # the key cannot be read: comment candidates
+
+        def unreadable(comment, path=None):
+            raise PermissionError("Permission denied: authorized_keys")
+        self.fleet.fail["authorize --candidates mini"] = "win"                  # answers, but not the question (exit 3)
+        with mock.patch.object(wol, "serve_line_candidates", unreadable):
+            failed, out, err = self.run_remove(["y", "y", "y"])
+        self.assertEqual(failed, None, out + err)
+        self.assertRegex(out, r"- on laptop, remove the wol line with the comment wol@mini")
+        self.assertIn("win: wol there did not answer the question", out)        # not "not reachable": ssh got there
+        self.assertNotIn("win: not reachable", out)
+        self.assertRegex(out, r"- on win, remove the wol line with the comment wol@mini")
+        self.assertNotIn(self.blob, self.old.lines)                             # the remaining node was still done
+
     def test_inside_an_ssh_session_it_says_to_check_the_login_first(self):
         self.env = {"SSH_CONNECTION": "192.0.2.50 50000 192.0.2.7 22"}
         failed, out, err = self.run_remove(["y", "n", "n"])

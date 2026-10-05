@@ -2416,6 +2416,10 @@ CONFIRM_RETRY = 1.0
 SERVE_LINE_FULL_RE = re.compile(r'restrict,command="(\S+) -I (\S+) serve" (\S+ \S+ \S+)')
 
 
+SSH_DENIED_TEXT = "Permission denied"         # what ssh prints when no offered key is let in
+NO_KEY_TEXT = "(wol setup keygen)"            # the end of this node's own "wol key ... not found" message
+
+
 class StepFailed(Exception):
     """A step of add node / remove node could not be done; the text says what to do."""
 
@@ -2525,24 +2529,30 @@ class NodeSetup:
         return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace"), _clean(err[-1]) if err else ""
 
     def probe(self, dest, os_name):
+        return self.probe_answer(dest, os_name)[:2]
+
+    def probe_answer(self, dest, os_name):
+        """(what the node says about itself or None, why not, whether the
+        step answered at all). No answer is what a machine without wol gives;
+        an answer that cannot be read is something else."""
         status, text, err = self.run(dest, os_name, ["probe"])
         if status != EXIT_OK:
-            return None, err or "exit %s" % status
+            return None, err or "exit %s" % status, False
         try:
-            return parse_probe(text), ""
+            return parse_probe(text), "", True
         except InventoryError as exc:
-            return None, str(exc)
+            return None, str(exc), True
 
     def reach(self, name, data):
         return admin_ssh_dest(name, data["ssh"], self.alias_target)
 
     # -- registering one key on one node -----------------------------------------
 
-    def register(self, holder, holder_data, pubkey, whose, action="add"):
-        """Add (or remove) the serve line of `pubkey` (the key of node
-        `whose`) in the authorized_keys of node `holder`. Returns "done",
-        "already" or "skipped"; raises StepFailed when the change was put back."""
-        verb = "add" if action == "add" else "remove"
+    def register(self, holder, holder_data, pubkey, whose):
+        """Add the serve line of `pubkey` (the key of node `whose`) to the
+        authorized_keys of node `holder`. Returns "done", "already" or
+        "skipped"; raises StepFailed when the change was put back or what
+        happened to the file is not known."""
         if holder == self.me:
             python, body = serve_paths()
             line = authorized_key_line(pubkey, python, body, this_os())
@@ -2554,8 +2564,8 @@ class NodeSetup:
             state = text.strip()
             if status != EXIT_OK or state not in ("present", "absent", "differs"):
                 self.say("  %s: %s (%s)" % (holder, self.why_no_answer(status), err or "exit %s" % status))
-                self.later("on %s, %s the wol line for %s's key: run this command again when %s can be reached, or run "
-                           "there: wol setup authorize '%s' and edit authorized_keys" % (holder, verb, whose, holder, pubkey))
+                self.later("on %s, add the wol line for %s's key: run this command again when %s can be reached, or run "
+                           "there: wol setup authorize '%s' and edit authorized_keys" % (holder, whose, holder, pubkey))
                 return "skipped"
             status, text, err = self.run(dest, os_name, ["authorize", "--print"], pubkey.encode() + b"\n")
             if status != EXIT_OK:
@@ -2567,24 +2577,21 @@ class NodeSetup:
             self.later("on %s, remove the old wol line of %s's key from authorized_keys, then run this command again"
                        % (holder, whose))
             return "skipped"
-        if (state == "present") == (action == "add"):
-            self.say("  %s: %s (already)" % (holder, "the line for %s's key is there" % whose if action == "add"
-                                           else "no line for %s's key" % whose))
+        if state == "present":
+            self.say("  %s: the line for %s's key is there (already)" % (holder, whose))
             return "already"
-        self.say("  %s: this line would be %s %s:\n      %s" % (holder, "added to" if action == "add" else "removed from",
-                                                           where, _clean(line, 2000)))
-        if not _ask_yes(self.ask, "  %s it on %s?" % ("Add" if action == "add" else "Remove", holder)):
-            self.later("on %s, %s this line %s authorized_keys yourself:  %s" % (
-                holder, verb, "to" if action == "add" else "from", line))
+        self.say("  %s: this line would be added to %s:\n      %s" % (holder, where, _clean(line, 2000)))
+        if not _ask_yes(self.ask, "  Add it on %s?" % holder):
+            self.later("on %s, add this line to authorized_keys yourself:  %s" % (holder, line))
             return "skipped"
         if holder == self.me:
-            if self.change_here(action, pubkey) == "skipped":
+            if self.change_here("add", pubkey) == "skipped":
                 return "skipped"
             if self.env.get("SSH_CONNECTION"):
                 self.say("  this node's authorized_keys was changed from inside an ssh session: before closing this session, "
                          "open a new connection to this node and check that you can still log in")
             return "done"
-        return self.confirm_remote(holder, dest, os_name, action, pubkey)
+        return self.confirm_remote(holder, dest, os_name, "add", pubkey)
 
     @staticmethod
     def why_no_answer(status):
@@ -2654,8 +2661,9 @@ class NodeSetup:
         said = _clean(text.strip().splitlines()[-1], 600) if text.strip() else ""
         # What happened is what the node itself says about its file (exit status and its fixed phrases), never
         # what the confirming logins answered.
-        if status == EXIT_OK:
-            self.say("  %s: %s" % (holder, said or "done"))
+        if status == EXIT_OK:                     # every line the node wrote: a warning comes before the result
+            for row in [_clean(row, 600) for row in text.splitlines() if row.strip()][-8:] or ["done"]:
+                self.say("  %s: %s" % (holder, row))
             return "done"
         if NOT_PUT_BACK_TEXT in text:
             raise StepFailed("%s: %s" % (holder, said))
@@ -2817,7 +2825,11 @@ class NodeSetup:
         os_name = data["os"]
 
         self.say("(a) wol on %s" % name)
-        seen, why = self.probe(dest, os_name)
+        seen, why, answered = self.probe_answer(dest, os_name)
+        if seen is None and answered:             # something is there and answers, but not as this version expects
+            raise StepFailed("wol on %s answered with something this version cannot read (%s); nothing was installed "
+                             "over it. Look at what is there; to replace it yourself: wol setup install %s --os %s"
+                             % (name, why, dest, os_name))
         if seen is None or seen["sha256"] != file_sha256(self.source):
             if seen is not None and seen["sha256"] is not None:      # wol is there, but not this file: it may be newer
                 self.say("  another version of wol is there (it says %s; this node has %s)" % (seen["wol"], VERSION))
@@ -2948,9 +2960,18 @@ class NodeSetup:
         status = admin_main(["trust", name], out, out, runner=self.runner, now=self.now)
         for line in out.getvalue().splitlines()[:4]:
             self.say("  %s" % _clean(line))
-        if status != EXIT_OK:                     # e.g. this node's key line is not on that node (declined, refused)
-            self.say("  this node could not reach %s with the wol key" % name)
+        if status == EXIT_OK:
+            return
+        said = out.getvalue()
+        if SSH_DENIED_TEXT in said or NO_KEY_TEXT in said:     # this node's key line is not there (declined, refused), or
+            self.say("  this node could not reach %s with the wol key" % name)     # this node has no wol key yet
             self.later("when this node's key line is on %s, run here: wol setup trust %s" % (name, name))
+            return
+        # Anything else (the host key is not the one recorded, no answer): nothing is assumed, and no other node is
+        # told to make its own first contact with that address before the user has looked.
+        raise StepFailed("this node's first contact with %s using the wol key failed (%s). If ssh says the host key "
+                         "changed, find out why before going on; then run this command again"
+                         % (name, _clean(said.strip().splitlines()[-1]) if said.strip() else "no message"))
 
     def trust_from(self, holder, dest, os_name, target):
         if holder == self.me:
