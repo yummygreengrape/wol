@@ -49,6 +49,34 @@ QUSER_USERS = (" USERNAME              SESSIONNAME        ID  STATE   IDLE TIME 
                " bob                   rdp-tcp#0           2  Active          .  10/5/2026 9:30 AM\r\n"
                " carol                                     3  Disc         1:05  10/4/2026 8:00 PM\r\n")
 WIN_VALUES = ("C:\\Windows\\System32", "C:\\Windows", "PC1")
+
+# The switch for shutdown and reboot (`wol setup power on`) is a file in the account's real home. No test may read,
+# make or remove that one: for this whole module the home is a temporary folder, with the switch turned on.
+_HOME = {}
+
+
+def setUpModule():
+    _HOME["folder"] = tempfile.mkdtemp()
+    _HOME["patch"] = mock.patch.object(wol, "account_home", lambda: _HOME["folder"])
+    _HOME["patch"].start()
+    set_switch(True)
+
+
+def tearDownModule():
+    _HOME["patch"].stop()
+    shutil.rmtree(_HOME["folder"], True)
+
+
+def set_switch(on):
+    path = wol.power_flag_path()
+    assert path.startswith(_HOME["folder"]), path                # never the real one
+    if os.path.lexists(path):
+        shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+    if on:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("on\n")
+    return path
 TRAPS = {"PATH": "/trap/bin", "SystemRoot": "C:\\trap", "windir": "C:\\trap", "COMPUTERNAME": "TRAP", "LC_ALL": "xx_XX",
          "IFS": "trap-ifs", "LD_PRELOAD": "/trap/lib.so", "DYLD_INSERT_LIBRARIES": "/trap/lib.dylib"}
 
@@ -104,7 +132,7 @@ class RequestFormTest(unittest.TestCase):
 class WhoTest(_Base):
     def test_macos_answers_with_names_and_kinds_only(self):
         status, first, body = self.serve("wol/1 who")
-        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 0"))
+        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 0 power on"))
         self.assertEqual(body, "user alice console\nuser alice terminal\nuser bob remote\n")
         for leaked in ("192.0.2.50", "Oct", "22:49", "ttys003"):                  # no address, no time, no tty name
             self.assertNotIn(leaked, first + body)
@@ -117,7 +145,7 @@ class WhoTest(_Base):
 
     def test_nobody_on_macos_is_exit_0_with_nothing_printed_and_a_failed_who_is_an_error(self):
         self.query_answer = (0, b"", b"")
-        self.assertEqual(self.serve("wol/1 who")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0"))
+        self.assertEqual(self.serve("wol/1 who")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0 power on"))
         self.query_answer = (1, b"", b"who: /var/run/utmpx: No such file or directory\n")     # made up, not real output
         status, first, body = self.serve("wol/1 who")
         self.assertEqual(status, wol.EXIT_FAIL)
@@ -126,7 +154,7 @@ class WhoTest(_Base):
 
     def test_windows_nobody_only_in_the_form_that_was_measured(self):
         self.query_answer = QUSER_NOBODY
-        self.assertEqual(self.serve("wol/1 who", "windows")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0"))
+        self.assertEqual(self.serve("wol/1 who", "windows")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0 power on"))
         for odd in ((0, b"", b""), (1, b"", b""), (1, b"", b"Error 5 getting session names\r\n"),
                     (0, b"", b"No User exists for *\r\n"), (2, b"  \r\n", b"No User exists for *\r\n"),
                     (0, b" USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\r\n", b"")):
@@ -138,14 +166,14 @@ class WhoTest(_Base):
     def test_windows_users(self):
         self.query_answer = (0, QUSER_USERS.encode(), b"")
         status, first, body = self.serve("wol/1 who", "windows")
-        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 0"))
+        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 0 power on"))
         self.assertEqual(body, "user alice console\nuser bob remote\nuser carol disconnected\n")
         for leaked in ("9:12", "10/5/2026", "rdp-tcp#0", "Active", ">"):
             self.assertNotIn(leaked, body)
         self.query_answer = (1, QUSER_USERS.encode(), b"")                      # rows are read whatever the exit status
-        self.assertEqual(self.serve("wol/1 who", "windows")[1], "OK who users 3 unparsed 0")
+        self.assertEqual(self.serve("wol/1 who", "windows")[1], "OK who users 3 unparsed 0 power on")
         self.query_answer = (1, QUSER_USERS.encode(), b"No User exists for *\r\n")    # ... and whatever standard error says:
-        self.assertEqual(self.serve("wol/1 who", "windows")[1], "OK who users 3 unparsed 0")    # rows on stdout are not "nobody"
+        self.assertEqual(self.serve("wol/1 who", "windows")[1], "OK who users 3 unparsed 0 power on")    # rows on stdout are not "nobody"
 
     def test_a_session_that_cannot_be_read_is_counted_never_dropped(self):
         rows = QUSER_USERS + (" john doe              console             4  Active      none   10/5/2026 9:40 AM\r\n"    # a blank
@@ -153,12 +181,12 @@ class WhoTest(_Base):
                               " services                                  x\r\n")
         self.query_answer = (0, rows.encode("cp949", "replace"), b"")           # as an OEM code page would send it
         status, first, body = self.serve("wol/1 who", "windows")
-        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 3"))
+        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 3 power on"))
         self.assertEqual(body.count("\n"), 3)
         self.query_answer = (0, b"  leading blank line  console  Oct  1 22:49\nx\n" + b"n" * 65 + b" console Oct  1 22:49\n", b"")
-        self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 3")    # macOS: odd line, short line, long name
+        self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 3 power on")    # macOS: odd line, short line, long name
         self.query_answer = (0, b"n" * 64 + b" console Oct  1 22:49\n", b"")
-        self.assertEqual(self.serve("wol/1 who")[1:], ("OK who users 1 unparsed 0", "user %s console\n" % ("n" * 64)))    # 64 is still a name
+        self.assertEqual(self.serve("wol/1 who")[1:], ("OK who users 1 unparsed 0 power on", "user %s console\n" % ("n" * 64)))    # 64 is still a name
 
     def test_who_cannot_be_run(self):
         self.query_answer = wol.RequestError("query-failed", "cannot run quser.exe (FileNotFoundError)", wol.EXIT_FAIL)
@@ -411,7 +439,7 @@ class CommandTest(unittest.TestCase):
             entry("dev", "deaf", dev(0x16)), entry("node", "deaf", dict(win, ssh="User@192.0.2.22", accept=False)),
             entry("dev", "gone", dev(0x17)), entry("node", "gone", dict(win, ssh="User@192.0.2.23"), deleted=True)), NOW))
         self.sent, self.prompts, self.events, self.shown_when_asked = [], [], [], []
-        self.who = (0, "OK who users 0 unparsed 0", b"", "")
+        self.who = (0, "OK who users 0 unparsed 0 power on", b"", "")
         self.answer = None                        # what the node says to shutdown / reboot (default: OK)
         self.states = []                          # what the check says, call by call; the last one repeats
 
@@ -567,7 +595,7 @@ class CommandTest(unittest.TestCase):
         self.assertIn("wol/1 shutdown", self.requests())
 
     def test_someone_logged_in_means_one_more_question_with_no_as_the_default(self):
-        self.who = (0, "OK who users 2 unparsed 0", b"user alice console\nuser bob remote\n", "")
+        self.who = (0, "OK who users 2 unparsed 0 power on", b"user alice console\nuser bob remote\n", "")
         self.states = [False]
         for answers, goes_on in ((["pc"], False), (["pc", ""], False), (["pc", "n"], False), (["pc", "pc"], False),
                                  (["pc", "y"], True), (["pc", "YES"], True)):
@@ -585,7 +613,7 @@ class CommandTest(unittest.TestCase):
                 self.assertIn("cancelled; nothing was sent", out)
 
     def test_sessions_that_could_not_be_read_count_as_someone_being_there(self):
-        self.who = (0, "OK who users 0 unparsed 2", b"", "")
+        self.who = (0, "OK who users 0 unparsed 2 power on", b"", "")
         status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
         self.assertIn("logged in on pc: 2 session(s) wol could not read", out)
         self.assertEqual((len(self.prompts), self.requests()), (2, ["wol/1 who"]))
@@ -597,14 +625,14 @@ class CommandTest(unittest.TestCase):
                                         "pc refused: query-failed", None),
                                        ((255, "", b"", "ssh: connect to host 192.0.2.10 port 22: Operation timed out"), "cannot be reached", 255),
                                        ((0, "OK inventory", b"{}", ""), "not an answer to this request", None),
-                                       ((0, "OK who users 1 unparsed 0", b"", ""), "not an answer to this request", None),
-                                       ((0, "OK who users 0 unparsed 0", b"user alice console\n", ""), "not an answer", None),
-                                       ((0, "OK who users 1 unparsed 0", b"user alice console extra\n", ""), "not an answer", None),
-                                       ((0, "OK who users 1 unparsed 0", b"user alice root\n", ""), "not an answer", None),
-                                       ((0, "OK who users 1 unparsed 0", b"user ali\x1b[31mce console\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0 power on", b"", ""), "not an answer to this request", None),
+                                       ((0, "OK who users 0 unparsed 0 power on", b"user alice console\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0 power on", b"user alice console extra\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0 power on", b"user alice root\n", ""), "not an answer", None),
+                                       ((0, "OK who users 1 unparsed 0 power on", b"user ali\x1b[31mce console\n", ""), "not an answer", None),
                                        ((0, "OK who users 0 unparsed 0 ", b"", ""), "not an answer", None),
                                        ((0, "OK who users 0 unparsed x", b"", ""), "not an answer", None),
-                                       ((3, "OK who users 0 unparsed 0", b"", ""), "cannot be reached", 3)):
+                                       ((3, "OK who users 0 unparsed 0 power on", b"", ""), "cannot be reached", 3)):
             self.sent.clear()
             self.prompts.clear()
             self.who = who
@@ -626,7 +654,7 @@ class CommandTest(unittest.TestCase):
         status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
         self.assertNotIn("\x1b", out + err)
         self.assertIn("Permission denied", err)
-        self.who = (0, "OK who users 0 unparsed 0", b"", "")
+        self.who = (0, "OK who users 0 unparsed 0 power on", b"", "")
         self.answer = (0, "OK shutdown \x1b[31min 5 seconds", b"", "")
         self.states = [False]
         status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
@@ -705,7 +733,7 @@ class CommandTest(unittest.TestCase):
 
         def run_captured(argv, data=None, timeout=None, platform=None):
             ran.append((argv, data))
-            return Proc(b"OK who users 0 unparsed 0\n" if argv[-1] == "wol/1 who" else b"OK shutdown in 5 seconds\n")
+            return Proc(b"OK who users 0 unparsed 0 power on\n" if argv[-1] == "wol/1 who" else b"OK shutdown in 5 seconds\n")
         self.states = [False]
         with mock.patch.object(wol, "run_captured", run_captured):
             status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
@@ -718,18 +746,64 @@ class CommandTest(unittest.TestCase):
             self.assertEqual(argv[-3:-1], ["--", "User@192.0.2.10"])
             self.assertEqual(data, b"")                                         # no body: Windows takes no password
 
+    # -- the asking side when the machine has shutdown and reboot turned off (QA-13) --
+
+    def test_a_machine_with_them_turned_off_is_told_before_anything_is_asked_for(self):
+        self.who = (0, "OK who users 1 unparsed 0 power off", b"user alice console\n", "")
+        for op in ("shutdown", "reboot"):
+            self.sent.clear()
+            status, out, err = self.run_cli([op, "pc"], ["pc", "y"])
+            self.assertEqual(status, wol.EXIT_FAIL)
+            self.assertIn("logged in on pc: alice (console)", out)              # who is there is still shown
+            self.assertIn("pc has shutdown and reboot turned off", err)
+            self.assertIn("run on pc: wol setup power on", err)
+            self.assertIn("pc was not asked to %s" % op, err)
+            self.assertEqual((self.requests(), self.prompts), (["wol/1 who"], []))      # no question, no request
+
+    def test_turned_off_between_the_question_and_the_request(self):
+        self.answer = (3, "ERR power-off shutdown and reboot are turned off on this node (on that node: wol setup power on)", b"", "")
+        self.states = [True]
+        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("pc refused: power-off", err)
+        self.assertIn("pc did nothing; shutdown and reboot have to be turned on there first", err)
+        self.assertNotIn("not known", err)
+        self.assertNotIn("older version", err)
+        self.assertNotIn("Waiting", out)
+
+    def test_what_the_receiving_side_really_says_is_what_the_asking_side_reads(self):
+        for on in (True, False):
+            set_switch(on)
+            self.addCleanup(set_switch, True)
+            out = io.BytesIO()
+            with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
+                wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 who"}, None, out, "x", now=NOW, os_name="windows",
+                          query=lambda argv, env: QUSER_NOBODY)
+            first, _, body = out.getvalue().partition(b"\n")
+            self.who = (0, first.decode(), body, "")
+            self.sent.clear()
+            self.states = [False]
+            status, out_text, err = self.run_cli(["shutdown", "pc"], ["pc"])
+            self.assertEqual("wol/1 shutdown" in self.requests(), on)
+            self.assertEqual("turned off" in err, not on)
+
 
 class WhoAnswerTest(unittest.TestCase):
     def test_exactly_the_form(self):
-        self.assertEqual(wol.parse_who_answer("OK who users 0 unparsed 0", b""), ([], 0))
-        self.assertEqual(wol.parse_who_answer("OK who users 2 unparsed 1", b"user a console\nuser b.c-d other\n"),
-                         ([("a", "console"), ("b.c-d", "other")], 1))
+        self.assertEqual(wol.parse_who_answer("OK who users 0 unparsed 0 power on", b""), ([], 0, True))
+        self.assertEqual(wol.parse_who_answer("OK who users 0 unparsed 0 power off", b""), ([], 0, False))
+        self.assertEqual(wol.parse_who_answer("OK who users 2 unparsed 1 power on", b"user a console\nuser b.c-d other\n"),
+                         ([("a", "console"), ("b.c-d", "other")], 1, True))
         for first, body in (("OK who", b""), ("OK who users 0 unparsed", b""), ("ERR who users 0 unparsed 0", b""),
-                            ("OK who users 1 unparsed 0", b"user a console"[:-1] + b"\n"), ("OK who users 1 unparsed 0", b"user a console\n\n"),
-                            ("OK who users 1 unparsed 0", b" user a console\n"), ("OK who users 1 unparsed 0", b"user a console\r\n"),
-                            ("OK who users 1 unparsed 0", b"user  console\n"), ("OK who users 1 unparsed 0", b"user a\tb console\n"),
-                            ("OK who users 1 unparsed 0", b"user " + b"n" * 65 + b" console\n"),
-                            ("OK who users 1 unparsed 0", b"user \xff\xfe console\n"), ("OK who users 100000 unparsed 0", b"")):
+                            ("OK who users 0 unparsed 0", b""),                 # the answer of the version before the switch
+                            ("OK who users 0 unparsed 0 power", b""), ("OK who users 0 unparsed 0 power yes", b""),
+                            ("OK who users 0 unparsed 0 power ON", b""), ("OK who users 0 unparsed 0 power on ", b""),
+                            ("OK who users 0 unparsed 0 power on off", b""), ("OK who users 0 unparsed 0 power  on", b""),
+                            ("OK who users 1 unparsed 0 power on", b"user a console"[:-1] + b"\n"), ("OK who users 1 unparsed 0 power on", b"user a console\n\n"),
+                            ("OK who users 1 unparsed 0 power on", b" user a console\n"), ("OK who users 1 unparsed 0 power on", b"user a console\r\n"),
+                            ("OK who users 1 unparsed 0 power on", b"user  console\n"), ("OK who users 1 unparsed 0 power on", b"user a\tb console\n"),
+                            ("OK who users 1 unparsed 0 power on", b"user " + b"n" * 65 + b" console\n"),
+                            ("OK who users 1 unparsed 0 power on", b"user \xff\xfe console\n"), ("OK who users 100000 unparsed 0 power on", b"")):
             with self.assertRaises(ValueError, msg=(first, body)):
                 wol.parse_who_answer(first, body)
 
@@ -741,8 +815,175 @@ class WhoAnswerTest(unittest.TestCase):
                 wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 who"}, None, out, "x", now=NOW, os_name=os_name,
                           query=lambda argv, env: answer)
             first, _, body = out.getvalue().partition(b"\n")
-            users, unparsed = wol.parse_who_answer(first.decode(), body)
+            users, unparsed, takes_it = wol.parse_who_answer(first.decode(), body)
             self.assertEqual(len(users), int(first.split()[3]))
+            self.assertTrue(takes_it)                                           # the module's switch is on
+
+
+class SwitchTest(unittest.TestCase):
+    """QA-13: shutdown and reboot are answered only by a node on which they were turned on (`wol setup power on`)."""
+
+    def setUp(self):
+        self.addCleanup(set_switch, True)                                       # as the rest of the module expects it
+        self.path = set_switch(False)
+        self.ran = []
+
+    def serve(self, request, os_name="windows", session=None):
+        out = io.BytesIO()
+
+        class NoStdin:
+            def read(self, *a):
+                raise AssertionError("standard input must not be read")
+
+            def fileno(self):
+                raise AssertionError("standard input must not be touched")
+        with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
+            status = wol.serve(dict(session or {}, SSH_ORIGINAL_COMMAND=request), NoStdin(), out,
+                               os.path.join(os.sep, "nonexistent", "inventory.json"), now=NOW, os_name=os_name,
+                               query=lambda argv, env: QUSER_NOBODY if os_name == "windows" else (0, b"", b""),
+                               power=lambda argv, env: self.ran.append(argv) or 0)
+        first, _, body = out.getvalue().partition(b"\n")
+        return status, first.decode(), body.decode()
+
+    def setup_power(self, *words):
+        out, err = io.StringIO(), io.StringIO()
+        status = wol.main(["setup", "power"] + list(words), stdout=out, stderr=err, sync_fn=lambda: self.fail("synced"))
+        return status, out.getvalue(), err.getvalue()
+
+    def test_off_means_nothing_is_run_and_nothing_is_read_on_any_os(self):
+        for os_name in ("windows", "macos", "linux"):
+            for request in ("wol/1 shutdown", "wol/1 reboot"):
+                status, first, body = self.serve(request, os_name)              # (NoStdin fails the test if it is read)
+                self.assertEqual((status, body), (wol.EXIT_FAIL, ""))
+                self.assertEqual(first, "ERR power-off shutdown and reboot are turned off on this node "
+                                        "(on that node: wol setup power on)")
+                self.assertFalse(first.startswith(("ERR unsupported", "ERR bad-request")))
+            status, first, body = self.serve("wol/1 who", os_name)              # who is answered all the same
+            self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 0 unparsed 0 power off"))
+        self.assertEqual(self.ran, [])
+
+    def test_on_means_what_it_meant_before(self):
+        set_switch(True)
+        self.assertEqual(self.serve("wol/1 shutdown")[:2], (wol.EXIT_OK, "OK shutdown in 5 seconds"))
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power on")
+        for os_name in ("macos", "linux"):
+            self.assertTrue(self.serve("wol/1 reboot", os_name)[1].startswith("ERR unsupported"))
+        self.assertEqual(len(self.ran), 1)
+
+    def test_the_command_and_serve_mean_the_same_file_whatever_the_environment_says(self):
+        traps = {"WOL_CONFIG_DIR": os.path.join(_HOME["folder"], "trap-config"), "HOME": os.path.join(_HOME["folder"], "trap-home"),
+                 "USERPROFILE": os.path.join(_HOME["folder"], "trap-profile"), "HOMEDRIVE": "T:", "HOMEPATH": "\\trap"}
+        with mock.patch.dict(os.environ, traps):
+            status, out, err = self.setup_power("on")
+            self.assertEqual((status, err), (wol.EXIT_OK, ""))
+            self.assertIn("shutdown and reboot requests: on", out)
+            self.assertIn("can now shut this machine down or restart it", out)  # what turning it on means
+            self.assertEqual(self.serve("wol/1 who", session=traps)[1], "OK who users 0 unparsed 0 power on")
+            self.assertEqual(self.serve("wol/1 shutdown", session=traps)[1], "OK shutdown in 5 seconds")
+            self.assertIn("already on", self.setup_power("on")[1])
+            self.assertEqual(self.setup_power()[1], "shutdown and reboot requests: on\n")
+            status, out, err = self.setup_power("off")
+            self.assertEqual((status, out), (wol.EXIT_OK, "shutdown and reboot requests: off\n"))
+            self.assertTrue(self.serve("wol/1 shutdown", session=traps)[1].startswith("ERR power-off"))
+            self.assertEqual(self.serve("wol/1 who", session=traps)[1], "OK who users 0 unparsed 0 power off")
+            self.assertIn("off (already)", self.setup_power("off")[1])
+            self.assertEqual(self.setup_power()[1], "shutdown and reboot requests: off\n")
+        self.assertEqual(os.path.dirname(self.path), os.path.join(_HOME["folder"], ".config", "wol"))
+        for trap in ("trap-config", "trap-home", "trap-profile"):
+            self.assertFalse(os.path.exists(os.path.join(_HOME["folder"], trap)), trap)     # nothing was put where they point
+        self.assertEqual(len(self.ran), 1)
+
+    def test_usage(self):
+        for words in (["on", "off"], ["yes"], ["ON"], ["--on"], ["on", "now"], [""]):
+            status, out, err = self.setup_power(*words)
+            self.assertEqual((status, out), (wol.EXIT_USAGE, ""), words)
+        self.assertFalse(os.path.lexists(self.path))
+
+    def odd_things(self):
+        def link():
+            target = os.path.join(_HOME["folder"], "real-file")
+            with open(target, "w") as fh:
+                fh.write("on\n")
+            os.symlink(target, self.path)
+
+        def folder():
+            os.makedirs(self.path)
+
+        def fifo():
+            os.mkfifo(self.path)
+        return [("a folder", folder)] + ([("a symbolic link", link), ("a fifo", fifo)] if os.name == "posix" else [])
+
+    def test_something_else_in_its_place_is_off_and_is_left_alone(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        for what, make in self.odd_things():
+            set_switch(False)
+            make()
+            before = os.lstat(self.path)
+            self.assertTrue(self.serve("wol/1 shutdown")[1].startswith("ERR power-off"), what)
+            self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power off", what)
+            status, out, err = self.setup_power()
+            self.assertEqual(status, wol.EXIT_OK)
+            self.assertIn("shutdown and reboot requests: off (", out)
+            self.assertIn("is not a plain file", out)
+            status, out, err = self.setup_power("on")
+            self.assertEqual((status, out), (wol.EXIT_FAIL, ""), what)          # not overwritten, not called on
+            self.assertIn("stay off", err)
+            status, out, err = self.setup_power("off")
+            self.assertEqual(status, wol.EXIT_OK)
+            self.assertIn("off as far as wol goes", out)
+            self.assertIn("by hand", out)
+            after = os.lstat(self.path)
+            self.assertEqual((after.st_mode, after.st_ino), (before.st_mode, before.st_ino), what)      # still that thing
+        self.assertEqual(self.ran, [])
+
+    def test_a_look_that_fails_is_off(self):
+        set_switch(True)
+        with mock.patch.object(wol.os, "lstat", side_effect=PermissionError("no")):
+            self.assertTrue(self.serve("wol/1 shutdown")[1].startswith("ERR power-off"))
+            self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power off")
+            self.assertIn("cannot be looked at", self.setup_power()[1])
+        with mock.patch.object(wol, "account_home", lambda: ""):                 # the home folder cannot be told
+            self.assertTrue(self.serve("wol/1 reboot")[1].startswith("ERR power-off"))
+            status, out, err = self.setup_power("on")
+            self.assertEqual(status, wol.EXIT_FAIL)
+            self.assertIn("home folder of this account could not be found", err)
+        self.assertEqual(self.ran, [])
+
+    def test_the_wol_key_cannot_turn_it_on(self):
+        for request in ("wol setup power on", "setup power on", "wol/1 power on", "wol/1 power", "wol/1 setup power on",
+                        "wol/1 shutdown on", "wol/1 who power on", "power on"):
+            status, first, body = self.serve(request)
+            self.assertEqual(status, wol.EXIT_USAGE, request)
+            self.assertTrue(first.startswith("ERR bad-request"), first)
+        self.assertFalse(os.path.lexists(self.path))
+        self.assertEqual(self.ran, [])
+
+    def test_the_other_requests_do_not_look_at_it(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = os.path.join(tmp, "inventory.json")
+        wol.save_inventory_file(inv, wol.validate_inventory(inventory(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC)), NOW))
+        sent = []
+        for request in ("wol/1 wake pc", "wol/1 pull"):
+            out = io.BytesIO()
+            with mock.patch.object(wol, "power_enabled", side_effect=AssertionError("looked at the switch")):
+                status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, None, out, inv, in_network_fn=lambda net: (True, ""),
+                                   send_fn=lambda *a: sent.append(a), now=NOW)
+            self.assertEqual(status, wol.EXIT_OK, out.getvalue())
+        self.assertEqual(len(sent), 1)
+
+    def test_the_real_home_is_asked_of_the_system_not_of_the_environment(self):
+        _HOME["patch"].stop()                                                   # the real function, read only
+        try:
+            real = wol.account_home()
+            with mock.patch.dict(os.environ, {"HOME": "/trap-home", "USERPROFILE": "T:\\trap", "HOMEDRIVE": "T:",
+                                              "HOMEPATH": "\\trap", "WOL_CONFIG_DIR": "/trap-config"}):
+                self.assertEqual(wol.account_home(), real)
+                self.assertNotIn("trap", wol.power_flag_path())
+            self.assertTrue(real and os.path.isdir(real))
+        finally:
+            _HOME["patch"].start()
 
 
 if __name__ == "__main__":

@@ -60,8 +60,10 @@ wol help
 route, that interface's broadcast address, the gateway's ARP entry). `wol remove` shows the entry and asks `y/N`
 (default no); a router that still has devices or nodes is not removed, and a node is never removed from itself.
 
-`wol shutdown` and `wol reboot` first ask the machine who is logged in there and show it; without that answer
-nothing goes on. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
+`wol shutdown` and `wol reboot` work on a machine on which they were turned on: on that machine, once,
+`wol setup power on` (off until then; `wol setup power off` turns it off again, `wol setup power` says which it
+is). They first ask the machine who is logged in there and show it; without that answer nothing goes on, and a
+machine that has them turned off is not asked anything further. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
 there is one more `y/N`, default no: Windows closes programs without asking after the 5 seconds it waits, so
 unsaved work is lost. The request goes to the machine itself with the wol key. Afterwards wol waits until the
 machine's check has stopped answering (twice in a row, not before the 5 seconds are over) and, for `reboot`,
@@ -134,6 +136,8 @@ wol setup install <ssh destination> --os macos|windows|linux    copy the program
 wol setup keygen                                                on each node: its own wol key
 wol setup authorize <public key>                                on the receiving node: prints the authorized_keys line
 wol setup trust <node>                                          first contact: records and shows the host key
+wol setup power [on|off]                                        on a node: whether it takes shutdown and reboot
+                                                                requests from the other nodes (off until turned on)
 wol setup path                                                  put ~/.local/bin on the PATH of every shell
 ```
 
@@ -148,10 +152,12 @@ node's Python: after moving or upgrading Python, run `wol setup authorize` again
 a name in `~/.config/wol/node` and add it under `[node]` with `wol edit`.
 
 What a holder of a node's wol key can ask another node for, and nothing else: wake a device on that node's network,
-read the list, send a list to be merged, be told who is logged in there (names and kinds of session only), and
-shut that node down or restart it. Shutdown and restart are answered by Windows nodes only, without a password; a
-macOS or Linux node refuses them in this version. Anyone who gets hold of a wol key can therefore turn a Windows
-node off. The programs a node runs to answer who is logged in and to shut down or restart (`who`, on Windows
+read the list, send a list to be merged, be told who is logged in there (names and kinds of session, and whether
+the node takes the next request), and shut that node down or restart it. Shutdown and restart are answered only by
+a node on which they were turned on with `wol setup power on`, run as that node's own account (the switch is a file
+in that account's home, `~/.config/wol/power`; the wol key cannot set it and it is not part of the shared list).
+Of those, Windows nodes do it without a password; a macOS or Linux node refuses in this version. Anyone who gets
+hold of a wol key can therefore turn off a Windows node that has it turned on. The programs a node runs to answer who is logged in and to shut down or restart (`who`, on Windows
 `quser.exe` and `shutdown.exe`) are started by their absolute path with an environment the node makes itself,
 never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before;
 with sshd's defaults a session cannot set `PATH`.) A Windows edition

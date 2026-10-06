@@ -10,6 +10,27 @@ from unittest import mock
 
 from helpers import NOW, wol
 
+_HOME = {}
+
+
+def setUpModule():                                 # (see tests/test_power.py: never the switch in the real home)
+    import shutil
+    import tempfile
+    _HOME["folder"] = tempfile.mkdtemp()
+    _HOME["patch"] = mock.patch.object(wol, "account_home", lambda: _HOME["folder"])
+    _HOME["patch"].start()
+    path = wol.power_flag_path()
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w") as fh:
+        fh.write("on\n")
+    _HOME["cleanup"] = lambda: shutil.rmtree(_HOME["folder"], True)
+
+
+def tearDownModule():
+    _HOME["patch"].stop()
+    _HOME["cleanup"]()
+
+
 HOSTILE = [
     "wol/1 shutdown x", "wol/1 shutdown; id", "wol/1 reboot && id", "wol/1 shutdown\n", "wol/1 shutdown\nwol/1 reboot",
     "wol/1 who -a", "wol/1 who am i", "wol/1 who|id", "wol/1 reboot now", "wol/1 shutdown -h now", "wol/1 shutdown /s",
@@ -53,7 +74,7 @@ class HostilePowerRequestTest(unittest.TestCase):
                 b"a;id ttys001 Oct  1 22:50 (host$(id))\n"                        # shell characters are just characters
                 + escapes + b"\n")
         status, first, body = self.serve("wol/1 who", "macos", query=lambda argv, env: (0, rows, escapes + b"who: warning\n"))
-        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 2 unparsed 2"))
+        self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 2 unparsed 2 power on"))
         self.assertEqual(body, "user ok console\nuser a;id remote\n")            # printable, without blanks: passed as text
         self.assertNotIn("\x1b", first + body)
         self.assertNotIn("host$(id)", body)

@@ -645,9 +645,11 @@ def self_name():
 #   wol/1 push            receiver reads an inventory from stdin (bounded)
 #                         and merges it
 #   wol/1 who             receiver says who is logged in on it (name and kind
-#                         of session, nothing else)
-#   wol/1 shutdown        receiver shuts itself down / restarts (Windows; a
-#   wol/1 reboot          macOS or Linux node answers "ERR unsupported")
+#                         of session) and whether it takes the next two
+#   wol/1 shutdown        receiver shuts itself down / restarts, if that was
+#   wol/1 reboot          turned on on it (`wol setup power on`, see
+#                         power_enabled); Windows only: a macOS or Linux node
+#                         answers "ERR unsupported"
 #
 # An older wol answers the last three with "ERR bad-request not a wol request".
 #
@@ -849,6 +851,64 @@ def run_power(argv, env, timeout=None):
         return None
 
 
+# Shutdown and reboot are answered only by a node on which they were turned
+# on, by a command run as that node's own account (`wol setup power on`). The
+# switch is one file in that account's home, never part of the shared list,
+# and nothing a holder of the wol key can send creates it.
+
+def account_home():
+    """The home folder of the account this process runs as, as the system
+    records it; "" if it cannot be told. Not from the environment: HOME and,
+    on Windows, USERPROFILE (which os.path.expanduser follows) are what a
+    session may be allowed to set."""
+    if os.name == "posix":
+        import pwd
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            return ""
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    advapi.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    userenv.GetUserProfileDirectoryW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+    token = ctypes.c_void_p()
+    if not advapi.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):      # TOKEN_QUERY
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), ctypes.c_uint32(1024)
+        return buf.value if userenv.GetUserProfileDirectoryW(token, buf, ctypes.byref(size)) else ""
+    finally:
+        k32.CloseHandle(token)
+
+
+def power_flag_path():
+    """Where the switch is; "" if the home folder cannot be told. The command
+    that sets it and serve both ask here, so they can never mean two files."""
+    home = account_home()
+    return os.path.join(home, ".config", "wol", "power") if home else ""
+
+
+def power_enabled(path=None):
+    """(on?, why it is not when something is in the way). The one judgment
+    for `wol setup power` and for serve: on means a plain file is there."""
+    path = power_flag_path() if path is None else path
+    if not path:
+        return False, "the home folder of this account could not be found"
+    try:
+        info = _stat_or_none(path, os.lstat)
+    except OSError as exc:
+        return False, "%s cannot be looked at (%s)" % (path, type(exc).__name__)
+    if info is None:
+        return False, ""
+    if not stat.S_ISREG(info.st_mode):
+        return False, "%s is not a plain file" % path
+    return True, ""
+
+
 def _login_name(text):
     """True for a name that can go into an answer as it is: no blank, no
     control character, nothing that could not be decoded, at most 64."""
@@ -922,6 +982,9 @@ def who_here(os_name=None, query=None, programs=None):
 def power_here(op, os_name=None, power=None, programs=None):
     """Shut this machine down or restart it. Returns the text of the answer."""
     os_name = os_name or this_os()
+    if not power_enabled()[0]:                    # before anything else: nothing is run, nothing is read
+        raise RequestError("power-off", "shutdown and reboot are turned off on this node (on that node: wol setup "
+                           "power on)", EXIT_FAIL)
     if os_name != "windows":                      # needs the administrator's password there: not in this version
         raise RequestError("unsupported", "%s of a %s node is not in this version of wol" % (op, os_name), EXIT_FAIL)
     paths, env = (programs or system_programs)(os_name)
@@ -958,7 +1021,7 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
             reply("OK inventory", dump_inventory(load_inventory_file(inv_path, now)))
         elif op == "who":
             users, unparsed = who_here(os_name, query, programs)
-            reply("OK who users %d unparsed %d" % (len(users), unparsed),
+            reply("OK who users %d unparsed %d power %s" % (len(users), unparsed, "on" if power_enabled()[0] else "off"),
                   "".join("user %s %s\n" % user for user in users).encode("utf-8"))
         elif op in POWER_OPS:
             reply("OK " + power_here(op, os_name, power, programs))
@@ -3248,6 +3311,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol reboot <name>             restart it and wait until it is back
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
+       wol setup power [on|off]      whether this node takes shutdown and reboot requests (off until turned on)
        wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
        wol setup confirm [--check] TOKEN | setup probe | setup name NODE
                                      (steps that `wol add node` runs on the other node; key on standard input)
@@ -3321,7 +3385,7 @@ def format_device_list(inv):
     return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
 
 
-SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name")
+SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name", "power")
 
 
 def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
@@ -3362,6 +3426,32 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
         if argv[0] == "probe":
             _need(len(argv) == 1, "usage: wol setup probe")
             stdout.write(json.dumps(probe_this_node(), sort_keys=True) + "\n")
+            return EXIT_OK
+        if argv[0] == "power":
+            _need(argv[1:] in ([], ["on"], ["off"]), "usage: wol setup power [on|off]")
+            path = power_flag_path()
+            on, why = power_enabled(path)
+            if not argv[1:]:
+                stdout.write("shutdown and reboot requests: %s%s\n" % ("on" if on else "off", " (%s)" % why if why else ""))
+                return EXIT_OK
+            if argv[1] == "on":
+                if why:                           # something else is in its place: not overwritten, not called "on"
+                    raise LocalConfigError("shutdown and reboot requests stay off: %s" % why)
+                if not on:
+                    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                    with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as fh:
+                        fh.write("on\n")
+                stdout.write("shutdown and reboot requests: %s\n"
+                             "Every node whose wol key is registered on this node can now shut this machine down or "
+                             "restart it%s. Turn it off again with: wol setup power off\n"
+                             % ("already on" if on else "on",
+                                " (Windows asks for no password)" if this_os() == "windows" else ""))
+                return EXIT_OK
+            if on:
+                os.unlink(path)
+            stdout.write("shutdown and reboot requests: %s%s\n" % ("off" if on or not why else "off as far as wol goes",
+                                                                   " (%s; clear that away by hand)" % why if why else
+                                                                   "" if on else " (already)"))
             return EXIT_OK
         if argv[0] == "name":
             _need(len(argv) == 2, "usage: wol setup name NODE-NAME")
@@ -3495,10 +3585,11 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
 
 
 def parse_who_answer(first, body):
-    """([(name, kind)], unreadable sessions) from a node's answer to who.
-    Anything that is not exactly the form raises ValueError: an answer that
-    cannot be read is never "nobody is logged in"."""
-    m = re.fullmatch(r"OK who users ([0-9]{1,5}) unparsed ([0-9]{1,5})", first)
+    """([(name, kind)], unreadable sessions, whether the node takes shutdown
+    and reboot) from a node's answer to who. Anything that is not exactly
+    the form raises ValueError: an answer that cannot be read is never
+    "nobody is logged in"."""
+    m = re.fullmatch(r"OK who users ([0-9]{1,5}) unparsed ([0-9]{1,5}) power (on|off)", first)
     if m is None:
         raise ValueError("not an answer to who")
     rows = body.decode("utf-8", "replace").split("\n")
@@ -3512,7 +3603,7 @@ def parse_who_answer(first, body):
         users.append((r.group(1), r.group(2)))
     if len(users) != int(m.group(1)):
         raise ValueError("the answer to who does not have the number of lines it announces")
-    return users, int(m.group(2))
+    return users, int(m.group(2)), m.group(3) == "on"
 
 
 OLD_VERSION_ANSWER = "ERR bad-request not a wol request"      # what a wol from before these requests says to them
@@ -3562,7 +3653,7 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     try:
         if status != EXIT_OK:
             raise ValueError("not ok")
-        users, unparsed = parse_who_answer(first, body)
+        users, unparsed, takes_it = parse_who_answer(first, body)
     except ValueError:
         err.write("wol: could not find out who is logged in on %s: %s\nnothing was sent to %s it\n"
                   % (name, _why_not(name, status, first, errtext), op))
@@ -3571,6 +3662,10 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     if unparsed:
         shown.append("%d session(s) wol could not read" % unparsed)
     out.write("logged in on %s: %s\n" % (name, ", ".join(shown)) if shown else "nobody is logged in on %s\n" % name)
+    if not takes_it:                              # said before anything is asked for or typed
+        err.write("wol: %s has shutdown and reboot turned off. To turn them on, run on %s: wol setup power on\n"
+                  "     %s was not asked to %s\n" % (name, name, name, op))
+        return EXIT_FAIL
     try:
         typed = ask("Type the name of the machine to %s (%s), or nothing to cancel: " % (op, name)).strip()
     except EOFError:
@@ -3590,6 +3685,8 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
         err.write("     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else
+                  "     %s did nothing; shutdown and reboot have to be turned on there first\n" % name
+                  if first.startswith("ERR power-off ") else
                   "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
                   if first.startswith("ERR power-unknown") or not first.startswith("ERR ") else "")
         return EXIT_FAIL
