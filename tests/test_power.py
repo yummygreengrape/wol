@@ -1254,22 +1254,26 @@ class AskSecretTest(unittest.TestCase):
                 self.terminal = terminal
 
             def isatty(self):
-                if self.terminal is None:
-                    raise ValueError("closed")
+                if isinstance(self.terminal, Exception):
+                    raise self.terminal
                 return self.terminal
         with mock.patch.object(getpass, "getpass", lambda prompt: started.append(prompt) or "typed"), \
                 mock.patch.object(wol, "this_os", lambda *a: "windows"):
-            for stdin in (Stdin(False), Stdin(None), None):
+            for stdin in (Stdin(False), Stdin(ValueError("closed")), Stdin(OSError("bad handle")), None):
                 with mock.patch.object(sys, "stdin", stdin):
                     with self.assertRaises(wol.NoHiddenInput) as caught:
                         REAL_ASK_SECRET("p: ")
                 self.assertIn("no terminal", str(caught.exception))
+            with mock.patch.object(sys, "stdin", Stdin(RuntimeError("something else"))):
+                with self.assertRaises(RuntimeError):                           # (not every error means "no terminal")
+                    REAL_ASK_SECRET("p: ")
             self.assertEqual(started, [])                                       # (it would wait for a keyboard that is not there)
             with mock.patch.object(sys, "stdin", Stdin(True)):
                 self.assertEqual(REAL_ASK_SECRET("p: "), "typed")
-        with mock.patch.object(getpass, "getpass", lambda prompt: "typed"), mock.patch.object(sys, "stdin", Stdin(False)), \
-                mock.patch.object(wol, "this_os", lambda *a: "macos"):
-            self.assertEqual(REAL_ASK_SECRET("p: "), "typed")                   # elsewhere getpass decides (it warns)
+        for elsewhere in ("macos", "linux"):                                    # there getpass decides (it warns)
+            with mock.patch.object(getpass, "getpass", lambda prompt: "typed"), \
+                    mock.patch.object(sys, "stdin", Stdin(False)), mock.patch.object(wol, "this_os", lambda *a: elsewhere):
+                self.assertEqual(REAL_ASK_SECRET("p: "), "typed", elsewhere)
 
 
 class WhoAnswerTest(unittest.TestCase):
