@@ -2,8 +2,8 @@
 
 A Wake-on-LAN command for machines spread over more than one network. `wol <name>` wakes a powered-off device from
 wherever you are, and the machines that run it share one list of devices, networks and nodes. A Windows or macOS
-node can also be shut down or restarted from the other nodes once that has been turned on there (on macOS this has
-not been run on a real machine yet).
+node that is also a device can be shut down or restarted from the other nodes once that has been turned on there
+(on macOS this has not been run on a real machine yet).
 
 - On the device's LAN, `wol <name>` broadcasts the magic packet directly.
 - Elsewhere, it asks a node on that LAN to broadcast it, over SSH with a key restricted to wol requests only.
@@ -100,8 +100,9 @@ Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`,
 version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
 (`list`, `status`, `add`, ...); a device that already has such a name is woken with `wol wake <name>`.
 
-Every run first syncs the list with the nodes it can reach. A device is woken directly when this node is on the
-device's network (the gateway's MAC matches the recorded one), otherwise through a node on that network.
+Every command except `setup`, `help` and `--version` first syncs the list with the nodes it can reach. A device is
+woken directly when this node is on the device's network (the gateway's MAC matches the recorded one), otherwise
+through a node on that network.
 
 ## Add a node
 
