@@ -1141,6 +1141,17 @@ class CommandTest(unittest.TestCase):
 
 
 class AskSecretTest(unittest.TestCase):
+    def setUp(self):
+        # The tests that put a stand-in in getpass's place are about what ask_secret does with what getpass does:
+        # standard input looks like a terminal for them, so that on Windows the stand-in is reached at all (the
+        # test run itself may have a pipe or nothing there).
+        class Terminal:
+            def isatty(self):
+                return True
+        patch = mock.patch.object(sys, "stdin", Terminal())
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_what_getpass_returns_is_returned(self):
         import getpass
         with mock.patch.object(getpass, "getpass", lambda prompt: "typed " + prompt):
@@ -1217,16 +1228,48 @@ class AskSecretTest(unittest.TestCase):
         self.assertIn("child got it: True", shown, proc.stderr.decode())
         self.assertNotIn("MARK-typed", shown)
 
-    @unittest.skipIf(os.name == "nt", "POSIX: a process without a controlling terminal and with a pipe as standard input")
     def test_the_real_getpass_without_a_terminal(self):
+        # A process with a pipe as standard input: on POSIX also without a controlling terminal (a new session).
+        # On Windows getpass reads the console keyboard whatever standard input is, and in an ssh session without
+        # a terminal that waited forever (measured on a Windows node): there the prompt must not be started at all.
         code = ("import sys, wol\n"
                 "try:\n    print('got', repr(wol.ask_secret('p: ')))\n"
                 "except wol.NoHiddenInput:\n    print('no hidden input')\n"
                 "print('left on standard input:', repr(sys.stdin.readline()))\n")
-        proc = subprocess.run([sys.executable, "-c", code], input=b"MARK-on-stdin\n", capture_output=True, timeout=30,
-                              cwd=os.path.dirname(os.path.abspath(wol.__file__)), start_new_session=True)
+        try:
+            proc = subprocess.run([sys.executable, "-c", code], input=b"MARK-on-stdin\n", capture_output=True, timeout=20,
+                                  cwd=os.path.dirname(os.path.abspath(wol.__file__)),
+                                  **({} if os.name == "nt" else {"start_new_session": True}))
+        except subprocess.TimeoutExpired:
+            self.fail("the prompt waited although nothing can be typed here")
         self.assertEqual(proc.stdout.decode().splitlines(), ["no hidden input", "left on standard input: 'MARK-on-stdin\\n'"],
                          proc.stderr.decode())
+
+    def test_on_windows_the_prompt_is_not_started_unless_standard_input_is_a_terminal(self):
+        import getpass
+        started = []
+
+        class Stdin:
+            def __init__(self, terminal):
+                self.terminal = terminal
+
+            def isatty(self):
+                if self.terminal is None:
+                    raise ValueError("closed")
+                return self.terminal
+        with mock.patch.object(getpass, "getpass", lambda prompt: started.append(prompt) or "typed"), \
+                mock.patch.object(wol, "this_os", lambda *a: "windows"):
+            for stdin in (Stdin(False), Stdin(None), None):
+                with mock.patch.object(sys, "stdin", stdin):
+                    with self.assertRaises(wol.NoHiddenInput) as caught:
+                        REAL_ASK_SECRET("p: ")
+                self.assertIn("no terminal", str(caught.exception))
+            self.assertEqual(started, [])                                       # (it would wait for a keyboard that is not there)
+            with mock.patch.object(sys, "stdin", Stdin(True)):
+                self.assertEqual(REAL_ASK_SECRET("p: "), "typed")
+        with mock.patch.object(getpass, "getpass", lambda prompt: "typed"), mock.patch.object(sys, "stdin", Stdin(False)), \
+                mock.patch.object(wol, "this_os", lambda *a: "macos"):
+            self.assertEqual(REAL_ASK_SECRET("p: "), "typed")                   # elsewhere getpass decides (it warns)
 
 
 class WhoAnswerTest(unittest.TestCase):

@@ -3894,6 +3894,16 @@ def ask_secret(prompt):
     read it anyway and only warn: that warning is an error here."""
     import getpass
     import warnings
+    if this_os() == "windows":
+        # There getpass reads the console keyboard (msvcrt.getwch) whatever standard input is, and warns only when
+        # sys.stdin was replaced. In an ssh session without a terminal it waited for that keyboard forever
+        # (measured on a Windows node); in one with a terminal standard input is a terminal and it works.
+        try:
+            terminal = sys.stdin is not None and sys.stdin.isatty()
+        except (ValueError, OSError):
+            terminal = False
+        if not terminal:
+            raise NoHiddenInput("the password cannot be typed here without being shown (no terminal)")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         try:
