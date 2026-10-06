@@ -22,6 +22,7 @@ of every command is not part of this); then it waits until the machine is
 down (and, for reboot, up again)."""
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -56,6 +57,12 @@ WIN_VALUES = ("C:\\Windows\\System32", "C:\\Windows", "PC1")
 # The switch for shutdown and reboot (`wol setup power on`) is a file in the account's real home. No test may read,
 # make or remove that one: for this whole module the home is a temporary folder, with the switch turned on.
 _HOME = {}
+REAL_RUN_SUDO = wol.run_sudo                        # (only given stand-in programs, never sudo itself)
+
+
+def _no_real_sudo(argv, env, password_line, timeout=None):
+    raise AssertionError("a test reached the real sudo: %r" % (argv[:1],))
+
 
 
 def setUpModule():
@@ -67,10 +74,13 @@ def setUpModule():
                                                 "USERPROFILE": os.path.join(_HOME["folder"], "env-profile")})
     _HOME["env"].start()
     _HOME["patch"].start()
+    _HOME["sudo"] = mock.patch.object(wol, "run_sudo", _no_real_sudo)        # no test may reach the real sudo
+    _HOME["sudo"].start()
     set_switch(True)
 
 
 def tearDownModule():
+    _HOME["sudo"].stop()
     _HOME["patch"].stop()
     _HOME["env"].stop()
     shutil.rmtree(_HOME["folder"], True)
@@ -274,8 +284,8 @@ class PowerTest(_Base):
         self.assertTrue(first.startswith("ERR power-unknown"), first)
         self.assertIn("not known", first)
 
-    def test_macos_and_linux_refuse_without_running_anything_or_reading_standard_input(self):
-        for os_name in ("macos", "linux"):
+    def test_linux_refuses_without_running_anything_or_reading_standard_input(self):
+        for os_name in ("linux",):                                              # (macOS: MacPowerTest)
             for request in ("wol/1 shutdown", "wol/1 reboot"):
                 status, first, body = self.serve(request, os_name)              # (NoReadStdin fails the test if it is read)
                 self.assertEqual((status, body), (wol.EXIT_FAIL, ""))
@@ -836,6 +846,273 @@ class WhoAnswerTest(unittest.TestCase):
             self.assertTrue(takes_it)                                           # the module's switch is on
 
 
+PASSWORD = "MARK-9f3c-pass word $(id);'\"\\ x"            # a marker that must turn up nowhere but on sudo's standard input
+
+
+class NoStdin:
+    def read(self, *a):
+        raise AssertionError("standard input must not be read")
+
+    def fileno(self):
+        raise AssertionError("standard input must not be touched")
+
+
+class MacPowerTest(unittest.TestCase):
+    """QA-9/QA-10 (receiving side), macOS: the request body is the password on one line and goes to sudo's standard
+    input only; every attempt is written down before sudo is called; after the n-th attempt in a row the node
+    refuses for min(30 * 2**(n-1), 3600) seconds, the right password included."""
+
+    def setUp(self):
+        set_switch(True)
+        self.lock = wol.power_lock_path()
+        self.assertTrue(self.lock.startswith(_HOME["folder"] + os.sep))
+        self.clear()
+        self.addCleanup(self.clear)
+        self.now = 1_000_000.0
+        self.status = 0                           # what sudo ends with (None: it does not end)
+        self.calls = []                           # (argv, env, line, the record as it was when sudo was called)
+
+    def clear(self):
+        for path in (self.lock, self.lock + ".lock"):
+            if os.path.lexists(path):
+                shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+
+    def record(self):
+        if not os.path.exists(self.lock):
+            return None
+        with open(self.lock) as fh:
+            data = json.load(fh)
+        return data["tries"], data["at"]
+
+    def put(self, tries, at=None, raw=None):
+        os.makedirs(os.path.dirname(self.lock), exist_ok=True)
+        with open(self.lock, "wb") as fh:
+            fh.write(raw if raw is not None else json.dumps({"tries": tries, "at": self.now if at is None else at}).encode())
+
+    def sudo(self, argv, env, line, timeout=None):
+        self.calls.append((list(argv), dict(env), line, self.record()))
+        return self.status
+
+    def serve(self, request="wol/1 shutdown", body=None, os_name="macos", session=None, stdin=None):
+        out = io.BytesIO()
+        if stdin is None:
+            stdin = io.BytesIO((PASSWORD + "\n").encode() if body is None else body)
+        status = wol.serve(dict(session or {}, SSH_ORIGINAL_COMMAND=request), stdin, out,
+                           os.path.join(os.sep, "nonexistent", "inventory.json"), now=NOW, os_name=os_name,
+                           query=lambda argv, env: (0, b"", b""), power=lambda argv, env: self.fail("the Windows runner"),
+                           sudo=self.sudo, clock=lambda: self.now)
+        first, _, rest = out.getvalue().partition(b"\n")
+        return status, first.decode(), rest.decode()
+
+    def test_the_right_password_shuts_down_or_restarts_and_leaves_no_record(self):
+        for request, flag in (("wol/1 shutdown", "-h"), ("wol/1 reboot", "-r")):
+            self.calls.clear()
+            status, first, body = self.serve(request)
+            self.assertEqual((status, first, body), (wol.EXIT_OK, "OK %s in 1 minute" % request.split()[1], ""))
+            argv, env, line, seen = self.calls[0]
+            self.assertEqual(argv, ["/usr/bin/sudo", "-k", "-S", "-p", "", "/sbin/shutdown", flag, "+1"])
+            self.assertEqual(env, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})     # nothing of the session
+            self.assertEqual(line, (PASSWORD + "\n").encode())                  # byte for byte, shell characters and all
+            self.assertEqual(seen, (1, self.now))                               # written down before sudo was called
+            self.assertEqual(len(self.calls), 1)
+            self.assertIsNone(self.record())                                    # accepted: forgotten
+
+    def test_the_password_is_on_sudos_standard_input_and_nowhere_else(self):
+        traps = {"PATH": "/trap", "HOME": "/trap-home", "SUDO_ASKPASS": "/trap/askpass", "LC_ALL": "xx"}
+        for status in (0, 1, None):
+            self.clear()
+            self.status = status
+            with mock.patch.dict(os.environ, traps):
+                code, first, body = self.serve(session=traps)
+            argv, env, line, seen = self.calls[-1]
+            self.assertNotIn("MARK-9f3c", " ".join(argv) + " ".join(env) + " ".join(env.values()) + first + body)
+            for value in traps.values():
+                self.assertNotIn(value, " ".join(argv) + " ".join(env.values()))
+            for folder, _, names in os.walk(_HOME["folder"]):                   # the record and anything else written
+                for name in names:
+                    with open(os.path.join(folder, name), "rb") as fh:
+                        self.assertNotIn(b"MARK-9f3c", fh.read(), name)
+        self.assertEqual(sorted(json.load(open(self.lock))), ["at", "tries"])   # the record: a count and a time
+
+    def test_a_password_that_is_not_accepted_is_counted_and_the_node_refuses_for_a_while(self):
+        self.status = 1
+        status, first, body = self.serve()
+        self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR power-denied sudo exited 1; next attempt in 30 seconds"))
+        self.assertEqual((len(self.calls), self.record()), (1, (1, self.now)))  # that one sudo and no more
+        self.status = 0                                                         # from here on the password would be right
+        for later, left in ((0, 30), (1, 29), (29, 1), (29.5, 1)):
+            self.now = 1_000_000.0 + later
+            status, first, body = self.serve(stdin=NoStdin())                   # (fails the test if the body is read)
+            self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR locked %d seconds until the next attempt" % left))
+        self.assertEqual((len(self.calls), self.record()), (1, (1, 1_000_000.0)))       # refusals are not attempts
+        self.now = 1_000_030.0                                                  # the moment the wait is over
+        self.assertEqual(self.serve()[1], "OK shutdown in 1 minute")
+        self.assertIsNone(self.record())
+        self.status = 1                                                         # after a success it starts at 30 s again
+        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; next attempt in 30 seconds")
+
+    def test_the_wait_doubles_up_to_an_hour(self):
+        self.status = 1
+        waits = {}
+        for n in range(1, 11):
+            status, first, body = self.serve()
+            self.assertTrue(first.startswith("ERR power-denied"), first)
+            waits[n] = int(first.split()[-2])
+            self.assertEqual(self.record()[0], n)
+            self.now += waits[n] - 1
+            self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR locked 1 seconds"), n)      # not a second early
+            self.now += 1
+        self.assertEqual([waits[n] for n in (1, 2, 3, 7, 8, 9, 10)], [30, 60, 120, 1920, 3600, 3600, 3600])
+        self.assertEqual(len(self.calls), 10)
+
+    def test_after_the_hundredth_it_stays_refused_until_the_record_is_removed(self):
+        self.status = 1
+        self.put(98)
+        self.now += 3600
+        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; next attempt in 3600 seconds")     # the 99th
+        self.now += 3600
+        self.assertEqual(self.record()[0], 99)
+        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; that was attempt 100 in a row, no more are "
+                                          "taken; remove ~/.config/wol/power-lock.json on that node to reset")
+        self.assertEqual(self.record()[0], 100)
+        for later in (3600, 86400, 10 * 365 * 86400):
+            self.now += later
+            status, first, body = self.serve(stdin=NoStdin())
+            self.assertEqual(status, wol.EXIT_FAIL)
+            self.assertEqual(first, "ERR locked-out 100 password attempts in a row were not accepted; "
+                                    "remove ~/.config/wol/power-lock.json on that node to reset")
+        self.assertEqual(len(self.calls), 2)
+        os.remove(self.lock)                                                    # by hand, on that node
+        self.status = 0
+        self.assertEqual(self.serve()[1], "OK shutdown in 1 minute")
+
+    def test_every_way_sudo_can_end_other_than_zero_leaves_the_attempt_counted(self):
+        for status, start in ((1, "ERR power-denied sudo exited 1; next attempt in 30 seconds"),
+                              (2, "ERR power-denied sudo exited 2;"), (-15, "ERR power-denied sudo exited -15;"),
+                              (None, "ERR power-unknown sudo had not ended after 10s; whether the shutdown is going to happen "
+                                     "is not known; next attempt in 30 seconds")):
+            self.clear()
+            self.status = status
+            code, first, body = self.serve()
+            self.assertEqual(code, wol.EXIT_FAIL)
+            self.assertTrue(first.startswith(start), first)
+            self.assertEqual(self.record(), (1, self.now), status)
+            self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR locked 30 "), status)
+
+    def test_a_body_that_is_not_one_line_is_refused_and_is_not_an_attempt(self):
+        for body in (b"", b"\n", b"wrong\nright\n", b"a\nb", b"pw\r\n", b"p\x00w\n", b"\npw\n", b"x" * 1025, b"x" * 1024 + b"\n"):
+            status, first, rest = self.serve(body=body)
+            self.assertEqual(status, wol.EXIT_USAGE, body[:12])
+            self.assertTrue(first.startswith("ERR bad-body"), first)
+        self.assertEqual((self.calls, self.record()), ([], None))
+        self.assertEqual(self.serve(body=b"no newline at the end")[1], "OK shutdown in 1 minute")
+        self.assertEqual(self.calls[-1][2], b"no newline at the end\n")         # sudo gets a whole line
+        self.assertEqual(self.serve(body=b"x" * 1023 + b"\n")[1], "OK shutdown in 1 minute")
+
+    def test_the_shortest_wait_is_longer_than_sudo_is_given(self):
+        # Otherwise a second attempt could be written down while the first one's sudo may still end with 0 and
+        # remove the record.
+        self.assertGreater(wol.lock_wait(1), wol.POWER_RUN_TIMEOUT)
+        self.assertEqual([wol.lock_wait(n) for n in (1, 2, 8, 100)], [30, 60, 3600, 3600])
+
+    def test_a_folder_that_cannot_hold_the_lock_file_means_sudo_is_not_called(self):
+        with mock.patch.object(wol, "inventory_lock", side_effect=PermissionError("no")):
+            status, first, body = self.serve()
+        self.assertEqual((status, first[:16], self.calls, self.record()), (wol.EXIT_FAIL, "ERR lock-record ", [], None))
+        self.assertIn("nothing was tried", first)
+
+    def test_a_record_that_cannot_be_written_means_sudo_is_not_called(self):
+        with mock.patch.object(wol.os, "replace", side_effect=PermissionError("read-only")):
+            status, first, body = self.serve()
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertEqual(first, "ERR lock-record the record of password attempts cannot be written (PermissionError); "
+                                "nothing was tried")
+        self.assertEqual(self.calls, [])
+        self.assertEqual([n for n in os.listdir(os.path.dirname(self.lock)) if n.startswith(".power-lock-")], [])
+
+    def test_the_switch_comes_first_whatever_the_record_says(self):
+        set_switch(False)
+        for raw in (None, json.dumps({"tries": 1, "at": self.now}).encode(), json.dumps({"tries": 100, "at": 0}).encode(),
+                    b"not json", b""):
+            self.clear()
+            if raw is not None:
+                self.put(0, raw=raw)
+            for request in ("wol/1 shutdown", "wol/1 reboot"):
+                status, first, body = self.serve(request, stdin=NoStdin())
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertTrue(first.startswith("ERR power-off "), first)
+            if raw is None:
+                self.assertFalse(os.path.exists(self.lock))
+            else:
+                with open(self.lock, "rb") as fh:
+                    self.assertEqual(fh.read(), raw)                            # not read into anything, not rewritten
+        self.assertEqual(self.calls, [])
+
+    def test_the_record_does_not_touch_the_other_requests_or_other_systems(self):
+        self.put(100, at=0)
+        self.assertEqual(self.serve("wol/1 who")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0 power on"))
+        ran = []
+        out = io.BytesIO()
+        with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
+            wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 shutdown"}, NoStdin(), out, "x", now=NOW, os_name="windows",
+                      power=lambda argv, env: ran.append(argv) or 0, sudo=self.sudo, clock=lambda: self.now)
+        self.assertTrue(out.getvalue().startswith(b"OK shutdown in 5 seconds"))  # Windows: no password, no record
+        self.assertEqual(self.serve("wol/1 reboot", os_name="linux", stdin=NoStdin())[1][:15], "ERR unsupported")
+        self.assertEqual((len(ran), self.calls, self.record()), (1, [], (100, 0)))
+
+    def test_the_record_is_in_the_accounts_home_whatever_the_environment_says(self):
+        self.status = 1
+        traps = {"HOME": os.path.join(_HOME["folder"], "trap-home"), "WOL_CONFIG_DIR": os.path.join(_HOME["folder"], "trap-conf")}
+        with mock.patch.dict(os.environ, traps):
+            self.serve(session=traps)
+        self.assertEqual(self.lock, os.path.join(_HOME["folder"], ".config", "wol", "power-lock.json"))
+        self.assertEqual(self.record()[0], 1)
+        for trap in traps.values():
+            self.assertFalse(os.path.exists(trap))
+
+    def test_what_turning_the_switch_on_says_depends_on_the_system(self):
+        set_switch(False)
+        for os_name, words in (("macos", "by sending this account's password (the account has to be an administrator), and can try passwords "
+                                         "(each attempt is followed by a growing wait)"),
+                               ("windows", "Windows asks for no password"),
+                               ("linux", "does not shut down or restart a Linux node")):
+            set_switch(False)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(wol, "this_os", lambda *a: os_name):
+                status = wol.main(["setup", "power", "on"], stdout=out, stderr=err, sync_fn=lambda: self.fail("synced"))
+            self.assertEqual(status, wol.EXIT_OK, err.getvalue())
+            self.assertIn(words, out.getvalue())
+
+
+class SudoRunnerTest(unittest.TestCase):
+    """run_sudo with a stand-in program (never sudo itself): the line reaches the program's standard input, the
+    program gets only the environment passed, and a program that does not end is left alone."""
+
+    def env(self):
+        keep = ("SystemRoot", "SYSTEMROOT", "PATH") if os.name == "nt" else ()
+        return dict({k: os.environ[k] for k in keep if k in os.environ}, WOL_TEST_MARK="given")
+
+    def test_the_line_goes_in_on_standard_input_and_the_exit_status_comes_back(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        seen = os.path.join(folder, "seen")
+        code = ("import os, sys; data = sys.stdin.buffer.read(); "
+                "open(sys.argv[1], 'wb').write(data + b'|' + os.environ.get('WOL_TEST_MARK', '').encode() + b'|' + "
+                "os.environ.get('WOL_TEST_TRAP', '-').encode() + b'|' + ' '.join(sys.argv[2:]).encode()); sys.exit(7)")
+        with mock.patch.dict(os.environ, {"WOL_TEST_TRAP": "inherited"}):
+            status = REAL_RUN_SUDO([sys.executable, "-c", code, seen, "-k"], self.env(), b"the line\n")
+        self.assertEqual(status, 7)
+        with open(seen, "rb") as fh:
+            self.assertEqual(fh.read(), b"the line\n|given|-|-k")              # the line on stdin; not in argv or env
+
+    def test_a_program_that_does_not_end_gives_none_and_one_that_cannot_start_is_an_error(self):
+        self.assertIsNone(REAL_RUN_SUDO([sys.executable, "-c", "import time; time.sleep(5)"], self.env(), b"x\n", timeout=0.3))
+        with self.assertRaises(wol.RequestError) as caught:
+            REAL_RUN_SUDO([os.path.join(os.sep, "nonexistent", "sudo")], {}, b"x\n")
+        self.assertEqual(caught.exception.code, "power-failed")
+        self.assertNotIn("x", str(caught.exception).replace("exec", "").replace("nonexistent", ""))
+
+
 class SwitchTest(unittest.TestCase):
     """QA-13: shutdown and reboot are answered only by a node on which they were turned on (`wol setup power on`)."""
 
@@ -886,8 +1163,7 @@ class SwitchTest(unittest.TestCase):
         self.assertEqual(self.serve("wol/1 shutdown")[:2], (wol.EXIT_OK, "OK shutdown in 5 seconds"))
         self.assertEqual(len(self.ran), 1)
         self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power on")
-        for os_name in ("macos", "linux"):
-            self.assertTrue(self.serve("wol/1 reboot", os_name)[1].startswith("ERR unsupported"))
+        self.assertTrue(self.serve("wol/1 reboot", "linux")[1].startswith("ERR unsupported"))
         self.assertEqual(len(self.ran), 1)
 
     def test_the_command_and_serve_mean_the_same_file_whatever_the_environment_says(self):

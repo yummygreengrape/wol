@@ -160,10 +160,28 @@ The switch belongs to the account, not to the machine: the command always shows 
 another account (with `sudo`, or as another administrator) it turns that other account's switch on or off, not
 this one's. On Windows, where administrator accounts share one key file, a node's key is let in as any of them:
 the machine takes the requests through every administrator account that has turned them on.
-Of those, Windows nodes do it without a password; a macOS or Linux node refuses in this version. Anyone who gets
-hold of a wol key can therefore turn off a Windows node that has it turned on. The programs a node runs to answer who is logged in and to shut down or restart (`who`, on Windows
-`quser.exe` and `shutdown.exe`) are started by their absolute path with an environment the node makes itself,
-never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before;
+Of those, a Windows node does it without a password: anyone who gets hold of a wol key can turn off a Windows node
+that has it turned on. A macOS node needs the password of the account the key is registered for, which has to be
+an administrator: it is the one-line body of the request, wol hands it to `sudo` on standard input (it is never in
+a command line, the environment, a file or an answer), and the shutdown or restart is scheduled one minute ahead.
+A Linux node refuses in this version.
+
+Password attempts on a macOS node are limited. Every attempt is written down before `sudo` is called
+(`~/.config/wol/power-lock.json`: a count and a time). After the n-th attempt in a row that was not accepted, the
+node refuses every shutdown and restart request, the right password included, for 30 seconds, then 1, 2, 4, ...
+minutes, and an hour from the 8th on; after the 100th it refuses until someone removes that file on the node. An
+accepted password removes the record. An attempt counts as not accepted whenever `sudo` did not end with 0: a
+wrong password, an account that may not use `sudo`, a `sudo` that had not ended after 10 seconds. A record that
+wol cannot read as its own is not taken as "no attempts": the node refuses until the file is removed. All of this
+concerns only macOS nodes that have shutdown and restart turned on and only requests made with a wol key; someone
+at the Mac or logged in with a normal key is not held back by it, and what macOS itself does after wrong passwords
+is not looked at. The other side of it: a holder of a wol key who sends wrong passwords on purpose keeps the node
+from being shut down or restarted through wol for as long as they go on (after 100 of them, until the file is
+removed). Waking, the list and the question who is logged in are not affected.
+
+The programs a node runs to answer who is logged in and to shut down or restart (`who`, on macOS also `/usr/bin/sudo`
+and `/sbin/shutdown`, on Windows `quser.exe` and `shutdown.exe`) are started by their absolute path with an
+environment the node makes itself, never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before;
 with sshd's defaults a session cannot set `PATH`.) A Windows edition
 without `quser.exe`, or one that does not answer in English, cannot say that nobody is logged in; wol treats that
 as "cannot tell".

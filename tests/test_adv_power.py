@@ -1,16 +1,27 @@
-"""ADV-1 (the part without a password): hostile forms of the requests who,
-shutdown and reboot are refused before any program is started; what a program
-prints never reaches the answer except as checked names and fixed words."""
+"""ADV-1: hostile forms of the requests who, shutdown and reboot are refused
+before any program is started; what a program prints never reaches the answer
+except as checked names and fixed words; on macOS the holder of a wol key
+gets one password attempt per wait, however the requests are sent and
+whatever the record of attempts has been turned into."""
 
 import io
+import json
 import os
 import subprocess
+import threading
+import time
 import unittest
 from unittest import mock
 
 from helpers import NOW, wol
 
 _HOME = {}
+REAL_RUN_SUDO = wol.run_sudo                        # (only given stand-in programs, never sudo itself)
+
+
+def _no_real_sudo(argv, env, password_line, timeout=None):
+    raise AssertionError("a test reached the real sudo: %r" % (argv[:1],))
+
 
 
 def setUpModule():                                 # (see tests/test_power.py: never the switch in the real home)
@@ -23,6 +34,8 @@ def setUpModule():                                 # (see tests/test_power.py: n
                                                 "USERPROFILE": os.path.join(_HOME["folder"], "env-profile")})
     _HOME["env"].start()
     _HOME["patch"].start()
+    _HOME["sudo"] = mock.patch.object(wol, "run_sudo", _no_real_sudo)        # no test may reach the real sudo
+    _HOME["sudo"].start()
     path = wol.power_flag_path()
     assert path.startswith(_HOME["folder"] + os.sep), "the switch path is not under the temporary home: %r" % path
     os.makedirs(os.path.dirname(path))
@@ -32,6 +45,7 @@ def setUpModule():                                 # (see tests/test_power.py: n
 
 
 def tearDownModule():
+    _HOME["sudo"].stop()
     _HOME["patch"].stop()
     _HOME["env"].stop()
     _HOME["cleanup"]()
@@ -102,6 +116,206 @@ class HostilePowerRequestTest(unittest.TestCase):
         keep = {k: os.environ[k] for k in ("SystemRoot", "SYSTEMROOT", "PATH") if os.name == "nt" and k in os.environ}
         status, out, err = wol.run_query([sys.executable, "-c", "import sys; sys.stdout.write('x' * 300000); sys.stderr.write('e' * 300000)"], keep)
         self.assertEqual((status, len(out), len(err)), (0, 65536, 4096))
+
+
+class NoStdin:
+    def read(self, *a):
+        raise AssertionError("standard input must not be read")
+
+    def fileno(self):
+        raise AssertionError("standard input must not be touched")
+
+
+class MacPasswordAttackTest(unittest.TestCase):
+    def setUp(self):
+        self.lock = wol.power_lock_path()
+        self.assertTrue(self.lock.startswith(_HOME["folder"] + os.sep))
+        self.clear()
+        self.addCleanup(self.clear)
+        self.now = 2_000_000.0
+        self.status = 1
+        self.calls = []
+
+    def clear(self):
+        import shutil
+        for path in (self.lock, self.lock + ".lock"):
+            if os.path.islink(path) or os.path.isfile(path):
+                os.chmod(path, 0o600) if not os.path.islink(path) else None
+                os.remove(path)
+            elif os.path.isdir(path):
+                shutil.rmtree(path)
+
+    def put(self, raw):
+        with open(self.lock, "wb") as fh:
+            fh.write(raw if isinstance(raw, bytes) else json.dumps(raw).encode())
+
+    def raw(self):
+        with open(self.lock, "rb") as fh:
+            return fh.read()
+
+    def sudo(self, argv, env, line, timeout=None):
+        self.calls.append((list(argv), dict(env), line))
+        return self.status
+
+    def serve(self, request="wol/1 shutdown", body=b"guess\n", stdin=None, sudo=None):
+        out = io.BytesIO()
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(body) if stdin is None else stdin, out,
+                           os.path.join(os.sep, "nonexistent", "inv.json"), now=NOW, os_name="macos",
+                           sudo=sudo or self.sudo, clock=lambda: self.now)
+        return status, out.getvalue().partition(b"\n")[0].decode()
+
+    def test_requests_that_arrive_together_get_one_attempt_between_them(self):
+        entered, release, answers = threading.Event(), threading.Event(), []
+
+        def slow_sudo(argv, env, line, timeout=None):
+            self.calls.append(line)
+            entered.set()
+            release.wait(20)
+            return 1
+
+        def one(n):
+            answers.append(self.serve(body=b"guess-%d\n" % n, sudo=slow_sudo)[1])
+        threads = [threading.Thread(target=one, args=(n,)) for n in range(12)]
+        for t in threads:
+            t.start()
+        self.assertTrue(entered.wait(10))
+        deadline = time.time() + 10
+        while len(answers) < 11 and time.time() < deadline:                    # the other eleven are answered while
+            time.sleep(0.02)                                                    # that one sudo has not ended
+        self.assertEqual((len(answers), len(self.calls)), (11, 1))
+        for first in answers:
+            self.assertEqual(first, "ERR locked 30 seconds until the next attempt")
+        self.assertEqual(json.loads(self.raw())["tries"], 1)
+        self.assertEqual(self.serve(body=b"the right one\n", stdin=NoStdin())[1][:11], "ERR locked ")    # and so is this
+        release.set()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(sorted(a[:16] for a in answers)[-1], "ERR power-denied")
+        self.assertEqual(json.loads(self.raw())["tries"], 1)
+
+    def test_a_serve_that_dies_inside_sudo_has_still_used_its_attempt(self):
+        def dying_sudo(argv, env, line, timeout=None):
+            raise KeyboardInterrupt                                             # (stands for the process being killed)
+        with self.assertRaises(KeyboardInterrupt):
+            self.serve(sudo=dying_sudo)
+        self.assertEqual(json.loads(self.raw()), {"tries": 1, "at": self.now})
+        self.assertEqual(self.serve(stdin=NoStdin())[1], "ERR locked 30 seconds until the next attempt")
+
+    def test_a_record_that_is_not_what_wol_writes_is_never_no_attempts(self):
+        ok = {"tries": 1, "at": 0}
+        shapes = [b"", b" ", b"not json", b"[]", b"null", b"0", b'"x"', b"{}", b'{"tries": 1}', b'{"at": 0}',
+                  dict(ok, extra=1), dict(ok, tries=0), dict(ok, tries=-1), dict(ok, tries=101), dict(ok, tries=10 ** 30),
+                  dict(ok, tries=1.0), dict(ok, tries="1"), dict(ok, tries=True), dict(ok, tries=None), dict(ok, tries=[1]),
+                  dict(ok, at="0"), dict(ok, at=None), dict(ok, at=True), dict(ok, at=[0]),
+                  b'{"tries": 1, "at": NaN}', b'{"tries": 1, "at": Infinity}', b'{"tries": 1, "at": -Infinity}',
+                  b'{"tries": 1, "at": 1e999}', b'{"tries": 1, "at": 1' + b"0" * 400 + b"}",
+                  b'{"tries": 1, "at": 0, "tries": 0}', b'{"tries": 1, "at": 0}' + b" " * 4096,
+                  b"[" * 3000 + b"]" * 3000, b'\xff\xfe{"tries": 1, "at": 0}', b'{"tries": 1, "at": 0}\x00']
+        for shape in shapes:
+            self.put(shape)
+            before = self.raw()
+            for request in ("wol/1 shutdown", "wol/1 reboot"):
+                status, first = self.serve(request, stdin=NoStdin())
+                self.assertEqual(status, wol.EXIT_FAIL, before[:40])
+                self.assertTrue(first.startswith("ERR lock-record the record of password attempts "), (before[:40], first))
+                self.assertTrue(first.endswith("; remove ~/.config/wol/power-lock.json on that node"), first)
+            self.assertEqual(self.raw(), before)                                # left for a person to look at
+        self.assertEqual(self.calls, [])
+        self.assertNotIn(_HOME["folder"], first)                                # no absolute path, no account name
+
+    def test_a_record_that_is_not_a_plain_file_is_never_no_attempts(self):
+        os.mkdir(self.lock)
+        self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR lock-record "))
+        os.rmdir(self.lock)
+        if os.name != "nt":
+            target = self.lock + ".elsewhere"
+            self.addCleanup(lambda: os.path.exists(target) and os.remove(target))
+            for content in ('{"tries": 1, "at": 0}', None):                     # a link to a good record, a dangling link
+                if content:
+                    with open(target, "w") as fh:
+                        fh.write(content)
+                elif os.path.exists(target):
+                    os.remove(target)
+                os.symlink(target, self.lock)
+                self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR lock-record "), content)
+                self.assertTrue(os.path.islink(self.lock))
+                os.remove(self.lock)
+            if os.geteuid() != 0:
+                self.put({"tries": 1, "at": 0})
+                os.chmod(self.lock, 0)
+                self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR lock-record "))
+        self.assertEqual(self.calls, [])
+
+    def test_a_record_from_the_future_refuses_and_its_wait_starts_now(self):
+        for tries, wait in ((1, 30), (3, 120), (99, 3600)):
+            self.clear()
+            self.now = 2_000_000.0
+            self.put({"tries": tries, "at": self.now + 10 ** 9})                # the clock was set back, or it was edited
+            self.assertEqual(self.serve(stdin=NoStdin())[1], "ERR locked %d seconds until the next attempt" % wait)
+            self.assertEqual(json.loads(self.raw()), {"tries": tries, "at": self.now})          # not for 30 years
+            self.now += wait - 1
+            self.assertEqual(self.serve(stdin=NoStdin())[1], "ERR locked 1 seconds until the next attempt")
+            self.assertEqual(self.calls, [])
+            self.now += 1
+            self.assertTrue(self.serve()[1].startswith("ERR power-denied"))
+            self.assertEqual(json.loads(self.raw())["tries"], tries + 1)
+            self.calls.clear()
+        self.put({"tries": 100, "at": self.now + 10 ** 9})                      # locked out stays locked out
+        before = self.raw()
+        self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR locked-out 100 "))
+        self.assertEqual(self.raw(), before)
+
+    def test_an_old_record_still_counts_the_attempts_in_a_row(self):
+        self.put({"tries": 7, "at": -5.5})                                      # long ago: no wait left,
+        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; next attempt in 3600 seconds")     # but the 8th
+        self.assertEqual(json.loads(self.raw()), {"tries": 8, "at": self.now})
+
+    def test_refusals_and_bad_bodies_never_add_to_the_count_or_reach_sudo(self):
+        self.serve()                                                            # one attempt
+        before = self.raw()
+        for body in (b"", b"a\nb\n", b"x" * 5000, b"right\n"):
+            for _ in range(50):
+                self.assertTrue(self.serve(body=body)[1].startswith("ERR locked 30 "))
+        self.assertEqual((self.raw(), len(self.calls)), (before, 1))
+        self.now += 30
+        for body in (b"", b"\n", b"a\nb\n", b"a\rb\n", b"x" * 5000, b"\x00\n"):
+            self.assertTrue(self.serve(body=body)[1].startswith("ERR bad-body "), body[:8])
+        self.assertEqual((self.raw(), len(self.calls)), (before, 1))
+
+    def test_whatever_the_body_is_only_the_fixed_command_is_run(self):
+        self.status = 0
+        for body in (b"-h now\n", b"$(reboot)\n", b"`id`; /sbin/reboot\n", b"x' /sbin/shutdown -h now '\n", b"\xff\xfe\x80\n",
+                     b"--\n", b" \n", b"\t-S\n", "암호 🔑\n".encode()):
+            status, first = self.serve("wol/1 reboot", body=body)
+            self.assertEqual((status, first), (wol.EXIT_OK, "OK reboot in 1 minute"))
+            argv, env, line = self.calls[-1]
+            self.assertEqual(argv, ["/usr/bin/sudo", "-k", "-S", "-p", "", "/sbin/shutdown", "-r", "+1"])
+            self.assertEqual((env, line), ({"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}, body))
+
+    def test_a_body_that_never_comes_is_refused_and_is_not_an_attempt(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        stdin = os.fdopen(r, "rb", buffering=0)
+        self.addCleanup(lambda: (os.write(w, b"\n"), stdin.close()))            # (lets the reading thread end)
+        os.write(w, b"half a li")
+        started = time.time()
+        with mock.patch.object(wol, "POWER_BODY_TIMEOUT", 0.3):
+            status, first = self.serve(stdin=stdin)
+        self.assertTrue(first.startswith("ERR bad-body "), first)
+        self.assertLess(time.time() - started, 5)
+        self.assertEqual((self.calls, os.path.exists(self.lock)), ([], False))
+
+    def test_a_lock_file_that_stays_means_nothing_is_tried(self):
+        with open(self.lock + ".lock", "w") as fh:
+            fh.write("held\n")
+        with mock.patch.object(wol, "SERVE_LOCK_WAIT", 0.2):
+            status, first = self.serve()
+            self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR lock-record the record of password attempts is in use by "
+                                                              "another request; nothing was tried"))
+            self.assertEqual((self.calls, os.path.exists(self.lock)), ([], False))
+            self.put({"tries": 2, "at": self.now})                              # and a refusal does not need the lock
+            self.assertEqual(self.serve(stdin=NoStdin())[1], "ERR locked 60 seconds until the next attempt")
 
 
 if __name__ == "__main__":
