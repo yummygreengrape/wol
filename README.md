@@ -83,8 +83,9 @@ as the body of the one request, to the address the list has for that Mac; an emp
 comes from the shared list, and every node that has a registered wol key can change the list. Someone who has
 taken over one of the nodes could therefore point a Mac's entry at that node and receive the password typed for
 the Mac (the stolen wol key alone is not enough: the address would have to be a host whose key this node already
-knows). Weigh that before turning shutdown and restart on for a Mac, and look at the entry (`wol edit`) if in
-doubt. Where it cannot be typed without being
+knows). Weigh that before turning shutdown and restart on for a Mac. Looking at the entry beforehand does not
+settle it: the list is synced again at the start of every command, and the question for the password names the
+account, not the address. Where it cannot be typed without being
 shown (no terminal, for instance a one-line ssh command), nothing is sent. A password the Mac does not accept is counted there and the Mac then takes
 no further attempt for a while (30 seconds at first, twice as long each time, see "Password attempts" below);
 wol shows what the Mac answered, and does not ask or send again in the same run. It cannot say that the password
