@@ -1,11 +1,14 @@
 """QA-9 and QA-10 (without the password of a macOS node, which is not in this
 version).
 
+QA-13: shutdown and reboot are answered only by a node on which they were
+turned on by a command run as that node's own account (`wol setup power on`).
+
 QA-9: the requests who, shutdown and reboot on the node that receives them.
 Every program serve starts for these three is started by its absolute path
 with an environment made by serve (nothing from the session; wake's lookup
 of the gateway with arp or ip is older and not part of this); who answers with names
-and kinds of session only; "nobody is logged in" is said only when the
+and kinds of session (and whether the node takes shutdown and reboot); "nobody is logged in" is said only when the
 program said so in the known form; Windows shuts down or restarts without a
 password; a macOS or Linux node refuses shutdown and reboot in this version
 without running anything or reading its standard input.
@@ -58,18 +61,30 @@ _HOME = {}
 def setUpModule():
     _HOME["folder"] = tempfile.mkdtemp()
     _HOME["patch"] = mock.patch.object(wol, "account_home", lambda: _HOME["folder"])
+    # ... and every other way a changed wol.py might look for a home lands in the temporary folder too.
+    _HOME["env"] = mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": os.path.join(_HOME["folder"], "env-config"),
+                                                "HOME": os.path.join(_HOME["folder"], "env-home"),
+                                                "USERPROFILE": os.path.join(_HOME["folder"], "env-profile")})
+    _HOME["env"].start()
     _HOME["patch"].start()
     set_switch(True)
 
 
 def tearDownModule():
     _HOME["patch"].stop()
+    _HOME["env"].stop()
     shutil.rmtree(_HOME["folder"], True)
 
 
-def set_switch(on):
+def safe_switch_path():
+    """The path wol would use, after checking that it is under the temporary home (never the real one)."""
     path = wol.power_flag_path()
-    assert path.startswith(_HOME["folder"]), path                # never the real one
+    assert path.startswith(_HOME["folder"] + os.sep), "the switch path is not under the temporary home: %r" % path
+    return path
+
+
+def set_switch(on):
+    path = safe_switch_path()
     if os.path.lexists(path):
         shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
     if on:
@@ -130,7 +145,7 @@ class RequestFormTest(unittest.TestCase):
 
 
 class WhoTest(_Base):
-    def test_macos_answers_with_names_and_kinds_only(self):
+    def test_macos_answers_with_names_kinds_and_the_switch_only(self):
         status, first, body = self.serve("wol/1 who")
         self.assertEqual((status, first), (wol.EXIT_OK, "OK who users 3 unparsed 0 power on"))
         self.assertEqual(body, "user alice console\nuser alice terminal\nuser bob remote\n")
@@ -799,6 +814,7 @@ class WhoAnswerTest(unittest.TestCase):
                             ("OK who users 0 unparsed 0 power", b""), ("OK who users 0 unparsed 0 power yes", b""),
                             ("OK who users 0 unparsed 0 power ON", b""), ("OK who users 0 unparsed 0 power on ", b""),
                             ("OK who users 0 unparsed 0 power on off", b""), ("OK who users 0 unparsed 0 power  on", b""),
+                            ("OK who users 0 unparsed x power on", b""), ("OK who users x unparsed 0 power on", b""),
                             ("OK who users 1 unparsed 0 power on", b"user a console"[:-1] + b"\n"), ("OK who users 1 unparsed 0 power on", b"user a console\n\n"),
                             ("OK who users 1 unparsed 0 power on", b" user a console\n"), ("OK who users 1 unparsed 0 power on", b"user a console\r\n"),
                             ("OK who users 1 unparsed 0 power on", b"user  console\n"), ("OK who users 1 unparsed 0 power on", b"user a\tb console\n"),
@@ -846,6 +862,9 @@ class SwitchTest(unittest.TestCase):
         return status, first.decode(), body.decode()
 
     def setup_power(self, *words):
+        if wol.account_home():                                                  # (one test makes it unknown on purpose)
+            safe_switch_path()
+        self.assertTrue(wol.config_dir().startswith(_HOME["folder"]), wol.config_dir())
         out, err = io.StringIO(), io.StringIO()
         status = wol.main(["setup", "power"] + list(words), stdout=out, stderr=err, sync_fn=lambda: self.fail("synced"))
         return status, out.getvalue(), err.getvalue()
@@ -877,18 +896,21 @@ class SwitchTest(unittest.TestCase):
         with mock.patch.dict(os.environ, traps):
             status, out, err = self.setup_power("on")
             self.assertEqual((status, err), (wol.EXIT_OK, ""))
-            self.assertIn("shutdown and reboot requests: on", out)
+            self.assertIn("shutdown and reboot requests: on (this account's switch: %s)" % self.path, out)
             self.assertIn("can now shut this machine down or restart it", out)  # what turning it on means
             self.assertEqual(self.serve("wol/1 who", session=traps)[1], "OK who users 0 unparsed 0 power on")
             self.assertEqual(self.serve("wol/1 shutdown", session=traps)[1], "OK shutdown in 5 seconds")
+            made = os.lstat(self.path)
             self.assertIn("already on", self.setup_power("on")[1])
-            self.assertEqual(self.setup_power()[1], "shutdown and reboot requests: on\n")
+            again = os.lstat(self.path)
+            self.assertEqual((again.st_ino, again.st_mtime_ns), (made.st_ino, made.st_mtime_ns))   # left as it was
+            self.assertEqual(self.setup_power()[1], "shutdown and reboot requests: on (this account's switch: %s)\n" % self.path)
             status, out, err = self.setup_power("off")
-            self.assertEqual((status, out), (wol.EXIT_OK, "shutdown and reboot requests: off\n"))
+            self.assertEqual((status, out), (wol.EXIT_OK, "shutdown and reboot requests: off (this account's switch: %s)\n" % self.path))
             self.assertTrue(self.serve("wol/1 shutdown", session=traps)[1].startswith("ERR power-off"))
             self.assertEqual(self.serve("wol/1 who", session=traps)[1], "OK who users 0 unparsed 0 power off")
-            self.assertIn("off (already)", self.setup_power("off")[1])
-            self.assertEqual(self.setup_power()[1], "shutdown and reboot requests: off\n")
+            self.assertIn("; already)", self.setup_power("off")[1])
+            self.assertEqual(self.setup_power()[1], "shutdown and reboot requests: off (this account's switch: %s)\n" % self.path)
         self.assertEqual(os.path.dirname(self.path), os.path.join(_HOME["folder"], ".config", "wol"))
         for trap in ("trap-config", "trap-home", "trap-profile"):
             self.assertFalse(os.path.exists(os.path.join(_HOME["folder"], trap)), trap)     # nothing was put where they point
@@ -924,7 +946,7 @@ class SwitchTest(unittest.TestCase):
             self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power off", what)
             status, out, err = self.setup_power()
             self.assertEqual(status, wol.EXIT_OK)
-            self.assertIn("shutdown and reboot requests: off (", out)
+            self.assertIn("shutdown and reboot requests: off (this account's switch: %s; " % self.path, out)
             self.assertIn("is not a plain file", out)
             status, out, err = self.setup_power("on")
             self.assertEqual((status, out), (wol.EXIT_FAIL, ""), what)          # not overwritten, not called on
@@ -943,12 +965,45 @@ class SwitchTest(unittest.TestCase):
             self.assertTrue(self.serve("wol/1 shutdown")[1].startswith("ERR power-off"))
             self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power off")
             self.assertIn("cannot be looked at", self.setup_power()[1])
+            for word in ("on", "off"):                                          # what is there is not known: neither is claimed
+                status, out, err = self.setup_power(word)
+                self.assertEqual((status, out), (wol.EXIT_FAIL, ""), word)
+                self.assertIn("cannot tell whether shutdown and reboot are on", err)
+                self.assertNotIn("clear that away", out + err)
+        self.assertTrue(os.path.isfile(self.path))                              # ... and the file was not touched
         with mock.patch.object(wol, "account_home", lambda: ""):                 # the home folder cannot be told
             self.assertTrue(self.serve("wol/1 reboot")[1].startswith("ERR power-off"))
-            status, out, err = self.setup_power("on")
-            self.assertEqual(status, wol.EXIT_FAIL)
-            self.assertIn("home folder of this account could not be found", err)
+            self.assertIn("off (no switch: the home folder of this account could not be found)", self.setup_power()[1])
+            for word in ("on", "off"):
+                status, out, err = self.setup_power(word)
+                self.assertEqual((status, out), (wol.EXIT_FAIL, ""), word)
+                self.assertIn("home folder of this account could not be found", err)
+                self.assertNotIn("clear that away", err)
         self.assertEqual(self.ran, [])
+
+    def test_the_switch_is_the_accounts_own_and_the_command_says_whose_it_looked_at(self):
+        first = _HOME["folder"]
+        other = os.path.join(first, "another-account")                          # another account's home
+        os.makedirs(other)
+        self.assertEqual(self.setup_power("on")[0], wol.EXIT_OK)                # the account that serves turns it on
+        with mock.patch.object(wol, "account_home", lambda: other):
+            path = os.path.join(other, ".config", "wol", "power")
+            status, out, err = self.setup_power()
+            self.assertEqual(out, "shutdown and reboot requests: off (this account's switch: %s)\n" % path)
+            status, out, err = self.setup_power("off")                          # (e.g. run with sudo, or as another administrator)
+            self.assertEqual(status, wol.EXIT_OK)
+            self.assertIn(path, out)                                            # it says which switch it means: not the first one
+            self.assertNotIn(self.path, out)
+        self.assertEqual(self.serve("wol/1 shutdown")[1], "OK shutdown in 5 seconds")       # the first account still takes it
+
+    @unittest.skipUnless(os.name == "posix", "root is a POSIX account")
+    def test_run_as_root_it_says_that_this_is_roots_switch(self):
+        with mock.patch.object(wol.os, "getuid", lambda: 0):
+            for words in ([], ["on"], ["off"]):
+                status, out, err = self.setup_power(*words)
+                self.assertIn("this is the switch of root", err)
+                self.assertIn("without sudo", err)
+        self.assertNotIn("switch of root", self.setup_power()[2])
 
     def test_the_wol_key_cannot_turn_it_on(self):
         for request in ("wol setup power on", "setup power on", "wol/1 power on", "wol/1 power", "wol/1 setup power on",
@@ -965,12 +1020,15 @@ class SwitchTest(unittest.TestCase):
         inv = os.path.join(tmp, "inventory.json")
         wol.save_inventory_file(inv, wol.validate_inventory(inventory(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC)), NOW))
         sent = []
-        for request in ("wol/1 wake pc", "wol/1 pull"):
+        with open(inv, "rb") as fh:
+            body = fh.read()
+        for request in ("wol/1 wake pc", "wol/1 pull", "wol/1 push"):
             out = io.BytesIO()
-            with mock.patch.object(wol, "power_enabled", side_effect=AssertionError("looked at the switch")):
-                status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, None, out, inv, in_network_fn=lambda net: (True, ""),
-                                   send_fn=lambda *a: sent.append(a), now=NOW)
-            self.assertEqual(status, wol.EXIT_OK, out.getvalue())
+            with mock.patch.object(wol, "power_enabled", side_effect=AssertionError("looked at the switch")), \
+                    mock.patch.object(wol, "power_look", side_effect=AssertionError("looked at the switch")):
+                status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(body), out, inv,
+                                   in_network_fn=lambda net: (True, ""), send_fn=lambda *a: sent.append(a), now=NOW)
+            self.assertEqual(status, wol.EXIT_OK, out.getvalue())               # with the switch off (setUp) all three work
         self.assertEqual(len(sent), 1)
 
     def test_the_real_home_is_asked_of_the_system_not_of_the_environment(self):

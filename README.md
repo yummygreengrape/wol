@@ -156,6 +156,10 @@ read the list, send a list to be merged, be told who is logged in there (names a
 the node takes the next request), and shut that node down or restart it. Shutdown and restart are answered only by
 a node on which they were turned on with `wol setup power on`, run as that node's own account (the switch is a file
 in that account's home, `~/.config/wol/power`; the wol key cannot set it and it is not part of the shared list).
+The switch belongs to the account, not to the machine: the command always shows the file it looked at, and run as
+another account (with `sudo`, or as another administrator) it turns that other account's switch on or off, not
+this one's. On Windows, where administrator accounts share one key file, a node's key is let in as any of them:
+the machine takes the requests through every administrator account that has turned them on.
 Of those, Windows nodes do it without a password; a macOS or Linux node refuses in this version. Anyone who gets
 hold of a wol key can therefore turn off a Windows node that has it turned on. The programs a node runs to answer who is logged in and to shut down or restart (`who`, on Windows
 `quser.exe` and `shutdown.exe`) are started by their absolute path with an environment the node makes itself,

@@ -892,21 +892,30 @@ def power_flag_path():
     return os.path.join(home, ".config", "wol", "power") if home else ""
 
 
-def power_enabled(path=None):
-    """(on?, why it is not when something is in the way). The one judgment
-    for `wol setup power` and for serve: on means a plain file is there."""
+def power_look(path=None):
+    """(state, why) of the switch: "on" (a plain file is there), "off"
+    (nothing is there), "in the way" (something else is there), "unknown"
+    (it cannot be looked at, or the home folder cannot be told). The one
+    look for `wol setup power` and for serve."""
     path = power_flag_path() if path is None else path
     if not path:
-        return False, "the home folder of this account could not be found"
+        return "unknown", "the home folder of this account could not be found"
     try:
         info = _stat_or_none(path, os.lstat)
     except OSError as exc:
-        return False, "%s cannot be looked at (%s)" % (path, type(exc).__name__)
+        return "unknown", "%s cannot be looked at (%s)" % (path, type(exc).__name__)
     if info is None:
-        return False, ""
+        return "off", ""
     if not stat.S_ISREG(info.st_mode):
-        return False, "%s is not a plain file" % path
-    return True, ""
+        return "in the way", "%s is not a plain file" % path
+    return "on", ""
+
+
+def power_enabled(path=None):
+    """(on?, why it is not when it is not simply off). Only "on" is on:
+    serve refuses in every other state."""
+    state, why = power_look(path)
+    return state == "on", why
 
 
 def _login_name(text):
@@ -3428,30 +3437,40 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             stdout.write(json.dumps(probe_this_node(), sort_keys=True) + "\n")
             return EXIT_OK
         if argv[0] == "power":
+            # The switch belongs to the account that runs this, not to the machine: the path is always shown, so that
+            # running it as another account (sudo, another administrator) cannot pass for the account that serves.
             _need(argv[1:] in ([], ["on"], ["off"]), "usage: wol setup power [on|off]")
             path = power_flag_path()
-            on, why = power_enabled(path)
+            state, why = power_look(path)
+            where = "this account's switch: %s" % path if path else "no switch: %s" % why
+            if os.name == "posix" and os.getuid() == 0:
+                stderr.write("wol: note: this is the switch of root. Requests are answered by the account whose "
+                             "authorized_keys has the wol key lines; run this as that account, without sudo\n")
             if not argv[1:]:
-                stdout.write("shutdown and reboot requests: %s%s\n" % ("on" if on else "off", " (%s)" % why if why else ""))
+                stdout.write("shutdown and reboot requests: %s (%s%s)\n" % (
+                    "on" if state == "on" else "off", where, "; %s" % why if why and path else ""))
                 return EXIT_OK
+            if state == "unknown":                # cannot tell what is there: neither "turned on" nor "turned off"
+                raise LocalConfigError("%s. wol cannot tell whether shutdown and reboot are on for this account; while "
+                                       "that lasts, requests are refused" % why)
             if argv[1] == "on":
-                if why:                           # something else is in its place: not overwritten, not called "on"
+                if state == "in the way":         # not overwritten, not called "on"
                     raise LocalConfigError("shutdown and reboot requests stay off: %s" % why)
-                if not on:
+                if state == "off":
                     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
                     with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as fh:
                         fh.write("on\n")
-                stdout.write("shutdown and reboot requests: %s\n"
-                             "Every node whose wol key is registered on this node can now shut this machine down or "
-                             "restart it%s. Turn it off again with: wol setup power off\n"
-                             % ("already on" if on else "on",
+                stdout.write("shutdown and reboot requests: %s (%s)\n"
+                             "Every node whose wol key is registered for this account can now shut this machine down "
+                             "or restart it%s. Turn it off again with: wol setup power off\n"
+                             % ("already on" if state == "on" else "on", where,
                                 " (Windows asks for no password)" if this_os() == "windows" else ""))
                 return EXIT_OK
-            if on:
+            if state == "on":
                 os.unlink(path)
-            stdout.write("shutdown and reboot requests: %s%s\n" % ("off" if on or not why else "off as far as wol goes",
-                                                                   " (%s; clear that away by hand)" % why if why else
-                                                                   "" if on else " (already)"))
+            stdout.write("shutdown and reboot requests: %s (%s%s)\n" % (
+                "off" if state != "in the way" else "off as far as wol goes", where,
+                "; %s: clear that away by hand" % why if state == "in the way" else "" if state == "on" else "; already"))
             return EXIT_OK
         if argv[0] == "name":
             _need(len(argv) == 2, "usage: wol setup name NODE-NAME")

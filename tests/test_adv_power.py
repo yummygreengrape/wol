@@ -18,8 +18,13 @@ def setUpModule():                                 # (see tests/test_power.py: n
     import tempfile
     _HOME["folder"] = tempfile.mkdtemp()
     _HOME["patch"] = mock.patch.object(wol, "account_home", lambda: _HOME["folder"])
+    _HOME["env"] = mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": os.path.join(_HOME["folder"], "env-config"),
+                                                "HOME": os.path.join(_HOME["folder"], "env-home"),
+                                                "USERPROFILE": os.path.join(_HOME["folder"], "env-profile")})
+    _HOME["env"].start()
     _HOME["patch"].start()
     path = wol.power_flag_path()
+    assert path.startswith(_HOME["folder"] + os.sep), "the switch path is not under the temporary home: %r" % path
     os.makedirs(os.path.dirname(path))
     with open(path, "w") as fh:
         fh.write("on\n")
@@ -28,6 +33,7 @@ def setUpModule():                                 # (see tests/test_power.py: n
 
 def tearDownModule():
     _HOME["patch"].stop()
+    _HOME["env"].stop()
     _HOME["cleanup"]()
 
 
