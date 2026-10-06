@@ -3528,8 +3528,9 @@ class NodeSetup:
 #   wol add router|device      sync, ask for the values, save, sync again
 #   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
 #   wol remove <kind> <name>   sync, show the entry, ask y/N, mark deleted, sync again
-#   wol shutdown|reboot <name> sync, say who is logged in there, ask for the name again, ask the
-#                              node to shut itself down / restart, wait until it is down (and up again)
+#   wol shutdown|reboot <name> sync, say who is logged in there, ask for the name again (a Mac: and
+#                              for its password, not shown), ask the node to shut itself down /
+#                              restart, wait until it is down (and up again)
 #   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
 #   wol help | -h | --help | --version
 #   wol serve                  what the restricted key runs (no sync)
@@ -3550,7 +3551,8 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol edit                      edit networks, devices and nodes as a table
        wol add router|node|device    add an entry by answering questions (node: also sets that machine up)
        wol remove router|node|device <name>
-       wol shutdown <name>           turn off a Windows node that is also a device (asks first)
+       wol shutdown <name>           turn off a Windows or macOS node that is also a device (asks first;
+                                     a Mac also asks for its password)
        wol reboot <name>             restart it and wait until it is back
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
@@ -3882,13 +3884,32 @@ def _why_not(name, status, first, errtext):
     return "%s cannot be reached with the wol key (ssh exit %s)%s" % (name, status, ": " + last if last else "")
 
 
+class NoHiddenInput(Exception):
+    """What is typed cannot be kept off the screen here."""
+
+
+def ask_secret(prompt):
+    """A line typed without being shown. Where the terminal cannot be told
+    not to show it (no terminal at all, input from a pipe), getpass would
+    read it anyway and only warn: that warning is an error here."""
+    import getpass
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            raise NoHiddenInput()
+
+
 def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=None, sleep_fn=None, clock=None,
-                  wait_seconds=None, sync_fn=None):
+                  wait_seconds=None, sync_fn=None, secret_fn=None):
     """wol shutdown|reboot <name>. Returns the exit status: 0 done or
     cancelled, 1 waited without seeing it go down (or come back), 2 not a
     thing this can be asked of, 3 it could not be asked or did not do it."""
     transport, check_fn = transport or ssh_transport, check_fn or check_up
     sleep_fn, clock = sleep_fn or time.sleep, clock or time.monotonic
+    secret_fn = secret_fn or ask_secret
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
     nodes, devs = live(inv, "node"), live(inv, "dev")
     if name not in nodes or name not in devs:     # it has to run wol (to be asked) and be a device (to be woken again)
@@ -3899,10 +3920,12 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
         err.write("wol: %s is this node; wol does not %s the machine it runs on\n" % (name, op))
         return EXIT_USAGE
     node = nodes[name]
-    if node["os"] != "windows":                   # nothing at all is sent, not even the question who is logged in
-        err.write("wol: %s of a %s node is not in this version of wol yet (it needs the administrator's password "
-                  "there); %s was not asked anything about it\n" % (op, node["os"], name))
+    if node["os"] not in ("windows", "macos"):    # nothing at all is sent, not even the question who is logged in
+        err.write("wol: %s of a %s node is not in this version of wol; %s was not asked anything about it\n"
+                  % (op, node["os"], name))
         return EXIT_FAIL
+    mac = node["os"] == "macos"
+    delay = MAC_POWER_DELAY * 60 if mac else POWER_DELAY      # seconds the node waits before it goes down
     if not node["accept"]:
         err.write("wol: %s does not accept requests; it was not asked\n" % name)
         return EXIT_FAIL
@@ -3936,18 +3959,55 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
                               "work is lost. %s it anyway?" % (name, op.capitalize())):
         out.write("cancelled; nothing was sent\n")
         return EXIT_OK
+    body = b""
+    if mac:
+        # A Mac does it only with the password of the account the wol key logs in as there. It is asked for last,
+        # typed without being shown, and leaves this function only as the body of the one request below.
+        account = node["ssh"].rpartition("@")[0]
+        out.write("%s needs the password of %s there (an administrator). It is sent to %s only. One that is not "
+                  "accepted is counted there: after it %s takes no further attempt for a while (30 seconds at first, "
+                  "twice as long each time).\n" % (name, account or "the account wol logs in as", name, name))
+        out.flush()
+        try:
+            secret = secret_fn("Password of %s on %s (not shown; nothing to cancel): " % (account or "that account", name))
+        except EOFError:
+            secret = ""
+        except NoHiddenInput:
+            err.write("wol: the password cannot be typed here without being shown (no terminal); nothing was sent\n")
+            return EXIT_FAIL
+        if not secret:
+            out.write("cancelled; nothing was sent\n")
+            return EXIT_OK
+        body = secret.encode("utf-8", "surrogateescape") + b"\n"
+        if len(body) > POWER_BODY_MAX or re.search(rb"[\r\n\x00]", body[:-1]):
+            err.write("wol: a password of more than %d bytes or with a line break in it cannot be sent; nothing was "
+                      "sent\n" % (POWER_BODY_MAX - 1))
+            return EXIT_FAIL
 
     # Going down can only be seen from here if the machine answers its check now, before it is asked.
     check = devs[name].get("check", "")
     watched = bool(check) and bool(check_fn(check))
-    status, first, _, errtext = transport(node["ssh"], format_request(op))
+    status, first, _, errtext = transport(node["ssh"], format_request(op), body)
     if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
-        err.write("     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else
-                  "     %s did nothing; shutdown and reboot have to be turned on there first\n" % name
-                  if first.startswith("ERR power-off ") else
-                  "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
-                  if first.startswith("ERR power-unknown") or not first.startswith("ERR ") else "")
+        code = first[4:].split(" ", 1)[0] if first.startswith("ERR ") else ""
+        err.write({
+            "locked": "     the password was not tried: earlier attempts on %s were not accepted, and it takes the next "
+                      "one only after that time\n" % name,
+            "locked-out": "     the password was not tried\n",
+            "lock-record": "     the password was not tried\n",
+            # sudo says 1 for a wrong password and for a command it could not run: this side cannot tell which.
+            "power-denied": "     %s did not %s: the password was not the right one, or sudo there could not run the "
+                            "command (is the account an administrator?). The attempt is counted.\n" % (name, op),
+            "power-off": "     %s did nothing; shutdown and reboot have to be turned on there first\n" % name,
+            "power-failed": "     %s did not %s. No password was tried there, but the attempt is counted.\n" % (name, op)
+                            if mac else "",
+            "bad-body": "     %s did nothing. A Mac answers this way when no password is sent: if the list has the wrong "
+                        "OS for %s, correct it (wol edit)\n" % (name, name) if not mac else
+                        "     %s did nothing and the attempt is not counted\n" % name,
+        }.get(code, "     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else
+              "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
+              if code == "power-unknown" or not first.startswith("ERR ") else ""))
         return EXIT_FAIL
     out.write("%s: %s\n" % (name, _clean(first[3:])))
     if not check:
@@ -3973,13 +4033,16 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
             sleep_fn(WAIT_INTERVAL)
         out.write("\n")
         return None
-    sleep_fn(POWER_DELAY)                         # it does not go down before that; a check that fails earlier is not it
+    if mac:
+        out.write("(%s starts going down %d seconds from now)\n" % (name, delay))
+        out.flush()
+    sleep_fn(delay)                               # it does not go down before that; a check that fails earlier is not it
     took = wait_until(False, "go down", DOWN_CHECKS)
     if took is None:                              # never seen down: nothing is said about a restart either
         err.write("wol: %s was still answering after %ds; whether it %s is not known.\n"
                   % (name, wait_seconds, "went down" if op == "shutdown" else "restarted"))
         return EXIT_TIMEOUT
-    out.write("%s is down (%ds after it was asked).\n" % (name, took + POWER_DELAY))
+    out.write("%s is down (%ds after it was asked).\n" % (name, took + delay))
     if op == "shutdown":
         return EXIT_OK
     took = wait_until(True, "come back", 1)       # an answer is an answer: one is enough
@@ -4002,7 +4065,7 @@ _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -4165,7 +4228,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
             return EXIT_FAIL
         return power_command(action, name, inv, me, ask_fn, stdout, stderr, None, check_fn, sleep_fn, clock,
-                             wait_seconds, sync_fn)
+                             wait_seconds, sync_fn, secret_fn)
 
     devs = live(inv, "dev")
     if action == "status" and name is None:       # every device; the exit code says only that the list was read

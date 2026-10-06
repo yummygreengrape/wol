@@ -50,7 +50,7 @@ wol edit              edit networks, devices and nodes as a table
 wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port
 wol add device        add a device: asks for its name, MAC, router and what to check to see that it is up
 wol remove router|node|device <name>
-wol shutdown <name>   turn off a machine that is both a node and a device (Windows nodes in this version)
+wol shutdown <name>   turn off a machine that is both a node and a device (a Windows or macOS node)
 wol reboot <name>     restart it and wait until it is back
 wol help
 ```
@@ -66,14 +66,23 @@ is). They first ask the machine who is logged in there and show it; without that
 machine that has them turned off is not asked anything further. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
 there is one more `y/N`, default no: Windows closes programs without asking after the 5 seconds it waits, so
 unsaved work is lost. The request goes to the machine itself with the wol key. Afterwards wol waits until the
-machine's check has stopped answering (twice in a row, not before the 5 seconds are over) and, for `reboot`,
-answers again; up to 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
+machine's check has stopped answering (twice in a row, not before the 5 seconds are over; a Mac goes down a minute
+after it was asked, and wol starts looking only then) and, for `reboot`, answers again; up to 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
 watched, and wol says so instead of waiting. A restart that keeps the machine away for less than two checks in a
 row can be missed; wol then says that it does not know whether it restarted. On Windows a person who is only
 connected over ssh is not among "who is logged in": `quser` lists the sessions at the screen and over Remote
-Desktop. It never does this to the node it runs on, and a macOS or Linux node is
-not asked who is logged in, to shut down or to restart in this version (the usual sync of the list at the start of
-every command still runs).
+Desktop. It never does this to the node it runs on, and a Linux node is not asked who is logged in, to shut down
+or to restart in this version (the usual sync of the list at the start of every command still runs).
+
+A Mac does it only with the password of the account the wol key logs in as there, which has to be an
+administrator. wol asks for it last, after the name and the `y/N`, without showing what is typed, and sends it to
+that Mac only, as the body of the one request; an empty answer cancels. Where it cannot be typed without being
+shown (no terminal), nothing is sent. A password the Mac does not accept is counted there and the Mac then takes
+no further attempt for a while (30 seconds at first, twice as long each time, see "Password attempts" below);
+wol shows what the Mac answered, and does not ask or send again in the same run. It cannot say that the password
+was wrong: `sudo` on the Mac ends the same way when it could not run the command, for instance because the account
+is not an administrator. Whether the Mac is in such a wait is known only from its answer, that is, after the
+password was typed; it is then not tried.
 
 Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`, `--version`). The flag forms of
 version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
@@ -169,7 +178,7 @@ one minute ahead (`shutdown -h +1` / `-r +1`). If `sudo` there is set up to ask 
 in this version. The macOS part has been run with a stand-in for `sudo` only: it has not shut down or restarted a
 real Mac yet.
 
-Password attempts on a macOS node are limited. Every attempt is written down before `sudo` is called
+Password attempts: on a macOS node they are limited. Every attempt is written down before `sudo` is called
 (`~/.config/wol/power-lock.json`: a count and a time; next to it stays an empty `power-lock.json.lock`, which only
 keeps two requests from writing at once). After the n-th attempt in a row that was not accepted, the
 node refuses every shutdown and restart request, the right password included, for 30 seconds, then 1, 2, 4, ...
