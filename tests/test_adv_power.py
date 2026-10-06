@@ -321,15 +321,17 @@ class MacPasswordAttackTest(unittest.TestCase):
         r, w = os.pipe()
         stdin = os.fdopen(r, "rb", buffering=0)
         # Tidying up, in this order: first the end of input, which lets the thread that is still reading end, and
-        # only then the reading side. (Closing the reading side under a read that is still waiting hangs on Windows.)
+        # only then the reading side. (With the other order this test hung once on Windows, in 1 of 5 runs; closing
+        # the reading side under a read that is still waiting is the likely cause, it was not reproduced.)
         self.addCleanup(stdin.close)
         self.addCleanup(os.close, w)
         os.write(w, b"half a li")
-        started = time.time()
+        started = time.monotonic()                # (not the wall clock: the machine may sleep in between)
         with mock.patch.object(wol, "POWER_BODY_TIMEOUT", 0.3):
             status, first = self.serve(stdin=stdin)
-        self.assertTrue(first.startswith("ERR bad-body "), first)
-        self.assertLess(time.time() - started, 5)
+        self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR bad-body the request body is the password on one line of at "
+                                                          "most 1023 bytes (timeout)"))        # 3, not 2: nothing was wrong with its form
+        self.assertLess(time.monotonic() - started, 5)
         self.assertEqual((self.calls, os.path.exists(self.lock)), ([], False))
 
     @unittest.skipIf(os.name == "nt", "the lock that is let go of when its holder dies is POSIX (fcntl); the macOS path "
@@ -374,6 +376,15 @@ class MacPasswordAttackTest(unittest.TestCase):
             holder.wait(10)
             self.assertTrue(self.serve()[1].startswith("ERR power-denied"))     # nobody has to clear anything away
         self.assertEqual((len(self.calls), json.loads(self.raw())["tries"]), (1, 1))
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_the_record_and_its_lock_file_are_this_accounts_only(self):
+        # Another local account that could open the lock file could hold the lock and keep every request refused.
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        self.serve()
+        for path in (self.lock, self.lock + ".lock"):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600, path)
 
     @unittest.skipUnless(os.name == "nt", "where there is no fcntl (not a Mac) the lock is a file that exists")
     def test_a_lock_file_that_stays_means_nothing_is_tried(self):

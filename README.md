@@ -185,9 +185,10 @@ node refuses every shutdown and restart request, the right password included, fo
 minutes, and an hour from the 8th on; after the 100th it refuses until someone removes that file on the node. An
 accepted password removes the record. An attempt counts as not accepted whenever `sudo` did not end with 0: a
 wrong password, an account that may not use `sudo`, a `sudo` that had not ended after 10 seconds or could not be
-started. A record that
-wol cannot read as its own is not taken as "no attempts": the node refuses until the file is removed. All of this
-concerns only macOS nodes that have shutdown and restart turned on and only requests made with a wol key; someone
+started. A record that wol cannot read as its own is not taken as "no attempts": the node refuses until the file
+is removed. If the answer is that the record "cannot be written" and "nothing was tried", look at the folder and
+at the `power-lock.json.lock` file as well: wol has to be able to open that file, and nothing else may be in its
+place. All of this concerns only macOS nodes that have shutdown and restart turned on and only requests made with a wol key; someone
 at the Mac or logged in with a normal key is not held back by it, and what macOS itself does after wrong passwords
 is not looked at. The other side of it: a holder of a wol key who sends wrong passwords on purpose keeps the node
 from being shut down or restarted through wol for as long as they go on (after 100 of them, until the file is

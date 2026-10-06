@@ -3908,7 +3908,10 @@ def secret_line(secret):
     """What was typed as the one line of a request body, or None if it
     cannot be one. Bytes the terminal could not decode go out as they came
     in; a character that arrived as two halves (the Windows console gives
-    them one by one) is put together; a half on its own cannot be encoded."""
+    them one by one) is put together; a half on its own cannot be encoded.
+    (Python marks an undecodable byte with a lone low half, U+DC80..U+DCFF:
+    such a half on its own cannot be told from that and goes out as the one
+    byte. The receiving side takes it as it comes.)"""
     try:
         data = secret.encode("utf-8", "surrogateescape")
     except UnicodeEncodeError:
@@ -4029,7 +4032,7 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
               "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
               if code == "power-unknown" or not first.startswith("ERR ") else ""))
         if mac and not first.startswith("ERR "):  # the password went out and no answer that can be read came back
-            err.write("     if the request got to %s, the password attempt is counted there\n" % name)
+            err.write("     if the request got to %s, the password attempt may be counted there\n" % name)
         return EXIT_FAIL
     out.write("%s: %s\n" % (name, _clean(first[3:])))
     if not check:
