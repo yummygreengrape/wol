@@ -1001,7 +1001,8 @@ class MacPowerTest(unittest.TestCase):
             self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR locked 30 "), status)
 
     def test_a_body_that_is_not_one_line_is_refused_and_is_not_an_attempt(self):
-        for body in (b"", b"\n", b"wrong\nright\n", b"a\nb", b"pw\r\n", b"p\x00w\n", b"\npw\n", b"x" * 1025, b"x" * 1024 + b"\n"):
+        for body in (b"", b"\n", b"wrong\nright\n", b"a\nb", b"pw\r\n", b"p\x00w\n", b"\npw\n", b"x" * 1025, b"x" * 1024 + b"\n",
+                     b"x" * 1024):                                               # sudo takes 1023 bytes (man sudo_plugin)
             status, first, rest = self.serve(body=body)
             self.assertEqual(status, wol.EXIT_USAGE, body[:12])
             self.assertTrue(first.startswith("ERR bad-body"), first)
@@ -1009,6 +1010,8 @@ class MacPowerTest(unittest.TestCase):
         self.assertEqual(self.serve(body=b"no newline at the end")[1], "OK shutdown in 1 minute")
         self.assertEqual(self.calls[-1][2], b"no newline at the end\n")         # sudo gets a whole line
         self.assertEqual(self.serve(body=b"x" * 1023 + b"\n")[1], "OK shutdown in 1 minute")
+        self.assertEqual(self.serve(body=b"x" * 1023)[1], "OK shutdown in 1 minute")
+        self.assertEqual(self.calls[-1][2], b"x" * 1023 + b"\n")
 
     def test_the_shortest_wait_is_longer_than_sudo_is_given(self):
         # Otherwise a second attempt could be written down while the first one's sudo may still end with 0 and
@@ -1017,10 +1020,19 @@ class MacPowerTest(unittest.TestCase):
         self.assertEqual([wol.lock_wait(n) for n in (1, 2, 8, 100)], [30, 60, 3600, 3600])
 
     def test_a_folder_that_cannot_hold_the_lock_file_means_sudo_is_not_called(self):
-        with mock.patch.object(wol, "inventory_lock", side_effect=PermissionError("no")):
+        with mock.patch.object(wol, "record_lock", side_effect=PermissionError("no")):
             status, first, body = self.serve()
         self.assertEqual((status, first[:16], self.calls, self.record()), (wol.EXIT_FAIL, "ERR lock-record ", [], None))
         self.assertIn("nothing was tried", first)
+        if os.name != "nt":                       # for real: something that is not a file where the lock file goes
+            for make in (lambda path: os.mkdir(path), lambda path: os.symlink(path + ".elsewhere", path)):
+                self.clear()
+                make(self.lock + ".lock")
+                status, first, body = self.serve()
+                self.assertEqual((status, self.calls, self.record()), (wol.EXIT_FAIL, [], None), first)
+                self.assertRegex(first, r"^ERR lock-record the record of password attempts cannot be written "
+                                        r"\([A-Za-z]+\); nothing was tried$")
+                self.assertFalse(os.path.exists(self.lock + ".lock.elsewhere"))  # the link was not followed
 
     def test_a_record_that_cannot_be_written_means_sudo_is_not_called(self):
         with mock.patch.object(wol.os, "replace", side_effect=PermissionError("read-only")):
@@ -1052,6 +1064,23 @@ class MacPowerTest(unittest.TestCase):
     def test_the_record_does_not_touch_the_other_requests_or_other_systems(self):
         self.put(100, at=0)
         self.assertEqual(self.serve("wol/1 who")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0 power on"))
+        folder = tempfile.mkdtemp()                                             # wake, pull and push with a real list
+        self.addCleanup(shutil.rmtree, folder, True)
+        inv_path = os.path.join(folder, "inventory.json")
+        wol.save_inventory_file(inv_path, wol.validate_inventory(inventory(entry("net", "home", NET_HOME),
+                                                                           entry("dev", "pc", DEV_PC)), NOW))
+        with open(inv_path, "rb") as fh:
+            listed = fh.read()
+        woken = []
+        for request, body, wanted in (("wol/1 pull", b"", "OK inventory"), ("wol/1 push", listed, "OK merged 2 entries"),
+                                      ("wol/1 wake pc", b"", "OK sent pc ")):
+            out = io.BytesIO()
+            status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(body), out, inv_path, now=NOW, os_name="macos",
+                               in_network_fn=lambda net: (True, "inside"), send_fn=lambda *a: woken.append(a),
+                               sudo=self.sudo, clock=lambda: self.now)
+            self.assertEqual(status, wol.EXIT_OK, out.getvalue()[:80])
+            self.assertTrue(out.getvalue().decode().startswith(wanted), out.getvalue()[:80])
+        self.assertEqual(len(woken), 1)
         ran = []
         out = io.BytesIO()
         with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
@@ -1105,6 +1134,30 @@ class SudoRunnerTest(unittest.TestCase):
         self.assertEqual(status, 7)
         with open(seen, "rb") as fh:
             self.assertEqual(fh.read(), b"the line\n|given|-|-k")              # the line on stdin; not in argv or env
+
+    def test_what_the_program_writes_goes_nowhere(self):
+        # sudo's own words ("Sorry, try again.") and what shutdown prints must not land in serve's answer, which is
+        # this process's standard output.
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        caught = [os.open(os.path.join(folder, name), os.O_CREAT | os.O_RDWR) for name in ("out", "err")]
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = [os.dup(1), os.dup(2)]
+        os.dup2(caught[0], 1)
+        os.dup2(caught[1], 2)
+        try:
+            code = "import sys; sys.stdout.write('PROGRAM-OUTPUT'); sys.stderr.write('PROGRAM-ERROR')"
+            status = REAL_RUN_SUDO([sys.executable, "-c", code], self.env(), b"x\n")
+        finally:
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved + caught:
+                os.close(fd)
+        self.assertEqual(status, 0)
+        for name in ("out", "err"):                                             # (this process's own warnings may land there)
+            with open(os.path.join(folder, name), "rb") as fh:
+                self.assertNotIn(b"PROGRAM-", fh.read(), name)
 
     def test_a_program_that_does_not_end_gives_none_and_one_that_cannot_start_is_an_error(self):
         started = []

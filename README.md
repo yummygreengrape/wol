@@ -162,16 +162,21 @@ this one's. On Windows, where administrator accounts share one key file, a node'
 the machine takes the requests through every administrator account that has turned them on.
 Of those, a Windows node does it without a password: anyone who gets hold of a wol key can turn off a Windows node
 that has it turned on. A macOS node needs the password of the account the key is registered for, which has to be
-an administrator: it is the one-line body of the request, wol hands it to `sudo` on standard input (it is never in
-a command line, the environment, a file or an answer), and the shutdown or restart is scheduled one minute ahead.
-A Linux node refuses in this version.
+an administrator: it is the one-line body of the request (at most 1023 bytes), wol hands it to `sudo` on standard
+input (it is never in a command line, the environment, a file or an answer), and asks for the shutdown or restart
+one minute ahead (`shutdown -h +1` / `-r +1`). If `sudo` there is set up to ask that account for no password
+(`NOPASSWD`), any body of one line does it: the wol key alone is then enough, as on Windows. A Linux node refuses
+in this version. The macOS part has been run with a stand-in for `sudo` only: it has not shut down or restarted a
+real Mac yet.
 
 Password attempts on a macOS node are limited. Every attempt is written down before `sudo` is called
-(`~/.config/wol/power-lock.json`: a count and a time). After the n-th attempt in a row that was not accepted, the
+(`~/.config/wol/power-lock.json`: a count and a time; next to it stays an empty `power-lock.json.lock`, which only
+keeps two requests from writing at once). After the n-th attempt in a row that was not accepted, the
 node refuses every shutdown and restart request, the right password included, for 30 seconds, then 1, 2, 4, ...
 minutes, and an hour from the 8th on; after the 100th it refuses until someone removes that file on the node. An
 accepted password removes the record. An attempt counts as not accepted whenever `sudo` did not end with 0: a
-wrong password, an account that may not use `sudo`, a `sudo` that had not ended after 10 seconds. A record that
+wrong password, an account that may not use `sudo`, a `sudo` that had not ended after 10 seconds or could not be
+started. A record that
 wol cannot read as its own is not taken as "no attempts": the node refuses until the file is removed. All of this
 concerns only macOS nodes that have shutdown and restart turned on and only requests made with a wol key; someone
 at the Mac or logged in with a normal key is not held back by it, and what macOS itself does after wrong passwords

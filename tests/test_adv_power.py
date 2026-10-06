@@ -197,6 +197,27 @@ class MacPasswordAttackTest(unittest.TestCase):
         self.assertEqual(sorted(a[:16] for a in answers)[-1], "ERR power-denied")
         self.assertEqual(json.loads(self.raw())["tries"], 1)
 
+    def test_a_sudo_that_cannot_be_started_is_counted_and_the_answer_says_how_long(self):
+        programs = lambda os_name: ({"who": "/usr/bin/who", "sudo": os.path.join(os.sep, "nonexistent", "sudo"),
+                                     "power": "/sbin/shutdown"}, dict(wol.POSIX_PROGRAM_ENV))
+        out = io.BytesIO()
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 shutdown"}, io.BytesIO(b"guess\n"), out, "x", now=NOW,
+                           os_name="macos", programs=programs, sudo=REAL_RUN_SUDO, clock=lambda: self.now)
+        first = out.getvalue().decode().strip()
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertTrue(first.startswith("ERR power-failed cannot run sudo ("), first)
+        self.assertTrue(first.endswith("; next attempt in 30 seconds"), first)
+        self.assertEqual(json.loads(self.raw()), {"tries": 1, "at": self.now})
+        self.assertEqual(self.serve(stdin=NoStdin())[1], "ERR locked 30 seconds until the next attempt")
+
+    def test_the_time_written_down_is_the_moment_of_writing_not_of_arrival(self):
+        times = [self.now, self.now + 9, self.now + 9]                          # the look, the look under the lock, the write
+
+        out = io.BytesIO()
+        wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 shutdown"}, io.BytesIO(b"guess\n"), out, "x", now=NOW, os_name="macos",
+                  sudo=self.sudo, clock=lambda: times.pop(0) if len(times) > 1 else times[0])
+        self.assertEqual(json.loads(self.raw()), {"tries": 1, "at": self.now + 9})     # (a body that came in slowly)
+
     def test_a_serve_that_dies_inside_sudo_has_still_used_its_attempt(self):
         def dying_sudo(argv, env, line, timeout=None):
             raise KeyboardInterrupt                                             # (stands for the process being killed)
@@ -309,6 +330,50 @@ class MacPasswordAttackTest(unittest.TestCase):
         self.assertLess(time.time() - started, 5)
         self.assertEqual((self.calls, os.path.exists(self.lock)), ([], False))
 
+    @unittest.skipIf(os.name == "nt", "the lock that is let go of when its holder dies is POSIX (fcntl); the macOS path "
+                                      "is not reached on Windows")
+    def test_a_lock_file_left_behind_lets_one_request_through_and_only_one(self):
+        # A file left by a serve that died is not a lock that anyone holds. (It used to be taken over when it was
+        # older than a minute, and requests that arrived together then each took it over from the other.)
+        for age in (0, 3600):
+            for round_ in range(15):
+                self.clear()
+                del self.calls[:]
+                with open(self.lock + ".lock", "w") as fh:
+                    fh.write("left behind\n")
+                os.utime(self.lock + ".lock", (time.time() - age, time.time() - age))
+                answers = []
+                threads = [threading.Thread(target=lambda: answers.append(self.serve()[1])) for _ in range(12)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(20)
+                self.assertEqual((len(self.calls), json.loads(self.raw())["tries"]), (1, 1), (age, round_, sorted(answers)))
+                self.assertEqual(sorted(a[:16] for a in answers), ["ERR locked 30 se"] * 11 + ["ERR power-denied"])
+
+    @unittest.skipIf(os.name == "nt", "the lock that is let go of when its holder dies is POSIX (fcntl)")
+    def test_a_lock_held_by_another_process_means_nothing_is_tried_until_that_process_is_gone(self):
+        import sys
+        os.makedirs(os.path.dirname(self.lock), exist_ok=True)
+        code = ("import fcntl, os, sys, time\n"
+                "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "print('held', flush=True)\n"
+                "time.sleep(60)\n")
+        holder = subprocess.Popen([sys.executable, "-c", code, self.lock + ".lock"], stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(10), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline(), b"held\n")
+        with mock.patch.object(wol, "SERVE_LOCK_WAIT", 0.2):
+            status, first = self.serve()
+            self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR lock-record the record of password attempts is in use by "
+                                                              "another request; nothing was tried"))
+            self.assertEqual((self.calls, os.path.exists(self.lock)), ([], False))
+            holder.kill()                                                       # it dies holding the lock
+            holder.wait(10)
+            self.assertTrue(self.serve()[1].startswith("ERR power-denied"))     # nobody has to clear anything away
+        self.assertEqual((len(self.calls), json.loads(self.raw())["tries"]), (1, 1))
+
+    @unittest.skipUnless(os.name == "nt", "where there is no fcntl (not a Mac) the lock is a file that exists")
     def test_a_lock_file_that_stays_means_nothing_is_tried(self):
         with open(self.lock + ".lock", "w") as fh:
             fh.write("held\n")

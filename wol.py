@@ -788,6 +788,7 @@ WHO_KINDS = ("console", "remote", "terminal", "disconnected", "other")
 POSIX_PROGRAM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 MAC_POWER_DELAY = 1          # minutes macOS waits (shutdown +1): `now` could end the session before the answer is out
 POWER_BODY_MAX = 1024        # bytes of the request body of a macOS shutdown or reboot: one line, the password
+#                              (1023 bytes, which is as much as sudo takes, and the line end)
 POWER_BODY_TIMEOUT = 10.0
 
 
@@ -1033,6 +1034,39 @@ def write_power_lock(path, tries, at):
                            % type(exc).__name__, EXIT_FAIL)
 
 
+@contextlib.contextmanager
+def record_lock(path, timeout):
+    """One request at a time for the record of password attempts: an flock
+    on <path>.lock, which the system lets go of when the process that holds
+    it ends or dies. The file stays and is never taken over, so one left
+    behind is not a lock that anyone holds. (inventory_lock removes a lock
+    file older than a minute, and requests that arrive together can then each
+    take it over from the other: two of them got to sudo for one attempt
+    written down.) Raises LockBusy. Where there is no fcntl - not a Mac, and
+    only tests get here - it is inventory_lock."""
+    try:
+        import fcntl
+    except ImportError:
+        with inventory_lock(path, timeout=timeout):
+            yield
+        return
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LockBusy("the record of password attempts is locked by another wol")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)                              # (lets go of it)
+
+
 def check_power_lock(path, now, rewrite=False):
     """Raise RequestError if this node refuses password attempts now.
     Returns the number of attempts in a row so far (0 if there is no record).
@@ -1064,10 +1098,13 @@ def read_password_line(stdin):
         body = _read_limited(stdin, POWER_BODY_MAX, POWER_BODY_TIMEOUT)
     except RequestError as exc:
         raise RequestError("bad-body", "the request body is the password on one line of at most %d bytes (%s)"
-                           % (POWER_BODY_MAX, exc.code), exc.status)
+                           % (POWER_BODY_MAX - 1, exc.code), exc.status)
     if re.fullmatch(rb"[^\r\n\x00]+\n?", body) is None:
         raise RequestError("bad-body", "the request body is the password on exactly one line")
-    return body if body.endswith(b"\n") else body + b"\n"
+    line = body if body.endswith(b"\n") else body + b"\n"
+    if len(line) > POWER_BODY_MAX:                # sudo takes 1023 bytes of password (man sudo_plugin, SUDO_CONV_REPL_MAX):
+        raise RequestError("bad-body", "the password is longer than %d bytes" % (POWER_BODY_MAX - 1))    # the rest would be
+    return line                                   # read as a second one
 
 
 def mac_power(op, stdin, sudo=None, programs=None, clock=None):
@@ -1080,12 +1117,12 @@ def mac_power(op, stdin, sudo=None, programs=None, clock=None):
     except RequestError as exc:
         if exc.code == "locked":                  # if it is the clock that is behind the record: start the wait now
             with contextlib.suppress(RequestError, LockBusy, OSError):
-                with inventory_lock(path, timeout=SERVE_LOCK_WAIT):
+                with record_lock(path, SERVE_LOCK_WAIT):
                     check_power_lock(path, clock(), rewrite=True)
         raise
     line = read_password_line(stdin)              # a body that is not one line is not an attempt
     try:
-        with inventory_lock(path, timeout=SERVE_LOCK_WAIT):       # one request at a time looks and writes
+        with record_lock(path, SERVE_LOCK_WAIT):                  # one request at a time looks and writes
             tries = check_power_lock(path, clock(), rewrite=True) + 1
             write_power_lock(path, tries, clock())                # counted before it is tried
     except LockBusy:
@@ -1096,16 +1133,19 @@ def mac_power(op, stdin, sudo=None, programs=None, clock=None):
                            % type(exc).__name__, EXIT_FAIL)
     paths, env = (programs or system_programs)("macos")
     argv = [paths["sudo"], "-k", "-S", "-p", "", paths["power"], "-h" if op == "shutdown" else "-r", "+%d" % MAC_POWER_DELAY]
-    status = (sudo or run_sudo)(argv, env, line)
     after = ("next attempt in %d seconds" % lock_wait(tries) if tries < LOCK_TRIES
              else "that was attempt %d in a row, no more are taken; %s to reset" % (tries, LOCK_RECORD_HINT))
+    try:
+        status = (sudo or run_sudo)(argv, env, line)
+    except RequestError as exc:                   # sudo could not be started: no password was tried, but it is counted
+        raise RequestError(exc.code, "%s; %s" % (exc, after), exc.status)
     if status is None:
         raise RequestError("power-unknown", "sudo had not ended after %.0fs; whether the %s is going to happen is not "
                            "known; %s" % (POWER_RUN_TIMEOUT, op, after), EXIT_FAIL)
     if status != 0:                               # the password, or sudo could not run the command: it says 1 for both
         raise RequestError("power-denied", "sudo exited %d; %s" % (status, after), EXIT_FAIL)
     with contextlib.suppress(OSError, LockBusy):  # accepted: earlier attempts are forgotten
-        with inventory_lock(path, timeout=SERVE_LOCK_WAIT):
+        with record_lock(path, SERVE_LOCK_WAIT):
             os.unlink(path)
     return "%s in %d minute" % (op, MAC_POWER_DELAY)
 
@@ -3659,7 +3699,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                            "macos": "Every node whose wol key is registered for this account can now shut this machine "
                                     "down or restart it by sending this account's password (the account has to be an "
                                     "administrator), and can try passwords (each attempt is followed by a growing "
-                                    "wait)."}.get(
+                                    "wait). If sudo asks this account for no password, the wol key alone is "
+                                    "enough."}.get(
                     this_os(), "This version of wol does not shut down or restart a Linux node: the switch has no "
                                "effect here yet.")
                 stdout.write("shutdown and reboot requests: %s (%s)\n%s Turn it off again with: wol setup power off\n"
