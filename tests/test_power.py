@@ -932,7 +932,8 @@ class MacPowerTest(unittest.TestCase):
                 for name in names:
                     with open(os.path.join(folder, name), "rb") as fh:
                         self.assertNotIn(b"MARK-9f3c", fh.read(), name)
-        self.assertEqual(sorted(json.load(open(self.lock))), ["at", "tries"])   # the record: a count and a time
+        with open(self.lock) as fh:
+            self.assertEqual(sorted(json.load(fh)), ["at", "tries"])            # the record: a count and a time
 
     def test_a_password_that_is_not_accepted_is_counted_and_the_node_refuses_for_a_while(self):
         self.status = 1
@@ -1106,7 +1107,17 @@ class SudoRunnerTest(unittest.TestCase):
             self.assertEqual(fh.read(), b"the line\n|given|-|-k")              # the line on stdin; not in argv or env
 
     def test_a_program_that_does_not_end_gives_none_and_one_that_cannot_start_is_an_error(self):
-        self.assertIsNone(REAL_RUN_SUDO([sys.executable, "-c", "import time; time.sleep(5)"], self.env(), b"x\n", timeout=0.3))
+        started = []
+        real_popen = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+        with mock.patch.object(wol.subprocess, "Popen", popen):
+            self.assertIsNone(REAL_RUN_SUDO([sys.executable, "-c", "import time; time.sleep(30)"], self.env(), b"x\n", timeout=0.3))
+        self.assertIsNone(started[0].poll())                                    # left alone: it may already have done it
+        started[0].kill()                                                       # (the test's own tidying up)
+        started[0].wait(10)
         with self.assertRaises(wol.RequestError) as caught:
             REAL_RUN_SUDO([os.path.join(os.sep, "nonexistent", "sudo")], {}, b"x\n")
         self.assertEqual(caught.exception.code, "power-failed")
