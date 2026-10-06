@@ -77,7 +77,7 @@ or to restart in this version (the usual sync of the list at the start of every 
 A Mac does it only with the password of the account the wol key logs in as there, which has to be an
 administrator. wol asks for it last, after the name and the `y/N`, without showing what is typed, and sends it to
 that Mac only, as the body of the one request; an empty answer cancels. Where it cannot be typed without being
-shown (no terminal), nothing is sent. A password the Mac does not accept is counted there and the Mac then takes
+shown (no terminal), nothing is sent (run on macOS; on Windows without a console this has not been tried). A password the Mac does not accept is counted there and the Mac then takes
 no further attempt for a while (30 seconds at first, twice as long each time, see "Password attempts" below);
 wol shows what the Mac answered, and does not ask or send again in the same run. It cannot say that the password
 was wrong: `sudo` on the Mac ends the same way when it could not run the command, for instance because the account

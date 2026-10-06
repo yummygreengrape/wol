@@ -3885,7 +3885,7 @@ def _why_not(name, status, first, errtext):
 
 
 class NoHiddenInput(Exception):
-    """What is typed cannot be kept off the screen here."""
+    """A password cannot be taken here; the text says why."""
 
 
 def ask_secret(prompt):
@@ -3899,7 +3899,26 @@ def ask_secret(prompt):
         try:
             return getpass.getpass(prompt)
         except getpass.GetPassWarning:
-            raise NoHiddenInput()
+            raise NoHiddenInput("the password cannot be typed here without being shown (no terminal)")
+        except UnicodeError:                      # (the error's own text names a byte of what was typed)
+            raise NoHiddenInput("what was typed cannot be read in this terminal's character encoding") from None
+
+
+def secret_line(secret):
+    """What was typed as the one line of a request body, or None if it
+    cannot be one. Bytes the terminal could not decode go out as they came
+    in; a character that arrived as two halves (the Windows console gives
+    them one by one) is put together; a half on its own cannot be encoded."""
+    try:
+        data = secret.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        try:
+            data = secret.encode("utf-16-le", "surrogatepass").decode("utf-16-le").encode("utf-8")
+        except UnicodeError:
+            return None
+    if len(data) + 1 > POWER_BODY_MAX or re.search(rb"[\r\n\x00]", data):
+        return None
+    return data + b"\n"
 
 
 def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=None, sleep_fn=None, clock=None,
@@ -3972,16 +3991,16 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
             secret = secret_fn("Password of %s on %s (not shown; nothing to cancel): " % (account or "that account", name))
         except EOFError:
             secret = ""
-        except NoHiddenInput:
-            err.write("wol: the password cannot be typed here without being shown (no terminal); nothing was sent\n")
+        except NoHiddenInput as exc:
+            err.write("wol: %s; nothing was sent\n" % (str(exc) or "the password cannot be typed here without being shown"))
             return EXIT_FAIL
         if not secret:
             out.write("cancelled; nothing was sent\n")
             return EXIT_OK
-        body = secret.encode("utf-8", "surrogateescape") + b"\n"
-        if len(body) > POWER_BODY_MAX or re.search(rb"[\r\n\x00]", body[:-1]):
-            err.write("wol: a password of more than %d bytes or with a line break in it cannot be sent; nothing was "
-                      "sent\n" % (POWER_BODY_MAX - 1))
+        body = secret_line(secret)
+        if body is None:
+            err.write("wol: a password of more than %d bytes, with a line break in it or with characters that cannot be "
+                      "encoded cannot be sent; nothing was sent\n" % (POWER_BODY_MAX - 1))
             return EXIT_FAIL
 
     # Going down can only be seen from here if the machine answers its check now, before it is asked.
@@ -3991,9 +4010,10 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
         code = first[4:].split(" ", 1)[0] if first.startswith("ERR ") else ""
+        counted = "next attempt in " in first or "no more are taken" in first     # (what a Mac says once it has counted)
         err.write({
-            "locked": "     the password was not tried: earlier attempts on %s were not accepted, and it takes the next "
-                      "one only after that time\n" % name,
+            "locked": "     the password was not tried: %s counts the attempts made before and takes the next one only "
+                      "after that time\n" % name,
             "locked-out": "     the password was not tried\n",
             "lock-record": "     the password was not tried\n",
             # sudo says 1 for a wrong password and for a command it could not run: this side cannot tell which.
@@ -4001,13 +4021,15 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
                             "command (is the account an administrator?). The attempt is counted.\n" % (name, op),
             "power-off": "     %s did nothing; shutdown and reboot have to be turned on there first\n" % name,
             "power-failed": "     %s did not %s. No password was tried there, but the attempt is counted.\n" % (name, op)
-                            if mac else "",
+                            if mac and counted else "",
             "bad-body": "     %s did nothing. A Mac answers this way when no password is sent: if the list has the wrong "
                         "OS for %s, correct it (wol edit)\n" % (name, name) if not mac else
                         "     %s did nothing and the attempt is not counted\n" % name,
         }.get(code, "     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else
               "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
               if code == "power-unknown" or not first.startswith("ERR ") else ""))
+        if mac and not first.startswith("ERR "):  # the password went out and no answer that can be read came back
+            err.write("     if the request got to %s, the password attempt is counted there\n" % name)
         return EXIT_FAIL
     out.write("%s: %s\n" % (name, _clean(first[3:])))
     if not check:
