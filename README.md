@@ -65,9 +65,12 @@ route, that interface's broadcast address, the gateway's ARP entry). `wol remove
 is). They first ask the machine who is logged in there and show it; without that answer nothing goes on, and a
 machine that has them turned off is not asked anything further. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
 there is one more `y/N`, default no: Windows closes programs without asking after the 5 seconds it waits, so
-unsaved work is lost. The request goes to the machine itself with the wol key. Afterwards wol waits until the
-machine's check has stopped answering (twice in a row, not before the 5 seconds are over; a Mac goes down a minute
-after it was asked, and wol starts looking only then) and, for `reboot`, answers again; up to 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
+unsaved work is lost (this is what Microsoft documents for `shutdown /t`; it has not been tried with someone
+logged in). The request goes to the machine itself with the wol key. Afterwards wol waits until the
+machine's check has stopped answering (twice in a row, not before the 5 seconds are over; a Mac is asked to go
+down a minute later, `shutdown +1`, and wol starts looking only then; by `man shutdown` new logins are refused
+on the Mac during that minute; neither has been watched on a real Mac) and, for `reboot`, answers again; up to
+3 minutes each. A machine whose check did not answer from here before it was asked cannot be
 watched, and wol says so instead of waiting. A restart that keeps the machine away for less than two checks in a
 row can be missed; wol then says that it does not know whether it restarted. On Windows a person who is only
 connected over ssh is not among "who is logged in": `quser` lists the sessions at the screen and over Remote
@@ -75,8 +78,13 @@ Desktop. It never does this to the node it runs on, and a Linux node is not aske
 or to restart in this version (the usual sync of the list at the start of every command still runs).
 
 A Mac does it only with the password of the account the wol key logs in as there, which has to be an
-administrator. wol asks for it last, after the name and the `y/N`, without showing what is typed, and sends it to
-that Mac only, as the body of the one request; an empty answer cancels. Where it cannot be typed without being
+administrator. wol asks for it last, after the name and the `y/N`, without showing what is typed, and sends it,
+as the body of the one request, to the address the list has for that Mac; an empty answer cancels. That address
+comes from the shared list, and every node that has a registered wol key can change the list. Someone who has
+taken over one of the nodes could therefore point a Mac's entry at that node and receive the password typed for
+the Mac (the stolen wol key alone is not enough: the address would have to be a host whose key this node already
+knows). Weigh that before turning shutdown and restart on for a Mac, and look at the entry (`wol edit`) if in
+doubt. Where it cannot be typed without being
 shown (no terminal, for instance a one-line ssh command), nothing is sent. A password the Mac does not accept is counted there and the Mac then takes
 no further attempt for a while (30 seconds at first, twice as long each time, see "Password attempts" below);
 wol shows what the Mac answered, and does not ask or send again in the same run. It cannot say that the password
@@ -96,6 +104,11 @@ device's network (the gateway's MAC matches the recorded one), otherwise through
 ```
 wol add node
 ```
+
+Against real machines this has so far only been run for a node that was already set up (every step answered
+"already") and, for the step that changes `authorized_keys`, with one test line added to and removed from a
+Windows node's file. Setting up a new node from the start and changing a macOS `authorized_keys` have been run
+against stand-ins in the tests only.
 
 Run it on a machine whose normal ssh already reaches the new one without typing anything (that login, and turning
 sshd on there, are yours to set up). It asks for the name, the ssh destination (an ssh alias of this machine is
@@ -135,7 +148,9 @@ same key a plain login is not wol's and stays; nothing points it out here), each
 check on the other nodes (not for this node's own file: you are in front of it). If a change had to be
 put back or it is not known what happened to a file, the entry stays in the list and the command can be run again.
 If the key cannot be read from the node any more, a node's single line with the comment `wol@<name>` is offered
-instead; with none or several, nothing is removed there and it says what to look at.
+instead; with none or several, nothing is removed there and it says what to look at. Nothing is changed on the
+removed node itself: the other nodes' lines in its `authorized_keys`, its own wol key and its `wol setup power`
+switch stay until you clear them away there.
 
 ## Set up a node by hand
 
