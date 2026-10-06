@@ -319,9 +319,11 @@ class MacPasswordAttackTest(unittest.TestCase):
 
     def test_a_body_that_never_comes_is_refused_and_is_not_an_attempt(self):
         r, w = os.pipe()
-        self.addCleanup(os.close, w)
         stdin = os.fdopen(r, "rb", buffering=0)
-        self.addCleanup(lambda: (os.write(w, b"\n"), stdin.close()))            # (lets the reading thread end)
+        # Tidying up, in this order: first the end of input, which lets the thread that is still reading end, and
+        # only then the reading side. (Closing the reading side under a read that is still waiting hangs on Windows.)
+        self.addCleanup(stdin.close)
+        self.addCleanup(os.close, w)
         os.write(w, b"half a li")
         started = time.time()
         with mock.patch.object(wol, "POWER_BODY_TIMEOUT", 0.3):
