@@ -1,6 +1,9 @@
 # wol
 
-Wake a powered-off machine from anywhere.
+A Wake-on-LAN command for machines spread over more than one network. `wol <name>` wakes a powered-off device from
+wherever you are, and the machines that run it share one list of devices, networks and nodes. A Windows or macOS
+node can also be shut down or restarted from the other nodes once that has been turned on there (on macOS this has
+not been run on a real machine yet).
 
 - On the device's LAN, `wol <name>` broadcasts the magic packet directly.
 - Elsewhere, it asks a node on that LAN to broadcast it, over SSH with a key restricted to wol requests only.
@@ -223,3 +226,41 @@ as "cannot tell".
 python3 -m unittest discover -s tests -v
 python3 tools/leak_check.py
 ```
+
+## 한국어 요약
+
+wol 은 **여러 네트워크에 흩어진 장비를 어디서든 켜는 Wake-on-LAN 명령**이에요. `wol <이름>` 을 실행하면 장비와 같은
+LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 곳에 있을 때는 그 LAN 에 있는 노드에게 SSH 로 대신 보내 달라고
+요청해요. Python 3.9 이상(표준 라이브러리만)과 OpenSSH 가 모든 노드에 있어야 하고, macOS 와 Windows 에서 쓰고 있어요.
+
+- **매직 패킷은 장비 IP 가 아니라 브로드캐스트 주소로 보냅니다.** 꺼진 NIC 는 ARP 에 답하지 않아서, 보내는 쪽이나
+  라우터의 ARP 항목이 만료되면 유니캐스트나 포트 포워딩 방식은 더 듣지 않아요.
+- **같은 네트워크인지는 게이트웨이의 MAC 으로 판정합니다.** 게이트웨이 IP 의 ARP 항목이 기록해 둔 MAC 과 같을 때만
+  안쪽으로 보기 때문에, 주소 대역만 같은 다른 장소(카페, 호텔)에서는 브로드캐스트하지 않아요. 라우터를 바꾸면 기록한
+  MAC 도 고쳐 주세요.
+- **장비·네트워크·노드 목록은 중앙 서버 없이 노드끼리 맞춥니다.** 항목마다 변경 시각이 있어서 서로 다른 노드에서 고친
+  내용이 합쳐져요. `setup`·`help`·`--version` 을 뺀 명령은 실행할 때마다 닿는 노드와 먼저 동기화해요.
+- **노드 사이 요청은 passphrase 가 없는 wol 전용 키로 갑니다.** 사람 없이 동기화해야 해서 passphrase 를 두지 않았고,
+  받는 쪽 `authorized_keys` 의 `restrict,command=...` 줄이 이 키를 `wol serve` 로만 묶어요. 이 키로 요청할 수 있는
+  것은 그 노드 네트워크의 장비 켜기, 목록 읽기와 보내기, 로그인한 사용자 조회, 그 노드의 종료·재시작이에요.
+- **종료와 재시작 요청은 그 노드에서 켜 둔 경우에만 받습니다.** `wol setup power on` 을 실행하기 전에는 꺼져 있고,
+  이 설정은 장비가 아니라 그 명령을 실행한 계정에 딸려 있어요. 노드이면서 장비인 Windows·macOS 노드가 대상이고
+  Linux 노드는 이 판에서 거절해요. Windows 노드는 암호 없이 꺼지므로, 켜 두면 wol 키를 손에 넣은 사람도 그 노드를 끌
+  수 있어요. Windows 는 5초 뒤에 묻지 않고 프로그램을 닫아서 저장하지 않은 작업이 사라질 수 있어요.
+- **Mac 을 끄거나 재시작하려면 wol 키가 로그인하는 관리자 계정의 암호를 입력해야 하고, 그 암호는 공유 목록에 적힌
+  주소로 전송됩니다.** wol 키가 등록된 노드는 모두 목록을 고칠 수 있어서, 노드 하나를 장악한 사람이 Mac 항목의 주소를
+  그 노드로 돌려 암호를 받을 수 있어요(암호를 입력하는 노드가 호스트 키를 이미 아는 주소여야 해서, wol 키만 훔쳐서는
+  되지 않아요). 목록은 명령마다 다시 동기화되고 암호를 묻는 화면에는 주소가 아니라 계정이 나오기 때문에, 항목을 미리
+  봐 두는 것으로는 암호가 어디로 갈지 확인되지 않아요. Mac 에서 종료·재시작을 켜기 전에 이 점을 따져 보세요.
+- **Mac 의 `sudo` 가 그 계정에 암호를 묻지 않게(`NOPASSWD`) 설정돼 있으면 wol 키만으로 꺼집니다.** 이때는 Windows
+  노드와 같아서, 요청 본문이 한 줄이기만 하면 받아들여져요.
+- **Mac 은 받아들여지지 않은 암호 시도를 세고 다음 시도를 한동안 받지 않습니다.** 대기 시간은 30초에서 시작해 두 배씩
+  늘고 8번째부터는 1시간이에요. 100번째 뒤에는 그 Mac 에서 기록 파일(`~/.config/wol/power-lock.json`)을 지울 때까지
+  맞는 암호도 거절해요.
+- **`wol add node` 는 새 노드와 기존 노드의 `authorized_keys` 를 고칩니다.** 추가할 줄을 먼저 보여 주고 `y` 를
+  받은 뒤에만 넣어요. 백업을 남기고, 바꾼 뒤 30초 안에 새 로그인이 성공하지 않으면 그 노드가 스스로 되돌려요. 심볼릭
+  링크인 파일과 요청받지 않은 줄은 건드리지 않아요. `wol remove node` 도 확인을 받은 뒤 다른 노드에 있는 그 노드의
+  wol 줄을 지워요.
+- **실제 장비에서 실행해 보지 않은 경로가 있습니다.** Linux 노드, 새 노드를 처음부터 설정하는 과정, macOS 의
+  `authorized_keys` 변경, 실제 Mac 의 종료·재시작(`sudo` 를 대신하는 시험용 프로그램으로만 실행), 로그인한 사람이
+  있는 Windows 의 종료가 여기에 들어요. 어디까지 확인했는지는 영어 본문의 해당 절에 적혀 있어요.
