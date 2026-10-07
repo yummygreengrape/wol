@@ -1,8 +1,9 @@
 """`wol list`, `wol nodes` and `wol status` mark the machine the command was
 typed on, and on a terminal they show what the saved list says at once, a
 line that says what is being waited for, and then the synced answer in its
-place. Anywhere else the output is the synced answer alone. The other
-commands get the waiting line while they sync, on a terminal only."""
+place. Anywhere else the output is the synced answer alone. What the sync
+could not do is their last line, below the answer. The other commands get
+the waiting line while they sync, on a terminal only."""
 
 import io
 import os
@@ -111,9 +112,10 @@ class _Base(unittest.TestCase):
         self.events.append("check")
         return check in self.up
 
-    def run_cli(self, argv, out=None, terminal=False, env=None):
+    def run_cli(self, argv, out=None, terminal=False, env=None, err=None, one_stream=False):
+        """(one_stream: standard error is the same stream, as on a screen: then the order of the lines shows)"""
         out = out if out is not None else (Terminal() if terminal else io.StringIO())
-        err = io.StringIO()
+        err = out if one_stream else err if err is not None else io.StringIO()
         with mock.patch.object(wol, "_windows_vt", lambda stream: True), \
                 mock.patch.object(wol.shutil, "get_terminal_size", lambda *a: os.terminal_size((self.columns, self.lines))):
             status = wol.main(list(argv), env=env, stdout=out, stderr=err, sync_fn=self.sync_fn, check_fn=self.check_fn,
@@ -167,6 +169,28 @@ class ThisNodeTest(_Base):
         self.assertIn("'ghost' is not in the inventory", err)
         status, out, err = self.run_cli(["status", "laptop"])                   # this node, but not a device
         self.assertEqual((status, out), (wol.EXIT_USAGE, ""))
+
+    def test_a_name_that_is_a_node_and_not_a_device_is_not_called_missing(self):
+        # (wol list shows this node in a row of its own: "not in the inventory (wol list)" would contradict it.)
+        this = "wol: 'laptop' is this node, not a device (wol list)\n"         # (where it is shown, also when the list of
+        other = "wol: 'mini' is a node, not a device (wol nodes)\n"             # nodes does not have it: "stranger" below)
+        for argv in (["status", "laptop"], ["laptop"], ["-n", "laptop"]):
+            self.assertEqual(self.run_cli(argv), (wol.EXIT_USAGE, "", this), argv)
+        for argv in (["status", "mini"], ["mini"]):
+            self.assertEqual(self.run_cli(argv), (wol.EXIT_USAGE, "", other), argv)
+        for argv in (["status", "ghost"], ["ghost"]):                           # in the list as nothing at all
+            self.assertEqual(self.run_cli(argv), (wol.EXIT_USAGE, "", "wol: 'ghost' is not in the inventory (wol list)\n"))
+        self.name_file("stranger")                                              # this node, and the list does not have it
+        for argv in (["status", "stranger"], ["stranger"]):
+            self.assertEqual(self.run_cli(argv)[2], this.replace("laptop", "stranger"), argv)
+        self.assertEqual(self.run_cli(["status", "laptop"])[2], other.replace("mini", "laptop"))
+        self.name_file("not a name!")                                           # no name: what the list says is enough
+        for argv in (["status", "laptop"], ["laptop"]):
+            self.assertEqual(self.run_cli(argv), (wol.EXIT_USAGE, "", other.replace("mini", "laptop")), argv)
+        self.report = [("mini", "no answer within 4.8s")]                       # and the list may be stale, as before
+        self.assertEqual(self.run_cli(["status", "laptop"])[2],
+                         other.replace("mini", "laptop")[:-1] + "; the list may be out of date (sync failed: mini)\n"
+                         "sync: mini: no answer within 4.8s\n")
 
     def test_without_a_name_nothing_is_marked_and_nothing_fails(self):
         # (With the sync a real run makes, which reads the name itself, a name file that cannot be read ends the
@@ -405,6 +429,89 @@ class TerminalTest(_Base):
         for argv in (["help"], ["--version"], ["setup", "power"]):              # these do not sync: no line
             status, text, err = self.run_cli(argv, terminal=True)
             self.assertNotIn("\x1b", text, argv)
+
+
+class SyncLineTest(_Base):
+    """What the sync could not do is the last line of list, nodes and status: below the answer, where the waiting
+    line was, so that the answer stays where the saved list stood."""
+    FAILED = "unreachable (ssh exit 255): timed out after 5s"
+    LINE = "sync: mini: " + FAILED + "\n"
+    ANSWERS = ((["list"], LIST), (["status"], STATUS), (["status", "pc"], "pc  up\n"),
+               (["nodes"], NODES.replace("in sync", "failed: " + FAILED)))
+
+    def setUp(self):
+        super().setUp()
+        self.report = [("mini", self.FAILED)]
+
+    def test_it_is_below_the_answer_where_the_output_is_not_a_terminal(self):
+        for argv, answer in self.ANSWERS:
+            self.assertEqual(self.run_cli(argv), (wol.EXIT_OK, answer, self.LINE), argv)        # what goes where
+            self.assertEqual(self.run_cli(argv, one_stream=True)[1], answer + self.LINE, argv)  # and in which order
+
+    def test_it_is_below_the_answer_on_a_terminal(self):
+        for argv, answer in self.ANSWERS:
+            status, text, _ = self.run_cli(argv, terminal=True, one_stream=True)
+            self.assertEqual((status, self.screen(text)), (wol.EXIT_OK, answer + self.LINE), argv)
+
+    def test_the_answer_has_left_standard_output_before_the_line_is_written(self):
+        class Err(io.StringIO):                   # (two streams to one screen: what is not flushed would come after)
+            def write(err, text):
+                held.append(out.waiting)
+                return super().write(text)
+        for argv, _ in self.ANSWERS:
+            out, held = Terminal(), []
+            self.run_cli(argv, out=out, err=Err())
+            self.assertEqual(held, [False], argv)
+
+    def test_it_is_written_although_nobody_reads_the_answer_any_more(self):
+        class Closed(io.StringIO):
+            def flush(self):
+                raise BrokenPipeError(32, "Broken pipe")
+        for argv, answer in self.ANSWERS:
+            self.assertEqual(self.run_cli(argv, out=Closed()), (wol.EXIT_OK, answer, self.LINE), argv)
+
+    def test_it_is_below_what_is_said_about_a_name_that_is_not_there(self):
+        said = "wol: 'ghost' is not in the inventory (wol list); the list may be out of date (sync failed: mini)\n"
+        for terminal in (False, True):
+            status, text, _ = self.run_cli(["status", "ghost"], terminal=terminal, one_stream=True)
+            self.assertEqual((status, self.screen(text)), (wol.EXIT_USAGE, said + self.LINE), terminal)
+
+    def test_it_is_still_said_when_the_list_cannot_be_read_after_the_sync(self):
+        def broken():
+            with open(wol.inventory_path(), "w") as fh:
+                fh.write("{not json")
+
+        def a_folder():
+            os.remove(wol.inventory_path())
+            os.mkdir(wol.inventory_path())
+        for breaks, argv, said in ((broken, ["list"], "wol: local inventory: "), (broken, ["status", "pc"], "wol: local inventory: "),
+                                   (lambda: self.name_file("not a name!"), ["nodes"], "wol: local inventory: "),
+                                   (a_folder, ["status"], "wol: local configuration: ")):
+            for terminal in (False, True):
+                shutil.rmtree(wol.inventory_path(), True)
+                self.name_file("laptop")
+                self.save_first()
+                self.on_sync = breaks
+                status, text, _ = self.run_cli(argv, terminal=terminal, one_stream=True)
+                lines = self.screen(text).splitlines(True)
+                self.assertEqual(status, wol.EXIT_FAIL, (argv, terminal))
+                self.assertEqual(len(lines), 2, (argv, terminal, lines))        # the saved list is gone; two lines are left:
+                self.assertTrue(lines[0].startswith(said), (argv, terminal, lines))             # what went wrong,
+                self.assertEqual(lines[1], self.LINE, (argv, terminal))                         # and what the sync said
+
+    def test_a_sync_that_did_not_end_has_no_line(self):
+        def fails():
+            raise wol.InventoryError("the list cannot be written")
+        self.on_sync = fails
+        for terminal in (False, True):
+            status, text, _ = self.run_cli(["list"], terminal=terminal, one_stream=True)
+            self.assertEqual((status, self.screen(text)), (wol.EXIT_FAIL, "wol: local inventory: the list cannot be written\n"))
+
+    def test_the_commands_that_act_say_it_before_they_act(self):
+        self.up = set()
+        for terminal in (False, True):
+            status, text, _ = self.run_cli(["-n", "pc"], terminal=terminal, one_stream=True)
+            self.assertEqual((status, self.screen(text)), (wol.EXIT_OK, self.LINE + "sent pc\n"), terminal)
 
 
 class SpinnerTest(unittest.TestCase):

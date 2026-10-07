@@ -109,10 +109,16 @@ A node that is off costs every command its connection timeout before the sync is
 below that says what is being waited for, and put the synced answer in its place when it is there; the other
 commands show only that line while they sync. Through a pipe, into a file or in a one-line ssh command nothing of
 this is written: the output is the synced answer alone. (A terminal that calls itself `dumb` is treated like a
-pipe, and a saved list that would not fit on the terminal is not shown first: only the waiting line is.) `list`,
-`nodes` and `status` mark the machine the command was typed on with `(this node)`. If that machine is not a
+pipe, and a saved list that would not fit on the terminal is not shown first: only the waiting line is.) What
+the sync could not do (a node that did not answer or answered with an error, a list that could not be merged) is
+said in `sync: ...` lines on standard error. `list`, `nodes` and `status` write them last, below the answer, so
+the answer stays where the saved list stood; the commands that act (wake, shutdown, add, ...) write them first,
+before they act on a list that may be out of date.
+
+`list`, `nodes` and `status` mark the machine the command was typed on with `(this node)`. If that machine is not a
 device, `list` and `status` give it a row of its own after the devices, in the same columns (`-` where a device
-has its MAC: it cannot be woken); `status <name>` shows the one device that was asked for.
+has its MAC: it cannot be woken); `status <name>` shows the one device that was asked for, and for the name of a
+node that is not a device it says so and ends with exit status 2, as for a name the list does not have.
 
 ## Add a node
 
@@ -254,8 +260,12 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
 - **터미널에서는 저장된 목록을 먼저 보여 주고, 동기화가 끝나면 그 자리를 새 결과로 바꿉니다.** `list`·`nodes`·`status`
   가 그렇게 하고, 아직 모르는 값은 `...` 으로 나와요. 기다리는 동안 무엇을 기다리는지 알리는 줄이 아래에 돌고, 다른
   명령은 동기화하는 동안 그 줄만 보여요. 파이프·파일·ssh 한 줄 명령에서는 동기화가 끝난 결과만 출력하고, 저장된
-  목록이 터미널 높이보다 길 때도 먼저 보여 주지 않아요. 이 세 명령은 명령을 입력한 기기를 `(this node)` 로 표시하고,
-  그 기기가 장비가 아니면 `list` 와 `status` 는 장비 줄들 아래에 같은 열 모양의 줄을 하나 더해요.
+  목록이 터미널 높이보다 길 때도 먼저 보여 주지 않아요. 동기화가 하지 못한 것(답이 없거나 오류를 답한 노드, 합치지
+  못한 목록)은 표준 오류의 `sync: ...` 줄로 알리는데, 이 세 명령은 그 줄을 결과 아래 맨 끝에 쓰고(그래서 결과가 저장된
+  목록이 있던 자리에 그대로 나와요), 켜기·종료·추가처럼 무언가를 하는 명령은 동작하기 전에 먼저 써요. 이 세 명령은
+  명령을 입력한 기기를 `(this node)` 로 표시하고, 그 기기가 장비가 아니면 `list` 와 `status` 는 장비 줄들 아래에 같은
+  열 모양의 줄을 하나 더해요. 장비가 아닌 노드 이름으로 `status <이름>` 을 부르면 장비가 아니라고 알리고 종료 코드 2 로
+  끝나요.
 - **노드 사이 요청은 passphrase 가 없는 wol 전용 키로 갑니다.** 사람 없이 동기화해야 해서 passphrase 를 두지 않았고,
   받는 쪽 `authorized_keys` 의 `restrict,command=...` 줄이 이 키를 `wol serve` 로만 묶어요. 이 키로 요청할 수 있는
   것은 그 노드 네트워크의 장비 켜기, 목록 읽기와 보내기, 로그인한 사용자 조회, 그 노드의 종료·재시작이에요.

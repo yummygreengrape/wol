@@ -3543,7 +3543,7 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
@@ -3730,11 +3730,18 @@ def _print_sync_problems(report, err):
         err.write("sync: %s\n" % "; ".join("%s: %s" % (n, _clean(m)) for n, m in problems))
 
 
-def _not_found(name, report, err):
-    """The device is not in the list; say so, and whether the list may be stale."""
+def _not_found(name, report, err, inv=None, me=None):
+    """<name> is not a device in the list; say so, and whether the list may
+    be stale. A name that is a node (this one, which wol list shows marked
+    whether the list has it as a node or not, or another) is not "not in
+    the inventory": say what it is, and where it is shown."""
     failed = [n for n, m in report if m not in SYNC_OK]
     hint = "; the list may be out of date (sync failed: %s)" % ", ".join(failed) if failed else ""
-    err.write("wol: '%s' is not in the inventory (wol list)%s\n" % (name, hint))
+    if name == me or (inv is not None and name in live(inv, "node")):
+        err.write("wol: '%s' is %s, not a device (wol %s)%s\n"
+                  % (name, "this node" if name == me else "a node", "list" if name == me else "nodes", hint))
+    else:
+        err.write("wol: '%s' is not in the inventory (wol list)%s\n" % (name, hint))
 
 
 def _table(rows):
@@ -4403,15 +4410,20 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     # Exit codes for the user stay 0/1/2/3: a local format mismatch and local
     # file errors are configuration failures (3). Code 4 exists only between
     # nodes (serve), never as a command-line result.
+    def quiet_name():                             # this node's name where it only decides what is marked or said
+        try:
+            return self_name()
+        except (InventoryError, OSError, UnicodeDecodeError):
+            return None
+
     if action in ("list", "nodes", "status"):
         def who_am_i():                           # list and status do not need the name: without it nothing is marked
-            try:
-                return self_name()
-            except (InventoryError, OSError, UnicodeDecodeError):
-                if action == "nodes":
-                    raise
-                return None
-        saved = ""
+            return self_name() if action == "nodes" else quiet_name()
+
+        def answer(report):
+            inv, me = load_inventory_file(inventory_path()), who_am_i()
+            return (inv, me) + view_text(action, name, inv, report, me, check_fn)
+        saved, report, failure = "", None, None
         try:
             if redraw:                            # at once, from the saved list; taken back when the synced one is there
                 try:
@@ -4428,25 +4440,31 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
                     with Spinner(stdout, SAVED_TEXT if saved else SYNC_TEXT) as waiting:
                         report = plain_sync()
                         waiting.say(CHECK_TEXT)
-                        text, status = view_text(action, name, load_inventory_file(inventory_path()), report, who_am_i(),
-                                                 check_fn)
+                        inv, me, text, status = answer(report)
                 else:
                     report = plain_sync()
-                    text, status = view_text(action, name, load_inventory_file(inventory_path()), report, who_am_i(),
-                                             check_fn)
+                    inv, me, text, status = answer(report)
             finally:
                 take_back(stdout, saved)
         except InventoryError as exc:
-            stderr.write("wol: local inventory: %s\n" % exc)
-            return EXIT_FAIL
+            failure = "wol: local inventory: %s\n" % exc
         except (OSError, UnicodeDecodeError) as exc:
-            stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
-            return EXIT_FAIL
-        _print_sync_problems(report, stderr)
-        if text is None:
-            _not_found(name, report, stderr)
-            return status
-        stdout.write(text)
+            failure = "wol: local configuration: %s: %s\n" % (type(exc).__name__, exc)
+        if failure:
+            stderr.write(failure)
+            status = EXIT_FAIL
+        elif text is None:
+            _not_found(name, report, stderr, inv, me)
+        else:
+            stdout.write(text)
+            try:                                  # (so that what follows on standard error comes after it on a terminal)
+                stdout.flush()
+            except OSError:                       # nobody reads it any more: what is left to say is still said
+                pass
+        # What the sync could not do is said last, below the answer: that is where the waiting line was, and the
+        # answer keeps the place the saved list had. It is said whatever happened after the sync.
+        if report is not None:
+            _print_sync_problems(report, stderr)
         return status
 
     try:
@@ -4470,7 +4488,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
 
     devs = live(inv, "dev")
     if name not in devs:
-        _not_found(name, report, stderr)
+        _not_found(name, report, stderr, inv, quiet_name())
         return EXIT_USAGE
     check = devs[name].get("check", "")
     if check and check_fn(check):
