@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -3522,8 +3523,10 @@ class NodeSetup:
 #   wol wake <name>            the same; the only way for a name that is a command word
 #   wol -n|--no-wait <name>    sync, wake, do not wait
 #   wol list                   sync, list the devices that can be woken
-#   wol status [<name>]        sync, say up / down / no check; sends nothing
+#   wol status [<name>]        sync, say up / down / no check; sends no magic packet
 #   wol nodes                  sync, list the nodes with this run's sync result
+#                              (these three end with a line about this node, and on a terminal show
+#                              the saved list first: see "a terminal: the saved list first")
 #   wol edit                   sync, edit the list as a table, sync again
 #   wol add router|device      sync, ask for the values, save, sync again
 #   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
@@ -3540,13 +3543,13 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
        wol wake [-n] <name>          the same (needed when the name is a command word)
        wol list                      devices that can be woken
-       wol status [<name>]           up / down / no check; sends nothing
+       wol status [<name>]           up / down / no check; sends no magic packet
        wol nodes                     nodes and what this run's sync did with each
        wol edit                      edit networks, devices and nodes as a table
        wol add router|node|device    add an entry by answering questions (node: also sets that machine up)
@@ -3579,6 +3582,175 @@ def check_up(check, timeout=3.0):
 SYNC_OK = ("in sync", "pushed")
 
 
+PENDING = "..."              # in what is shown from the saved list: not synced / not looked at yet
+
+
+def format_this_node(inv, me, inside_fn=None):
+    """One line about the machine the command was typed on: what the list
+    says about it and which of the listed networks it is inside right now
+    (inside_fn None: not looked at yet). me None: the node has no name;
+    an exception: its name could not be read."""
+    if isinstance(me, Exception):
+        return "this node: its name cannot be read (%s)\n" % _clean(str(me))
+    if me is None:
+        return "this node: has no name yet\n"
+    node, dev = live(inv, "node").get(me), live(inv, "dev").get(me)
+    parts = [me]
+    if node:
+        parts += [node["os"], "network %s" % node["net"] if node["net"] else "no fixed network",
+                  "accepts requests" if node["accept"] else "accepts no requests"]
+    else:
+        parts.append("not a node in the list")
+    parts.append("device %s on %s" % (dev["mac"], dev["net"]) if dev else "not a device")
+    if inside_fn is None:
+        now = PENDING
+    else:
+        now = ", ".join(sorted(name for name, net in live(inv, "net").items() if inside_fn(net)[0])) or "none"
+    parts.append("now inside: %s" % now)
+    return "this node: %s\n" % "  ".join(parts)
+
+
+def seen_inside(net):
+    """(inside?, reason) from this machine's ARP table as it is. Nothing is
+    sent for it: in_network, which decides how a wake goes out, first sends a
+    byte to the gateway so that the entry is there; a list or a status must
+    not. A gateway this machine has not talked to lately is "not inside"."""
+    return in_network(net, toucher=lambda ip: None)
+
+
+def view_text(action, name, inv, report, me, check_fn, inside_fn):
+    """(text, exit status) of wol list, wol nodes and wol status [<name>];
+    text None: <name> is not a device. With report, check_fn and inside_fn
+    None it is what the saved list alone can say, the rest shown as "..."."""
+    here = format_this_node(inv, me, inside_fn)
+    if action == "list":
+        return format_device_list(inv) + here, EXIT_OK
+    if action == "nodes":
+        return format_node_list(inv, report, None if isinstance(me, Exception) else me) + here, EXIT_OK
+    devs = live(inv, "dev")
+    if name is None:                              # every device; the exit status says only that the list was read
+        width = max([len(n) for n in devs] or [0])
+        return "".join(format_status(dev_name.ljust(width), dev.get("check", ""), check_fn)[0]
+                       for dev_name, dev in sorted(devs.items())) + here, EXIT_OK
+    if name not in devs:
+        return None, EXIT_USAGE
+    line, state = format_status(name, devs[name].get("check", ""), check_fn)
+    return line + here, {"up": EXIT_OK, "down": EXIT_TIMEOUT}.get(state, EXIT_FAIL)
+
+
+# ---- a terminal: the saved list first, then the synced one in its place --------
+#
+# Every command syncs with the nodes it can reach before it does anything,
+# and a node that is off costs its connection timeout. On a terminal that
+# understands the ANSI cursor sequences, list, nodes and status therefore
+# show at once what the saved list says, with a line that says what is being
+# waited for, and put the synced answer in its place when it is there. The
+# other commands only get that line while they sync. Anywhere else (a pipe, a
+# file, a one-line ssh command) nothing of this is written: the output is the
+# synced answer and nothing before it. A saved list that would not fit on the
+# terminal is not shown first either: lines that have scrolled away cannot be
+# taken back.
+
+SPIN_FRAMES = "|/-\\"
+SPIN_INTERVAL = 0.1
+SYNC_TEXT = "syncing the list with the other nodes"
+SAVED_TEXT = "shown from the saved list; syncing with the other nodes"
+CHECK_TEXT = "looking at what is up"
+
+
+def can_redraw(stream, env=None, os_name=None):
+    """True if what was written to stream can be taken back again."""
+    try:
+        if not stream.isatty():
+            return False
+    except (AttributeError, ValueError, OSError):
+        return False
+    if (os.environ if env is None else env).get("TERM") == "dumb":
+        return False
+    return _windows_vt(stream) if (os_name or this_os()) == "windows" else True
+
+
+def _windows_vt(stream):
+    """The classic Windows console takes ANSI sequences only when asked to
+    (ENABLE_VIRTUAL_TERMINAL_PROCESSING). False if this is no console or it
+    cannot be turned on."""
+    try:
+        import ctypes
+        import msvcrt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        handle, mode = msvcrt.get_osfhandle(stream.fileno()), ctypes.c_uint32()
+        if not k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(mode.value & 0x4) or bool(k32.SetConsoleMode(handle, mode.value | 0x4))
+    except (ImportError, AttributeError, OSError, ValueError):
+        return False
+
+
+def screen_rows(text, columns):
+    """Rows of the terminal that text (ending in a line end) takes. Wide
+    characters (East Asian wide and fullwidth) count as two columns."""
+    import unicodedata
+
+    def width(line):
+        return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in line)
+    return sum(max(1, -(-width(line) // max(1, columns))) for line in text.split("\n")[:-1])
+
+
+def take_back(stream, text, columns=None):
+    """Remove text, which was the last thing written to the terminal, with
+    the cursor at the start of the line after it."""
+    if text:
+        columns = columns or shutil.get_terminal_size((80, 24)).columns
+        stream.write("\x1b[%dA\x1b[J" % screen_rows(text, columns))
+        stream.flush()
+
+
+class Spinner:
+    """A line that says what is being waited for, with a turning mark; gone
+    again when the with-block ends. The waiting itself stays in the calling
+    thread, so that an interrupt ends it the way it always did."""
+
+    def __init__(self, stream, text):
+        self.stream, self.text = stream, text
+        self.room = max(1, shutil.get_terminal_size((80, 24)).columns - 3)     # the line must stay one row: it is
+                                                                                # redrawn from its start, and taken back as one
+    def say(self, text):
+        self.text = text
+
+    def _draw(self, frame):
+        try:
+            self.stream.write("\r\x1b[2K%s %s" % (self.text[:self.room], SPIN_FRAMES[frame % len(SPIN_FRAMES)]))
+            self.stream.flush()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _turn(self):
+        frame = 1
+        while not self._stop.wait(SPIN_INTERVAL) and self._draw(frame):
+            frame += 1
+
+    def __enter__(self):
+        import threading
+        self._stop = threading.Event()
+        self._draw(0)                             # there before the waiting begins, whatever the thread does
+        self._thread = threading.Thread(target=self._turn, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        try:
+            self.stream.write("\r\x1b[2K")
+            self.stream.flush()
+        except (OSError, ValueError):
+            pass
+        return False
+
+
 def _print_sync_problems(report, err):
     problems = [(n, m) for n, m in report if m not in SYNC_OK]
     if problems:
@@ -3598,14 +3770,17 @@ def _table(rows):
 
 
 def format_node_list(inv, report, me):
-    """wol nodes: each node and what this run's sync did with it."""
-    results = dict(report)
+    """wol nodes: each node and what this run's sync did with it (report
+    None: the sync has not been made yet, shown as "...")."""
+    results = dict(report or ())
     rows = []
     for name, d in sorted(live(inv, "node").items()):
         if name == me:
             result = "(this node)"
         elif not d["accept"]:
             result = "not accepting"
+        elif report is None:
+            result = PENDING
         elif name not in results:
             result = "not synced"
         elif results[name] in SYNC_OK:
@@ -3617,8 +3792,9 @@ def format_node_list(inv, report, me):
 
 
 def format_status(name, check, check_fn):
-    """(line, state) for wol status; state is up, down or no check."""
-    state = "no check" if not check else "up" if check_fn(check) else "down"
+    """(line, state) for wol status; state is up, down or no check
+    (check_fn None: not looked at yet, shown as "...")."""
+    state = "no check" if not check else PENDING if check_fn is None else "up" if check_fn(check) else "down"
     return "%s  %s\n" % (name, state), state
 
 
@@ -4100,7 +4276,7 @@ _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None, inside_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -4157,6 +4333,12 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     if action == "version":
         stdout.write("wol %s (inventory format %d, protocol %d)\n" % (VERSION, FORMAT_VERSION, PROTOCOL_VERSION))
         return EXIT_OK
+    redraw = can_redraw(stdout, env)              # a terminal: say what is being waited for while a sync runs
+    plain_sync = sync_fn
+    if redraw:
+        def sync_fn():
+            with Spinner(stdout, SYNC_TEXT):
+                return plain_sync()
     if action == "edit":
         try:
             me = self_name()
@@ -4240,11 +4422,57 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     # Exit codes for the user stay 0/1/2/3: a local format mismatch and local
     # file errors are configuration failures (3). Code 4 exists only between
     # nodes (serve), never as a command-line result.
+    if action in ("list", "nodes", "status"):
+        def who_am_i():                           # list and status do not need the name: say why it is not shown
+            try:
+                return self_name()
+            except (InventoryError, OSError, UnicodeDecodeError) as exc:
+                if action == "nodes":
+                    raise
+                return exc
+        saved = ""
+        try:
+            if redraw:                            # at once, from the saved list; taken back when the synced one is there
+                try:
+                    saved = view_text(action, name, load_inventory_file(inventory_path()), None, who_am_i(), None, None)[0] or ""
+                except (InventoryError, OSError, UnicodeDecodeError):
+                    saved = ""                    # (the same error comes again below, where it is reported)
+                size = shutil.get_terminal_size((80, 24))
+                if screen_rows(saved, size.columns) + 2 > size.lines:      # what has scrolled away cannot be taken
+                    saved = ""                                              # back: then only the waiting line
+                stdout.write(saved)
+                stdout.flush()
+            try:
+                if redraw:
+                    with Spinner(stdout, SAVED_TEXT if saved else SYNC_TEXT) as waiting:
+                        report = plain_sync()
+                        waiting.say(CHECK_TEXT)
+                        text, status = view_text(action, name, load_inventory_file(inventory_path()), report, who_am_i(),
+                                                 check_fn, inside_fn or seen_inside)
+                else:
+                    report = plain_sync()
+                    text, status = view_text(action, name, load_inventory_file(inventory_path()), report, who_am_i(),
+                                             check_fn, inside_fn or seen_inside)
+            finally:
+                take_back(stdout, saved)
+        except InventoryError as exc:
+            stderr.write("wol: local inventory: %s\n" % exc)
+            return EXIT_FAIL
+        except (OSError, UnicodeDecodeError) as exc:
+            stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
+            return EXIT_FAIL
+        _print_sync_problems(report, stderr)
+        if text is None:
+            _not_found(name, report, stderr)
+            return status
+        stdout.write(text)
+        return status
+
     try:
         report = sync_fn()
         _print_sync_problems(report, stderr)
         inv = load_inventory_file(inventory_path())
-        me = self_name() if action == "nodes" or action in POWER_OPS else None
+        me = self_name() if action in POWER_OPS else None
     except InventoryError as exc:
         stderr.write("wol: local inventory: %s\n" % exc)
         return EXIT_FAIL
@@ -4252,12 +4480,6 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         stderr.write("wol: local configuration: %s: %s\n" % (type(exc).__name__, exc))
         return EXIT_FAIL
 
-    if action == "list":
-        stdout.write(format_device_list(inv))
-        return EXIT_OK
-    if action == "nodes":
-        stdout.write(format_node_list(inv, report, me))
-        return EXIT_OK
     if action in POWER_OPS:
         if me is None:                            # then "is it this node" cannot be answered
             stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
@@ -4266,18 +4488,9 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
                              wait_seconds, sync_fn, secret_fn)
 
     devs = live(inv, "dev")
-    if action == "status" and name is None:       # every device; the exit code says only that the list was read
-        width = max([len(n) for n in devs] or [0])
-        for dev_name, dev in sorted(devs.items()):
-            stdout.write(format_status(dev_name.ljust(width), dev.get("check", ""), check_fn)[0])
-        return EXIT_OK
     if name not in devs:
         _not_found(name, report, stderr)
         return EXIT_USAGE
-    if action == "status":
-        line, state = format_status(name, devs[name].get("check", ""), check_fn)
-        stdout.write(line)
-        return {"up": EXIT_OK, "down": EXIT_TIMEOUT}.get(state, EXIT_FAIL)
     check = devs[name].get("check", "")
     if check and check_fn(check):
         stdout.write("%s is already up.\n" % name)

@@ -50,7 +50,8 @@ class _CliBase(unittest.TestCase):
         t = {"now": 0.0}
         status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=self.sync_fn, wake_fn=self.wake_fn,
                           check_fn=self.check_fn, sleep_fn=lambda s: t.__setitem__("now", t["now"] + s),
-                          clock=lambda: t["now"], wait_seconds=wait_seconds)
+                          clock=lambda: t["now"], wait_seconds=wait_seconds,
+                          inside_fn=lambda net: (False, "not asked in this test"))
         return status, out.getvalue(), err.getvalue()
 
 
@@ -277,7 +278,7 @@ class CommandWordsTest(_CliBase):
                 self.events.clear()
                 out, err = io.StringIO(), io.StringIO()
                 wol.main([word], env={}, stdin=io.BytesIO(), stdout=out, stderr=err, sync_fn=self.sync_fn,
-                         wake_fn=self.wake_fn, check_fn=self.check_fn)
+                         wake_fn=self.wake_fn, check_fn=self.check_fn, inside_fn=lambda net: (False, "not asked in this test"))
                 self.assertFalse([e for e in self.events if e.startswith("wake:")], word)
 
     def test_add_and_remove_without_a_kind_are_usage_errors(self):

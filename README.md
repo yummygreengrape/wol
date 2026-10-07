@@ -47,7 +47,7 @@ been run on a real node, and a `~/.bashrc` that returns early for non-interactiv
 ```
 wol <name>            wake a device and wait until it answers (-n: do not wait)
 wol list              devices that can be woken
-wol status [<name>]   up / down / no check, without sending anything
+wol status [<name>]   up / down / no check, without sending a magic packet
 wol nodes             nodes and what this run's sync did with each
 wol edit              edit networks, devices and nodes as a table
 wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port
@@ -103,6 +103,19 @@ version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be g
 Every command except `setup`, `help` and `--version` first syncs the list with the nodes it can reach. A device is
 woken directly when this node is on the device's network (the gateway's MAC matches the recorded one), otherwise
 through a node on that network.
+
+A node that is off costs every command its connection timeout before the sync is over. On a terminal, `list`,
+`nodes` and `status` therefore show at once what the saved list says (what is not known yet as `...`), with a line
+below that says what is being waited for, and put the synced answer in its place when it is there; the other
+commands show only that line while they sync. Through a pipe, into a file or in a one-line ssh command nothing of
+this is written: the output is the synced answer alone. (A terminal that calls itself `dumb` is treated like a
+pipe, and a saved list that would not fit on the terminal is not shown first: only the waiting line is.) `list`,
+`nodes` and `status` end with a line about the machine the command was typed on: its name, what the list says
+about it (OS, network, whether it accepts requests, whether it is a device) and which of the listed networks it is
+inside right now, which is what decides whether a wake goes out directly or through another node. For that line
+wol only reads this machine's ARP table as it is (it runs `arp`, or `ip neigh` on Linux) and sends nothing; a
+network whose gateway this machine has not talked to lately therefore shows as not inside, while a wake asks the
+gateway first.
 
 ## Add a node
 
@@ -241,6 +254,12 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   MAC 도 고쳐 주세요.
 - **장비·네트워크·노드 목록은 중앙 서버 없이 노드끼리 맞춥니다.** 항목마다 변경 시각이 있어서 서로 다른 노드에서 고친
   내용이 합쳐져요. `setup`·`help`·`--version` 을 뺀 명령은 실행할 때마다 닿는 노드와 먼저 동기화해요.
+- **터미널에서는 저장된 목록을 먼저 보여 주고, 동기화가 끝나면 그 자리를 새 결과로 바꿉니다.** `list`·`nodes`·`status`
+  가 그렇게 하고, 아직 모르는 값은 `...` 으로 나와요. 기다리는 동안 무엇을 기다리는지 알리는 줄이 아래에 돌고, 다른
+  명령은 동기화하는 동안 그 줄만 보여요. 파이프·파일·ssh 한 줄 명령에서는 동기화가 끝난 결과만 출력하고, 저장된
+  목록이 터미널 높이보다 길 때도 먼저 보여 주지 않아요. 이 세 명령의 마지막 줄에는 명령을 입력한 기기의 정보(이름,
+  목록에 적힌 OS·네트워크·요청 수락 여부·장비 여부, 지금 어느 네트워크 안에 있는지)가 나와요. 어느 네트워크 안인지는
+  이 기기의 ARP 표를 읽기만 해서 판단하고 아무것도 보내지 않아요.
 - **노드 사이 요청은 passphrase 가 없는 wol 전용 키로 갑니다.** 사람 없이 동기화해야 해서 passphrase 를 두지 않았고,
   받는 쪽 `authorized_keys` 의 `restrict,command=...` 줄이 이 키를 `wol serve` 로만 묶어요. 이 키로 요청할 수 있는
   것은 그 노드 네트워크의 장비 켜기, 목록 읽기와 보내기, 로그인한 사용자 조회, 그 노드의 종료·재시작이에요.

@@ -11,6 +11,19 @@ import wol  # noqa: E402
 
 NOW = 1_800_000_000_000          # fixed "current time" in ms
 
+_real_in_network = wol.in_network
+
+
+def _in_network_with_stand_ins_only(net, runner=None, platform=None, toucher=None):
+    """No test may ask the real network which router this machine is behind
+    (it sends a packet to the gateway address and runs arp). Commands that
+    look by themselves (wol list, status, nodes) get inside_fn from the test."""
+    assert runner is not None and toucher is not None, "a test reached the real network through in_network"
+    return _real_in_network(net, runner, platform, toucher)
+
+
+wol.in_network = _in_network_with_stand_ins_only
+
 NET_HOME = {"gateway_ip": "192.0.2.1", "gateway_mac": "00:00:5e:00:53:01", "broadcast": "192.0.2.255"}
 NET_OFFICE = {"gateway_ip": "198.51.100.1", "gateway_mac": "00:00:5e:00:53:02", "broadcast": "198.51.100.255"}
 DEV_PC = {"mac": "00:00:5e:00:53:10", "net": "home", "check": "tcp:192.0.2.10:22"}
