@@ -3522,11 +3522,11 @@ class NodeSetup:
 #                              (a woken device that is also a node gets one more sync)
 #   wol wake <name>            the same; the only way for a name that is a command word
 #   wol -n|--no-wait <name>    sync, wake, do not wait
-#   wol list                   sync, list the devices that can be woken
+#   wol list                   sync, list the devices that can be woken (and this node)
 #   wol status [<name>]        sync, say up / down / no check; sends no magic packet
 #   wol nodes                  sync, list the nodes with this run's sync result
-#                              (these three end with a line about this node, and on a terminal show
-#                              the saved list first: see "a terminal: the saved list first")
+#                              (these three mark this node, and on a terminal show the saved
+#                              list first: see "a terminal: the saved list first")
 #   wol edit                   sync, edit the list as a table, sync again
 #   wol add router|device      sync, ask for the values, save, sync again
 #   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
@@ -3543,12 +3543,12 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
        wol wake [-n] <name>          the same (needed when the name is a command word)
-       wol list                      devices that can be woken
+       wol list                      devices that can be woken (this node is marked)
        wol status [<name>]           up / down / no check; sends no magic packet
        wol nodes                     nodes and what this run's sync did with each
        wol edit                      edit networks, devices and nodes as a table
@@ -3585,57 +3585,30 @@ SYNC_OK = ("in sync", "pushed")
 PENDING = "..."              # in what is shown from the saved list: not synced / not looked at yet
 
 
-def format_this_node(inv, me, inside_fn=None):
-    """One line about the machine the command was typed on: what the list
-    says about it and which of the listed networks it is inside right now
-    (inside_fn None: not looked at yet). me None: the node has no name;
-    an exception: its name could not be read."""
-    if isinstance(me, Exception):
-        return "this node: its name cannot be read (%s)\n" % _clean(str(me))
-    if me is None:
-        return "this node: has no name yet\n"
-    node, dev = live(inv, "node").get(me), live(inv, "dev").get(me)
-    parts = [me]
-    if node:
-        parts += [node["os"], "network %s" % node["net"] if node["net"] else "no fixed network",
-                  "accepts requests" if node["accept"] else "accepts no requests"]
-    else:
-        parts.append("not a node in the list")
-    parts.append("device %s on %s" % (dev["mac"], dev["net"]) if dev else "not a device")
-    if inside_fn is None:
-        now = PENDING
-    else:
-        now = ", ".join(sorted(name for name, net in live(inv, "net").items() if inside_fn(net)[0])) or "none"
-    parts.append("now inside: %s" % now)
-    return "this node: %s\n" % "  ".join(parts)
+THIS_NODE = "(this node)"    # marks the machine the command was typed on in list, status and nodes
 
 
-def seen_inside(net):
-    """(inside?, reason) from this machine's ARP table as it is. Nothing is
-    sent for it: in_network, which decides how a wake goes out, first sends a
-    byte to the gateway so that the entry is there; a list or a status must
-    not. A gateway this machine has not talked to lately is "not inside"."""
-    return in_network(net, toucher=lambda ip: None)
-
-
-def view_text(action, name, inv, report, me, check_fn, inside_fn):
+def view_text(action, name, inv, report, me, check_fn):
     """(text, exit status) of wol list, wol nodes and wol status [<name>];
-    text None: <name> is not a device. With report, check_fn and inside_fn
-    None it is what the saved list alone can say, the rest shown as "..."."""
-    here = format_this_node(inv, me, inside_fn)
+    text None: <name> is not a device. With report and check_fn None it is
+    what the saved list alone can say, the rest shown as "...". me (None:
+    not known) is marked, and where it is not a device it gets a row of its
+    own after the devices, in the same columns."""
     if action == "list":
-        return format_device_list(inv) + here, EXIT_OK
+        return format_device_list(inv, me), EXIT_OK
     if action == "nodes":
-        return format_node_list(inv, report, None if isinstance(me, Exception) else me) + here, EXIT_OK
+        return format_node_list(inv, report, me), EXIT_OK
     devs = live(inv, "dev")
     if name is None:                              # every device; the exit status says only that the list was read
-        width = max([len(n) for n in devs] or [0])
-        return "".join(format_status(dev_name.ljust(width), dev.get("check", ""), check_fn)[0]
-                       for dev_name, dev in sorted(devs.items())) + here, EXIT_OK
+        extra = [me] if me is not None and me not in devs else []
+        width = max([len(n) for n in list(devs) + extra] or [0])
+        return "".join([format_status(dev_name.ljust(width), dev.get("check", ""), check_fn, dev_name == me)[0]
+                        for dev_name, dev in sorted(devs.items())]
+                       + ["%s  %s\n" % (n.ljust(width), THIS_NODE) for n in extra]), EXIT_OK
     if name not in devs:
         return None, EXIT_USAGE
-    line, state = format_status(name, devs[name].get("check", ""), check_fn)
-    return line + here, {"up": EXIT_OK, "down": EXIT_TIMEOUT}.get(state, EXIT_FAIL)
+    line, state = format_status(name, devs[name].get("check", ""), check_fn, name == me)
+    return line, {"up": EXIT_OK, "down": EXIT_TIMEOUT}.get(state, EXIT_FAIL)
 
 
 # ---- a terminal: the saved list first, then the synced one in its place --------
@@ -3776,7 +3749,7 @@ def format_node_list(inv, report, me):
     rows = []
     for name, d in sorted(live(inv, "node").items()):
         if name == me:
-            result = "(this node)"
+            result = THIS_NODE
         elif not d["accept"]:
             result = "not accepting"
         elif report is None:
@@ -3791,19 +3764,27 @@ def format_node_list(inv, report, me):
     return _table(rows) if rows else "(no nodes)\n"
 
 
-def format_status(name, check, check_fn):
+def format_status(name, check, check_fn, this_node=False):
     """(line, state) for wol status; state is up, down or no check
     (check_fn None: not looked at yet, shown as "...")."""
     state = "no check" if not check else PENDING if check_fn is None else "up" if check_fn(check) else "down"
-    return "%s  %s\n" % (name, state), state
+    return "%s  %s%s\n" % (name, state, "  " + THIS_NODE if this_node else ""), state
 
 
-def format_device_list(inv):
-    rows = [(name, d["mac"], d["net"], d.get("check", "") or "-") for name, d in live(inv, "dev").items()]
+def format_device_list(inv, me=None):
+    """wol list. The machine the command was typed on (me; None: not known)
+    is marked; if it is not a device it gets a row of its own after the
+    devices, with - where a device has its MAC (it cannot be woken)."""
+    devs = live(inv, "dev")
+    rows = [(name, d["mac"], d["net"], (d.get("check", "") or "-") + ("  " + THIS_NODE if name == me else ""))
+            for name, d in devs.items()]
+    text = "" if rows else "(no devices)\n"
+    if me is not None and me not in devs:
+        rows.append((me, "-", (live(inv, "node").get(me) or {}).get("net") or "-", THIS_NODE))
     if not rows:
-        return "(no devices)\n"
+        return text
     width = max(len(r[0]) for r in rows)
-    return "".join("%-*s  %s  %-10s  %s\n" % (width, n, mac, net, check) for n, mac, net, check in rows)
+    return text + "".join("%-*s  %-17s  %-10s  %s\n" % (width, n, mac, net, last) for n, mac, net, last in rows)
 
 
 SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name", "power")
@@ -4276,7 +4257,7 @@ _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None, inside_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -4423,18 +4404,18 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     # file errors are configuration failures (3). Code 4 exists only between
     # nodes (serve), never as a command-line result.
     if action in ("list", "nodes", "status"):
-        def who_am_i():                           # list and status do not need the name: say why it is not shown
+        def who_am_i():                           # list and status do not need the name: without it nothing is marked
             try:
                 return self_name()
-            except (InventoryError, OSError, UnicodeDecodeError) as exc:
+            except (InventoryError, OSError, UnicodeDecodeError):
                 if action == "nodes":
                     raise
-                return exc
+                return None
         saved = ""
         try:
             if redraw:                            # at once, from the saved list; taken back when the synced one is there
                 try:
-                    saved = view_text(action, name, load_inventory_file(inventory_path()), None, who_am_i(), None, None)[0] or ""
+                    saved = view_text(action, name, load_inventory_file(inventory_path()), None, who_am_i(), None)[0] or ""
                 except (InventoryError, OSError, UnicodeDecodeError):
                     saved = ""                    # (the same error comes again below, where it is reported)
                 size = shutil.get_terminal_size((80, 24))
@@ -4448,11 +4429,11 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
                         report = plain_sync()
                         waiting.say(CHECK_TEXT)
                         text, status = view_text(action, name, load_inventory_file(inventory_path()), report, who_am_i(),
-                                                 check_fn, inside_fn or seen_inside)
+                                                 check_fn)
                 else:
                     report = plain_sync()
                     text, status = view_text(action, name, load_inventory_file(inventory_path()), report, who_am_i(),
-                                             check_fn, inside_fn or seen_inside)
+                                             check_fn)
             finally:
                 take_back(stdout, saved)
         except InventoryError as exc:

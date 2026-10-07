@@ -1,6 +1,6 @@
 """QA-1 (was QA-15): `wol status [<name>]` (no packet, sync first, exit 0/1/2/3 for one
 device), `wol nodes` built from this run's sync result (no extra
-connections; `list` stays the device list), a hint about a failed sync when
+connections; `list` stays the device list, with this node marked), a hint about a failed sync when
 a device is not found, and one more sync after waking a device that is also a
 node and is seen up."""
 
@@ -60,7 +60,7 @@ class _Base(unittest.TestCase):
         t = {"now": 0.0}
         status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=self.sync_fn, wake_fn=self.wake_fn,
                           check_fn=self.check_fn, sleep_fn=lambda s: t.__setitem__("now", t["now"] + s),
-                          clock=lambda: t["now"], wait_seconds=6, inside_fn=lambda net: (False, "not asked in this test"))
+                          clock=lambda: t["now"], wait_seconds=6)
         return status, out.getvalue(), err.getvalue()
 
 
@@ -111,8 +111,7 @@ class NodesTest(_Base):
         self.report = [("mini", "in sync"), ("win", "unreachable (ssh exit 255): timed out after 5s")]
         status, out, _ = self.run_cli("nodes")
         self.assertEqual(status, wol.EXIT_OK)
-        self.assertTrue(out.splitlines()[-1].startswith("this node: laptop  "), out)      # (the line about this node: test_view)
-        rows = {line.split()[0]: line for line in out.strip().splitlines()[:-1]}
+        rows = {line.split()[0]: line for line in out.strip().splitlines()}
         self.assertEqual(set(rows), {"mini", "win", "old", "laptop"})
         self.assertRegex(rows["mini"], r"mini\s+home\s+accept\s+macos\s+in sync")
         self.assertRegex(rows["win"], r"win\s+home\s+accept\s+windows\s+failed: unreachable \(ssh exit 255\): timed out")
@@ -145,12 +144,12 @@ class NodesTest(_Base):
         self.assertIn("sync: mini:", err)
         self.assertNotIn("\x1b", err)
 
-    def test_list_is_still_only_the_devices(self):
+    def test_list_is_still_the_devices_and_this_node_is_marked(self):
         status, out, _ = self.run_cli("list")
         self.assertEqual(status, wol.EXIT_OK)
-        table, _, here = out.rpartition("this node: ")                         # (the line about this node: test_view)
-        self.assertEqual(table, wol.format_device_list(wol.load_inventory_file(wol.inventory_path())))
-        self.assertTrue(here.startswith("laptop  macos  "), here)
+        self.assertEqual(out, wol.format_device_list(wol.load_inventory_file(wol.inventory_path()), "laptop"))
+        self.assertEqual(out.splitlines()[-1].split(), ["laptop", "-", "-", "(this", "node)"])     # (this node's row: test_view)
+        self.assertEqual([line.split()[0] for line in out.splitlines()[:-1]], ["nocheck", "pc", "win"])
 
     def test_status_of_a_device_named_like_a_command(self):
         inv = wol.set_entry(wol.load_inventory_file(wol.inventory_path()), "dev", "list",

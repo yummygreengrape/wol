@@ -16,8 +16,8 @@ _real_in_network = wol.in_network
 
 def _in_network_with_stand_ins_only(net, runner=None, platform=None, toucher=None):
     """No test may ask the real network which router this machine is behind
-    (it sends a packet to the gateway address and runs arp). Commands that
-    look by themselves (wol list, status, nodes) get inside_fn from the test."""
+    (it sends a packet to the gateway address and runs arp): in_network is
+    only reached with stand-ins for both."""
     assert runner is not None and toucher is not None, "a test reached the real network through in_network"
     return _real_in_network(net, runner, platform, toucher)
 

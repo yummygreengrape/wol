@@ -1,8 +1,8 @@
-"""`wol list`, `wol nodes` and `wol status` say something about the machine
-the command was typed on, and on a terminal they show what the saved list
-says at once, a line that says what is being waited for, and then the synced
-answer in its place. Anywhere else the output is the synced answer alone.
-The other commands get the waiting line while they sync, on a terminal only."""
+"""`wol list`, `wol nodes` and `wol status` mark the machine the command was
+typed on, and on a terminal they show what the saved list says at once, a
+line that says what is being waited for, and then the synced answer in its
+place. Anywhere else the output is the synced answer alone. The other
+commands get the waiting line while they sync, on a terminal only."""
 
 import io
 import os
@@ -13,7 +13,6 @@ import threading
 import unittest
 from unittest import mock
 
-import helpers
 from helpers import DEV_PC, NET_HOME, NET_OFFICE, NODE_LAPTOP, NODE_MINI, NODE_WIN, NOW, entry, inventory, wol
 
 
@@ -63,6 +62,14 @@ def screen(written, columns=80):
     return "\n".join(rows)
 
 
+# What the three commands say for the list every test starts with, on the node "laptop" (a node, not a device).
+LIST = ("nas     00:00:5e:00:53:11  home        -\n"
+        "pc      00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n"
+        "laptop  -                  -           (this node)\n")
+STATUS = "nas     no check\npc      up\nlaptop  (this node)\n"
+NODES = "laptop  -     accept  macos  (this node)\nmini    home  accept  macos  in sync\n"
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -73,15 +80,18 @@ class _Base(unittest.TestCase):
         fast = mock.patch.object(wol, "SPIN_INTERVAL", 0.005)
         fast.start()
         self.addCleanup(fast.stop)
-        with open(os.path.join(self.tmp, "node"), "w") as fh:
-            fh.write("laptop\n")
+        self.name_file("laptop")
         self.save_first()
         self.report = [("mini", "in sync")]
-        self.up, self.inside = {"tcp:192.0.2.10:22"}, {"192.0.2.1"}
+        self.up = {"tcp:192.0.2.10:22"}
         self.events, self.on_sync, self.columns, self.lines = [], None, 200, 24
 
     def screen(self, written):
         return screen(written, self.columns)
+
+    def name_file(self, text):
+        with open(os.path.join(self.tmp, "node"), "w") as fh:
+            fh.write(text + "\n")
 
     def save_first(self):
         self.save(entry("net", "home", NET_HOME), entry("net", "office", NET_OFFICE),
@@ -101,116 +111,97 @@ class _Base(unittest.TestCase):
         self.events.append("check")
         return check in self.up
 
-    def inside_fn(self, net):
-        self.events.append("inside")
-        return net["gateway_ip"] in self.inside, ""
-
     def run_cli(self, argv, out=None, terminal=False, env=None):
         out = out if out is not None else (Terminal() if terminal else io.StringIO())
         err = io.StringIO()
         with mock.patch.object(wol, "_windows_vt", lambda stream: True), \
                 mock.patch.object(wol.shutil, "get_terminal_size", lambda *a: os.terminal_size((self.columns, self.lines))):
             status = wol.main(list(argv), env=env, stdout=out, stderr=err, sync_fn=self.sync_fn, check_fn=self.check_fn,
-                              inside_fn=self.inside_fn, wake_fn=lambda name, inv: (wol.EXIT_OK, ["sent " + name]),
+                              wake_fn=lambda name, inv: (wol.EXIT_OK, ["sent " + name]),
                               sleep_fn=lambda s: None, clock=lambda: 0.0, wait_seconds=0, ask_fn=lambda p: "")
         return status, out.getvalue(), err.getvalue()
 
 
-HERE = "this node: laptop  macos  no fixed network  accepts requests  not a device  now inside: "
-
-
 class ThisNodeTest(_Base):
-    """The line about the machine the command was typed on."""
+    """The machine the command was typed on is marked; where it is not a device it has a row of its own, in the
+    same columns as the devices."""
 
-    def here(self, me="laptop", inside=()):
-        inv = wol.load_inventory_file(wol.inventory_path())
-        return wol.format_this_node(inv, me, None if inside is None else lambda net: (net["gateway_ip"] in inside, ""))
+    def inv(self):
+        return wol.load_inventory_file(wol.inventory_path())
 
-    def test_what_the_list_says_about_it_and_where_it_is_now(self):
-        self.assertEqual(self.here(), HERE + "none\n")
-        self.assertEqual(self.here(inside={"192.0.2.1"}), HERE + "home\n")
-        self.assertEqual(self.here(inside={"192.0.2.1", "198.51.100.1"}), HERE + "home, office\n")
-        self.assertEqual(self.here(inside=None), HERE + "...\n")                # not looked at yet
-
-    def test_a_node_that_is_also_a_device_or_stays_in_one_network_or_takes_no_requests(self):
-        self.assertEqual(self.here("mini"), "this node: mini  macos  network home  accepts requests  not a device  now inside: none\n")
-        self.save(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC),
-                  entry("node", "pc", dict(NODE_WIN, accept=False)))
-        self.assertEqual(self.here("pc", {"192.0.2.1"}), "this node: pc  windows  network home  accepts no requests  "
-                                                         "device 00:00:5e:00:53:10 on home  now inside: home\n")
-
-    def test_a_machine_that_is_not_in_the_list_or_has_no_name(self):
-        self.assertEqual(self.here("stranger"), "this node: stranger  not a node in the list  not a device  now inside: none\n")
-        self.assertEqual(self.here("pc"), "this node: pc  not a node in the list  device 00:00:5e:00:53:10 on home  "
-                                          "now inside: none\n")
-        self.assertEqual(self.here(None), "this node: has no name yet\n")
-        self.assertEqual(self.here(wol.InventoryError("node name in x: bad \x1b[2J name")),
-                         "this node: its name cannot be read (node name in x: bad ?[2J name)\n")
-
-    def test_list_status_and_nodes_end_with_it(self):
-        for argv, table in ((["list"], "nas  00:00:5e:00:53:11  home        -\n"
-                                       "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n"),
-                            (["status"], "nas  no check\npc   up\n"),
-                            (["status", "pc"], "pc  up\n"),
-                            (["nodes"], "laptop  -     accept  macos  (this node)\nmini    home  accept  macos  in sync\n")):
+    def test_a_node_that_is_not_a_device_gets_a_row_after_the_devices(self):
+        for argv, wanted in ((["list"], LIST), (["status"], STATUS), (["nodes"], NODES)):
             status, out, err = self.run_cli(argv)
-            self.assertEqual((status, out, err), (wol.EXIT_OK, table + HERE + "home\n", ""), argv)
+            self.assertEqual((status, out, err), (wol.EXIT_OK, wanted, ""), argv)
+
+    def test_a_node_that_is_also_a_device_is_marked_in_its_own_row(self):
+        self.save(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC),
+                  entry("dev", "nas", dict(DEV_PC, mac="00:00:5e:00:53:11", check="")),
+                  entry("node", "pc", NODE_WIN), entry("node", "nas", dict(NODE_MINI, ssh="user@192.0.2.5")))
+        self.name_file("pc")
+        self.assertEqual(self.run_cli(["list"])[1], "nas  00:00:5e:00:53:11  home        -\n"
+                                                    "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22  (this node)\n")
+        self.assertEqual(self.run_cli(["status"])[1], "nas  no check\npc   up  (this node)\n")
+        self.name_file("nas")                                                   # (a device without a check)
+        self.assertEqual(self.run_cli(["list"])[1], "nas  00:00:5e:00:53:11  home        -  (this node)\n"
+                                                    "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n")
+        self.assertEqual(self.run_cli(["status"])[1], "nas  no check  (this node)\npc   up\n")
+
+    def test_the_row_says_the_network_the_list_has_for_the_node(self):
+        self.assertEqual(wol.format_device_list(self.inv(), "mini").splitlines()[-1],
+                         "mini  -                  home        (this node)")
+        self.assertEqual(wol.format_device_list(self.inv(), "stranger").splitlines()[-1],      # not in the list at all
+                         "stranger  -                  -           (this node)")
+
+    def test_one_device_is_asked_about_and_nothing_else_is_shown(self):
+        self.assertEqual(self.run_cli(["status", "pc"])[:2], (wol.EXIT_OK, "pc  up\n"))
+        self.save(entry("net", "home", NET_HOME), entry("dev", "laptop", DEV_PC), entry("node", "laptop", NODE_LAPTOP))
+        self.assertEqual(self.run_cli(["status", "laptop"])[:2], (wol.EXIT_OK, "laptop  up  (this node)\n"))
 
     def test_the_exit_status_of_status_is_what_it_was(self):
         self.up = set()
-        self.assertEqual(self.run_cli(["status", "pc"])[:2], (wol.EXIT_TIMEOUT, "pc  down\n" + HERE + "home\n"))
-        self.assertEqual(self.run_cli(["status", "nas"])[:2], (wol.EXIT_FAIL, "nas  no check\n" + HERE + "home\n"))
+        self.assertEqual(self.run_cli(["status", "pc"])[:2], (wol.EXIT_TIMEOUT, "pc  down\n"))
+        self.assertEqual(self.run_cli(["status", "nas"])[:2], (wol.EXIT_FAIL, "nas  no check\n"))
         status, out, err = self.run_cli(["status", "ghost"])
         self.assertEqual((status, out), (wol.EXIT_USAGE, ""))
         self.assertIn("'ghost' is not in the inventory", err)
+        status, out, err = self.run_cli(["status", "laptop"])                   # this node, but not a device
+        self.assertEqual((status, out), (wol.EXIT_USAGE, ""))
 
-    def test_a_name_file_that_cannot_be_read_does_not_stop_list_or_status(self):
-        # (With the sync a real run makes, which reads the name itself, the command ends there as it did before:
-        # what this pins is that the line about this node adds no failure of its own, and what the saved view shows.)
-        with open(os.path.join(self.tmp, "node"), "w") as fh:
-            fh.write("not a name!\n")
-        status, out, err = self.run_cli(["list"])
-        self.assertEqual(status, wol.EXIT_OK)
-        self.assertTrue(out.startswith("nas  00:00:5e:00:53:11"), out)
-        self.assertRegex(out.splitlines()[-1], r"^this node: its name cannot be read \(.*node name")
-        self.assertEqual(self.run_cli(["status", "pc"])[0], wol.EXIT_OK)
+    def test_without_a_name_nothing_is_marked_and_nothing_fails(self):
+        # (With the sync a real run makes, which reads the name itself, a name file that cannot be read ends the
+        # command there as it did before: what this pins is that marking this node adds no failure of its own.)
+        plain_list = ("nas  00:00:5e:00:53:11  home        -\n"
+                      "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n")
+        self.name_file("not a name!")
+        self.assertEqual(self.run_cli(["list"])[:2], (wol.EXIT_OK, plain_list))
+        with open(os.path.join(self.tmp, "node"), "wb") as fh:                  # (not text at all)
+            fh.write(b"\xff\xfe laptop\n")
+        self.assertEqual(self.run_cli(["list"])[:2], (wol.EXIT_OK, plain_list))
+        self.name_file("not a name!")
+        self.assertEqual(self.run_cli(["status"])[:2], (wol.EXIT_OK, "nas  no check\npc   up\n"))
         status, out, err = self.run_cli(["nodes"])                              # (nodes needs the name, as before)
         self.assertEqual((status, out), (wol.EXIT_FAIL, ""))
         self.assertIn("wol: local inventory:", err)
         os.remove(os.path.join(self.tmp, "node"))
-        self.assertEqual(self.run_cli(["list"])[1].splitlines()[-1], "this node: has no name yet")
-
-    def test_a_name_that_cannot_be_looked_up_at_all(self):
+        self.assertEqual(self.run_cli(["list"])[:2], (wol.EXIT_OK, plain_list))
         with mock.patch.object(wol, "self_name", side_effect=PermissionError("node")):
-            status, out, err = self.run_cli(["list"])
-        self.assertEqual((status, out.splitlines()[-1]), (wol.EXIT_OK, "this node: its name cannot be read (node)"))
+            self.assertEqual(self.run_cli(["list"])[:2], (wol.EXIT_OK, plain_list))
 
-    def test_nothing_is_sent_to_find_out_where_this_node_is(self):
-        # wake asks the gateway first (in_network sends it a byte); a list or a status only reads the ARP table.
-        asked = []
+    def test_no_devices(self):
+        self.save(entry("net", "home", NET_HOME), entry("node", "laptop", NODE_LAPTOP))
+        self.assertEqual(self.run_cli(["list"])[1], "(no devices)\nlaptop  -                  -           (this node)\n")
+        self.assertEqual(self.run_cli(["status"])[1], "laptop  (this node)\n")
+        os.remove(os.path.join(self.tmp, "node"))
+        self.assertEqual(self.run_cli(["list"])[1], "(no devices)\n")
+        self.assertEqual(self.run_cli(["status"])[1], "")
 
-        def table(ip, runner=None, platform=None):
-            asked.append(ip)
-            return ({NET_HOME["gateway_mac"]} if ip == NET_HOME["gateway_ip"] else set()), None
-        with mock.patch.object(wol, "in_network", helpers._real_in_network), mock.patch.object(wol, "read_arp", table), \
-                mock.patch.object(wol, "touch_host", side_effect=AssertionError("a byte was sent to a gateway")):
-            self.assertEqual(wol.seen_inside(NET_HOME)[0], True)
-            self.assertEqual(wol.seen_inside(NET_OFFICE)[0], False)             # no entry: not inside, and nothing sent
-            self.assertEqual(wol.seen_inside(dict(NET_HOME, gateway_mac="00:00:5e:00:53:99"))[0], False)
-        self.assertEqual(asked, [NET_HOME["gateway_ip"], NET_OFFICE["gateway_ip"], NET_HOME["gateway_ip"]])
-        looked = []
-        out = io.StringIO()
-        with mock.patch.object(wol, "seen_inside", lambda net: looked.append(net["gateway_ip"]) or (False, "")):
-            wol.main(["list"], stdout=out, stderr=io.StringIO(), sync_fn=lambda: [])       # (no stand-in given)
-        self.assertEqual(sorted(looked), [NET_HOME["gateway_ip"], NET_OFFICE["gateway_ip"]])
-        self.assertTrue(out.getvalue().endswith("now inside: none\n"))
-
-    def test_the_network_is_looked_at_once_per_listed_router_and_only_for_these_three(self):
-        self.run_cli(["list"])
-        self.assertEqual(self.events, ["sync", "inside", "inside"])
-        self.events.clear()
-        self.run_cli(["pc"])                                                    # (waking asks in its own way, wake_fn here)
-        self.assertNotIn("inside", self.events)
+    def test_nothing_about_the_network_is_asked_for_it(self):
+        with mock.patch.object(wol, "touch_host", side_effect=AssertionError("a byte was sent")), \
+                mock.patch.object(wol, "read_arp", side_effect=AssertionError("arp was run")):
+            for argv in (["list"], ["status"], ["nodes"]):
+                self.assertEqual(self.run_cli(argv)[0], wol.EXIT_OK)
+        self.assertEqual(self.events.count("sync"), 3)
 
 
 class NotATerminalTest(_Base):
@@ -231,13 +222,14 @@ class NotATerminalTest(_Base):
     def test_the_answer_is_the_synced_list_not_the_saved_one(self):
         newer = [entry("net", "home", NET_HOME), entry("dev", "new", dict(DEV_PC, mac="00:00:5e:00:53:12")),
                  entry("node", "mini", dict(NODE_MINI, accept=False)), entry("node", "laptop", NODE_LAPTOP)]
-        for argv, wanted in ((["list"], "new  00:00:5e:00:53:12  home        tcp:192.0.2.10:22\n"),
-                             (["status"], "new  up\n"),
+        for argv, wanted in ((["list"], "new     00:00:5e:00:53:12  home        tcp:192.0.2.10:22\n"
+                                        "laptop  -                  -           (this node)\n"),
+                             (["status"], "new     up\nlaptop  (this node)\n"),
                              (["nodes"], "laptop  -     accept  macos  (this node)\nmini    home  -       macos  not accepting\n")):
             self.save_first()                                                   # (the saved list as it was)
             self.on_sync = lambda: self.save(*newer)
             status, text, err = self.run_cli(argv)
-            self.assertEqual(text, wanted + HERE + "home\n", argv)
+            self.assertEqual(text, wanted, argv)
 
     def test_what_decides(self):
         class Closed(io.StringIO):
@@ -257,8 +249,7 @@ class NotATerminalTest(_Base):
 
     def test_a_terminal_that_is_called_dumb_gets_the_plain_output(self):
         status, text, err = self.run_cli(["list"], terminal=True, env={"TERM": "dumb"})
-        self.assertNotIn("\x1b", text)
-        self.assertTrue(text.endswith(HERE + "home\n"))
+        self.assertEqual(text, LIST)
 
 
 class TerminalTest(_Base):
@@ -271,19 +262,17 @@ class TerminalTest(_Base):
 
     def test_list_shows_the_saved_list_before_the_sync_and_the_synced_one_after(self):
         out = Terminal()
-        seen = self.at_sync(out)
+        seen = []
         newer = [entry("net", "home", NET_HOME), entry("net", "office", NET_OFFICE), entry("dev", "pc", DEV_PC),
                  entry("dev", "new", dict(DEV_PC, mac="00:00:5e:00:53:12", check="")),
                  entry("node", "mini", NODE_MINI), entry("node", "laptop", NODE_LAPTOP)]
         self.on_sync = lambda: (seen.append(out.getvalue()), self.save(*newer))  # the sync brings another list
         status, text, err = self.run_cli(["list"], out=out)
-        saved = ("nas  00:00:5e:00:53:11  home        -\n"
-                 "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n" + HERE + "...\n")
-        self.assertTrue(seen[0].startswith(saved), seen[0])                     # on the screen before the sync began
-        self.assertNotIn("inside", self.events[:self.events.index("sync")])     # (and nothing was looked at for it)
+        self.assertTrue(seen[0].startswith(LIST), seen[0])                      # on the screen before the sync began
         self.assertEqual((status, err), (wol.EXIT_OK, ""))
-        self.assertEqual(self.screen(text), "new  00:00:5e:00:53:12  home        -\n"
-                                            "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n" + HERE + "home\n")
+        self.assertEqual(self.screen(text), "new     00:00:5e:00:53:12  home        -\n"
+                                            "pc      00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n"
+                                            "laptop  -                  -           (this node)\n")
         self.assertIn(wol.SAVED_TEXT, text)                                     # the waiting line was there, and is gone
         self.assertNotIn("syncing", self.screen(text))
 
@@ -297,13 +286,11 @@ class TerminalTest(_Base):
             self.assertEqual("\n" in seen[0], shown, lines)
             self.assertEqual(wol.SAVED_TEXT in text, shown, lines)
             self.assertEqual(wol.SYNC_TEXT in text, not shown, lines)           # then it is the plain waiting line
-            self.assertEqual(self.screen(text), "nas  00:00:5e:00:53:11  home        -\n"
-                                                "pc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n" + HERE + "home\n")
+            self.assertEqual(self.screen(text), LIST)
 
     def test_one_waiting_line_and_it_is_on_the_screen_when_the_sync_begins(self):
         out = Terminal()
-        seen = self.at_sync(out)
-        unflushed = []
+        seen, unflushed = [], []
         self.on_sync = lambda: (seen.append(out.getvalue()), unflushed.append(out.waiting))
         status, text, err = self.run_cli(["list"], out=out)
         self.assertIn(wol.SAVED_TEXT + " |", seen[0])                           # drawn before the waiting began,
@@ -312,17 +299,28 @@ class TerminalTest(_Base):
 
     def test_status_and_nodes_show_dots_for_what_is_not_known_yet(self):
         for argv, saved, final in (
-                (["status"], "nas  no check\npc   ...\n", "nas  no check\npc   up\n"),
+                (["status"], "nas     no check\npc      ...\nlaptop  (this node)\n", STATUS),
                 (["status", "pc"], "pc  ...\n", "pc  up\n"),
-                (["nodes"], "laptop  -     accept  macos  (this node)\nmini    home  accept  macos  ...\n",
-                 "laptop  -     accept  macos  (this node)\nmini    home  accept  macos  in sync\n")):
+                (["nodes"], "laptop  -     accept  macos  (this node)\nmini    home  accept  macos  ...\n", NODES)):
             self.events.clear()
             out = Terminal()
             seen = self.at_sync(out)
             status, text, err = self.run_cli(argv, out=out)
-            self.assertTrue(seen[0].startswith(saved + HERE + "...\n"), (argv, seen[0]))
-            self.assertEqual(self.events[0], "sync", argv)                      # no check and no look at the network before it
-            self.assertEqual((status, self.screen(text)), (wol.EXIT_OK, final + HERE + "home\n"), argv)
+            self.assertTrue(seen[0].startswith(saved), (argv, seen[0]))
+            self.assertEqual(self.events[0], "sync", argv)                      # nothing was looked at before it
+            self.assertEqual((status, self.screen(text)), (wol.EXIT_OK, final), argv)
+
+    def test_the_mark_is_there_before_the_device_was_looked_at(self):
+        self.save(entry("net", "home", NET_HOME), entry("dev", "laptop", DEV_PC), entry("dev", "nas", dict(DEV_PC, check="")),
+                  entry("node", "laptop", NODE_LAPTOP))
+        for argv, saved, final in ((["status"], "laptop  ...  (this node)\nnas     no check\n",
+                                    "laptop  up  (this node)\nnas     no check\n"),
+                                   (["status", "laptop"], "laptop  ...  (this node)\n", "laptop  up  (this node)\n")):
+            out = Terminal()
+            seen = self.at_sync(out)
+            status, text, err = self.run_cli(argv, out=out)
+            self.assertTrue(seen[0].startswith(saved), (argv, seen[0]))
+            self.assertEqual(self.screen(text), final, argv)
 
     def test_the_waiting_line_says_what_is_waited_for(self):
         out = Terminal()
@@ -336,19 +334,17 @@ class TerminalTest(_Base):
         seen = self.at_sync(out)
         with mock.patch.object(self, "check_fn", slow_check):
             status, text, err = self.run_cli(["status", "pc"], out=out)
-        self.assertRegex(seen[0] + text[len(seen[0]):len(seen[0]) + 200], re.escape(wol.SAVED_TEXT) + r" [|/\\-]")
+        self.assertRegex(seen[0], re.escape(wol.SAVED_TEXT) + r" [|/\\-]")
         self.assertIn(wol.CHECK_TEXT, text[len(marks["at check"]):])
-        self.assertEqual(self.screen(text), "pc  up\n" + HERE + "home\n")
+        self.assertEqual(self.screen(text), "pc  up\n")
 
     def test_a_long_line_that_wraps_is_taken_back_whole(self):
-        self.columns = 30                                                       # every line of the answer takes two rows or more
+        self.columns = 30                                                       # every line of the answer takes two rows
         out = Terminal()
         out.write("$ wol list\n")                                               # (what was on the screen before)
         status, text, err = self.run_cli(["list"], out=out)
-        final = ("nas  00:00:5e:00:53:11  home        -\npc   00:00:5e:00:53:10  home        tcp:192.0.2.10:22\n"
-                 + HERE + "home\n")
-        self.assertEqual(self.screen(text), screen("$ wol list\n" + final, 30))
-        self.assertIn("\x1b[8A", text)                                          # 2 + 2 + 4 rows of the saved list
+        self.assertEqual(self.screen(text), screen("$ wol list\n" + LIST, 30))
+        self.assertIn("\x1b[6A", text)                                          # 2 + 2 + 2 rows of the saved list
         for drawn in re.findall(r"\r\x1b\[2K([^\r\x1b\n]*)", text):               # the waiting line never takes a second row
             self.assertLess(len(drawn), 30, drawn)
         self.assertEqual(wol.screen_rows("a" * 80 + "\n" + "b" * 81 + "\n\nc\n", 80), 1 + 2 + 1 + 1)
@@ -361,8 +357,7 @@ class TerminalTest(_Base):
         status, text, err = self.run_cli(["nodes"], terminal=True)
         self.assertEqual(err, "sync: mini: unreachable (ssh exit 255): timed out after 5s\n")
         self.assertEqual(self.screen(text), "laptop  -     accept  macos  (this node)\n"   # the answer and nothing else:
-                                            "mini    home  accept  macos  failed: unreachable (ssh exit 255): timed out after 5s\n"
-                         + HERE + "home\n")                                     # the problem itself goes to standard error
+                                            "mini    home  accept  macos  failed: unreachable (ssh exit 255): timed out after 5s\n")
 
     def test_a_name_that_only_the_synced_list_has_and_one_that_it_no_longer_has(self):
         with_new = [entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC), entry("dev", "new", dict(DEV_PC, check="")),
@@ -374,12 +369,12 @@ class TerminalTest(_Base):
         self.assertNotIn("\n", seen[0])                                         # nothing to show from the saved list
         self.assertIn(wol.SYNC_TEXT, text)                                      # and the line does not say there is
         self.assertNotIn(wol.SAVED_TEXT, text)
-        self.assertEqual((status, self.screen(text)), (wol.EXIT_FAIL, "new  no check\n" + HERE + "home\n"))
+        self.assertEqual((status, self.screen(text)), (wol.EXIT_FAIL, "new  no check\n"))
         without_pc = [entry("net", "home", NET_HOME), entry("node", "laptop", NODE_LAPTOP)]
         self.save(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC), entry("node", "laptop", NODE_LAPTOP))
         self.on_sync = lambda: self.save(*without_pc)
         status, text, err = self.run_cli(["status", "pc"], terminal=True)
-        self.assertEqual((status, self.screen(text)), (wol.EXIT_USAGE, ""))          # what was shown is gone again
+        self.assertEqual((status, self.screen(text)), (wol.EXIT_USAGE, ""))     # what was shown is gone again
         self.assertIn("'pc' is not in the inventory", err)
 
     def test_a_saved_list_that_cannot_be_read_is_reported_once(self):
@@ -404,7 +399,7 @@ class TerminalTest(_Base):
         seen = self.at_sync(out)
         self.up = set()
         status, text, err = self.run_cli(["-n", "pc"], out=out)
-        self.assertNotIn("\n", seen[0])                                         # nothing but, perhaps, the waiting line
+        self.assertNotIn("\n", seen[0])                                         # nothing but the waiting line
         self.assertIn(wol.SYNC_TEXT, text)
         self.assertEqual((status, self.screen(text)), (wol.EXIT_OK, "sent pc\n"))
         for argv in (["help"], ["--version"], ["setup", "power"]):              # these do not sync: no line
