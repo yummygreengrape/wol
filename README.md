@@ -7,11 +7,15 @@ node that is also a device can be shut down or restarted from the other nodes on
 
 - On the device's LAN, `wol <name>` broadcasts the magic packet directly.
 - Elsewhere, it asks a node on that LAN to broadcast it, over SSH with a key restricted to wol requests only.
+- For a router you have set up port forwarding on and marked for it, it also sends the packet to the router's public
+  address from outside, so the device can be woken when no node on that LAN is on.
 - The list of devices, networks and nodes is shared between nodes. Each entry carries its own change time, so edits made on
   different nodes merge without a central server.
 
 Why broadcast instead of the device IP: a unicast packet needs the sender (or router) to still have an ARP entry for the device.
-A powered-off NIC does not answer ARP, so port-forwarded or unicast WoL stops working once that entry expires.
+A powered-off NIC does not answer ARP, so unicast WoL, and port forwarding to the device's own address, stop working once that
+entry expires. Port forwarding to the LAN's broadcast address does not have that problem, where the router allows it (see
+"Wake through port forwarding").
 
 Requires Python 3.9+ (standard library only) and OpenSSH on every node. Used on macOS and Windows; Linux is supported in the code but has not been run on a real node.
 
@@ -21,9 +25,12 @@ Requires Python 3.9+ (standard library only) and OpenSSH on every node. Used on 
   broadcast address and an optional magic-packet port (default 9). A node counts as *inside* a network only when the
   gateway IP's ARP entry shows the recorded gateway MAC, so the same addresses behind another router (a café, a
   hotel) count as outside and nothing is broadcast there. Record one per place; access points and mesh satellites
-  in bridge mode need no entry of their own. After replacing the router, update its MAC.
+  in bridge mode need no entry of their own. After replacing the router, update its MAC. Optionally it also has the
+  address its port forwarding takes from outside (`forward`, `<public address or name>:<port>`) and whether that is
+  used (`wake`: `forward`, or the default `relay`).
 - **Device**: a machine that can be woken with a magic packet (wired NIC, Wake-on-LAN enabled). Recorded as a `[dev]`
-  entry: MAC, network, and optionally a check (`tcp:<host>:<port>`) used to wait until it answers.
+  entry: MAC, network, and optionally a check (`tcp:<host>:<port>`) used to wait until it answers, and a forwarded port
+  of its own (`forward_port`) for a router that forwards a port per device.
 - **Node**: a machine that runs wol and accepts requests from other nodes over ssh with the restricted wol key,
   so it can send the magic packet on its own network on their behalf. Recorded as a `[node]` entry: ssh destination,
   network (empty for a node that moves around), whether it accepts requests, OS.
@@ -50,7 +57,7 @@ wol list              devices that can be woken (this node is marked)
 wol status [<name>]   up / down / no check, without sending a magic packet
 wol nodes             nodes and what this run's sync did with each
 wol edit              edit networks, devices and nodes as a table
-wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port
+wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port, forwarding
 wol add device        add a device: asks for its name, MAC, router and what to check to see that it is up
 wol remove router|node|device <name>
 wol shutdown <name>   turn off a machine that is both a node and a device (a Windows or macOS node)
@@ -102,7 +109,7 @@ version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be g
 
 Every command except `setup`, `help` and `--version` first syncs the list with the nodes it can reach. A device is
 woken directly when this node is on the device's network (the gateway's MAC matches the recorded one), otherwise
-through a node on that network.
+through a node on that network (and, for a router whose method is `forward`, through its port forwarding as well).
 
 A node that is off costs every command its connection timeout before the sync is over. On a terminal, `list`,
 `nodes` and `status` therefore show at once what the saved list says (what is not known yet as `...`), with a line
@@ -119,6 +126,42 @@ before they act on a list that may be out of date.
 device, `list` and `status` give it a row of its own after the devices, in the same columns (`-` where a device
 has its MAC: it cannot be woken); `status <name>` shows the one device that was asked for, and for the name of a
 node that is not a device it says so and ends with exit status 2, as for a name the list does not have.
+
+## Wake through port forwarding
+
+A router's entry can say how its devices are woken from outside its network:
+
+- `relay` (the default, also when nothing is said): ask the nodes on that network over ssh, one after the other.
+- `forward`: send the magic packet to the router's public address and UDP port (`forward`), which the router passes
+  into the LAN, **and** ask the nodes as above. The two do not wait for each other: the forwarded packet goes first,
+  then the relay, whatever became of the packet. The command counts as sent when either went out (exit status 3
+  only when both failed), and then waits for the device's check as usual. Each way has its own lines:
+  `forward: sent pc (...) -> <address>:<port>` or what went wrong, and the usual `via <node>: ...` lines.
+
+Inside the router's own network only the broadcast is sent, never the public address (many routers do not pass
+a packet sent from inside to their own public address back in); only when the broadcast cannot be sent is it
+handled as from outside. A request that another node sends over ssh is
+never forwarded either: only the node the command was typed on sends to the public address. A device's
+`forward_port` replaces the port of the router's `forward` for that device; the address stays the router's. A
+name in `forward` (a dynamic DNS name, for instance) is looked up each time it is used; a lookup that has not
+answered within 3 seconds is given up, and the relay goes on.
+
+Set it with `wol add router` (it asks for the forwarded address after the port; an empty answer means none) or in
+`wol edit` (columns `wake` and `forward` of `[net]`, `forward_port` of `[dev]`; `-` is empty). On the router:
+forward a UDP port from outside to the LAN's broadcast address (one port for every device on that LAN; some
+routers refuse to forward to a broadcast address), or a port per device to the device's own address together
+with a static ARP entry for it on the router (otherwise it stops working once the router forgets the powered-off
+device, see above). wol cannot tell whether the packet arrived: it is UDP, so only the device's check shows it.
+This has been run against a UDP socket on the same machine, not through a real router.
+
+What opening that port means: anyone on the internet can send packets to it, so anyone who finds it can wake
+your devices (they only wake; nothing answers). The packet carries the device's MAC address unencrypted across
+the internet. A relay over ssh has neither.
+
+These fields came with list format 2 (wol 0.3.0). Format 2 nodes still read lists from format 1 nodes, but a
+format 1 node (wol 0.2.x) refuses what format 2 nodes send it ("update wol on the older node", shown in the
+`sync:` line), so update every node. Until then, a router or device entry changed on a 0.2.x node replaces the
+newer entry without its forwarding fields (they have to be entered again).
 
 ## Add a node
 
@@ -251,7 +294,19 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
 요청해요. Python 3.9 이상(표준 라이브러리만)과 OpenSSH 가 모든 노드에 있어야 하고, macOS 와 Windows 에서 쓰고 있어요.
 
 - **매직 패킷은 장비 IP 가 아니라 브로드캐스트 주소로 보냅니다.** 꺼진 NIC 는 ARP 에 답하지 않아서, 보내는 쪽이나
-  라우터의 ARP 항목이 만료되면 유니캐스트나 포트 포워딩 방식은 더 듣지 않아요.
+  라우터의 ARP 항목이 만료되면 유니캐스트나 장비 주소로 넘기는 포트포워딩은 더 듣지 않아요. LAN 브로드캐스트 주소로
+  넘기는 포트포워딩은 이 문제가 없어요(공유기가 허용할 때).
+- **라우터마다 밖에서 켜는 방식을 `relay`(기본값)와 `forward` 중에서 고를 수 있습니다.** `forward` 로 정한 라우터는
+  LAN 밖에서 켤 때 공유기의 공인 주소·UDP 포트로 매직 패킷을 보내고, 결과를 기다리지 않고 그 LAN 의 노드에게도
+  부탁해요. 둘 중 하나라도 보내지면 성공이고 둘 다 실패해야 종료 코드 3 이에요. LAN 안에서는 지금처럼 브로드캐스트만
+  하고(브로드캐스트를 보내지 못했을 때만 밖에서처럼 해요), 다른 노드가 SSH 로 보낸 요청은 공인 주소로 보내지 않아요.
+  `wol add router` 의 질문이나 `wol edit` 표(`wake`·`forward`·`forward_port` 열)로 정해요. 공유기에서는 UDP 포트를
+  LAN 브로드캐스트 주소로, 또는 장비마다 장비 주소로 넘기고 고정 ARP 를 넣어 주세요. 그 포트는 인터넷의 누구나 보낼 수
+  있어서 찾은 사람이면 장비를 켤 수 있고, 장비 MAC 이 담긴 패킷이 암호화 없이 인터넷을 지나요. 실제 공유기를 거쳐 보내
+  본 적은 없어요.
+- **목록 형식이 2 가 됐습니다(wol 0.3.0).** 형식 2 노드는 형식 1 노드의 목록을 읽지만, 형식 1 노드(wol 0.2.x)는 형식 2
+  목록을 "update wol on the older node" 로 거절해요(`sync:` 줄에 나와요). 모든 노드를 함께 올려 주세요. 다 올리기 전에
+  0.2.x 노드에서 라우터나 장비 항목을 고치면, 포트포워딩 값이 없는 그 항목이 더 새 항목으로 합쳐져서 값을 다시 넣어야 해요.
 - **같은 네트워크인지는 게이트웨이의 MAC 으로 판정합니다.** 게이트웨이 IP 의 ARP 항목이 기록해 둔 MAC 과 같을 때만
   안쪽으로 보기 때문에, 주소 대역만 같은 다른 장소(카페, 호텔)에서는 브로드캐스트하지 않아요. 라우터를 바꾸면 기록한
   MAC 도 고쳐 주세요.
@@ -289,4 +344,4 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   wol 줄을 지워요.
 - **실제 장비에서 실행해 보지 않은 경로가 있습니다.** Linux 노드, 새 노드를 처음부터 설정하는 과정, macOS 의
   `authorized_keys` 변경, 실제 Mac 의 종료·재시작(`sudo` 를 대신하는 시험용 프로그램으로만 실행), 로그인한 사람이
-  있는 Windows 의 종료가 여기에 들어요. 어디까지 확인했는지는 영어 본문의 해당 절에 적혀 있어요.
+  있는 Windows 의 종료, 실제 공유기를 거친 포트포워딩 전송이 여기에 들어요. 어디까지 확인했는지는 영어 본문의 해당 절에 적혀 있어요.

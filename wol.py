@@ -3654,7 +3654,7 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.2.3"
+VERSION = "0.3.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
@@ -3663,7 +3663,8 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol status [<name>]           up / down / no check; sends no magic packet
        wol nodes                     nodes and what this run's sync did with each
        wol edit                      edit networks, devices and nodes as a table
-       wol add router|node|device    add an entry by answering questions (node: also sets that machine up)
+       wol add router|node|device    add an entry by answering questions (node: also sets that machine up;
+                                     router: also how it is woken from outside, relay or its port forwarding)
        wol remove router|node|device <name>
        wol shutdown <name>           turn off a Windows or macOS node that is also a device (asks first;
                                      a Mac also asks for its password)
