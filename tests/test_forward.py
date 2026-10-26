@@ -61,6 +61,12 @@ class FieldsTest(unittest.TestCase):
             kept = self.roundtrip(inventory(entry("net", "home", dict(NET_FWD, forward=dest))))
             self.assertEqual(kept["entries"]["net/home"]["data"]["forward"], dest)
 
+    def test_a_destination_is_kept_in_one_spelling(self):
+        # (the same destination must not differ between nodes: merging compares the content too)
+        for given, kept in (("203.0.113.5:00009", "203.0.113.5:9"), ("wol.example.net:04009", "wol.example.net:4009")):
+            data = self.roundtrip(inventory(entry("net", "home", dict(NET_FWD, forward=given))))["entries"]["net/home"]["data"]
+            self.assertEqual(data["forward"], kept)
+
     def test_a_device_port_without_a_router_destination_is_kept_and_not_refused(self):
         kept = self.roundtrip(inventory(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_FWD)))
         self.assertEqual(kept["entries"]["dev/pc"]["data"]["forward_port"], 40010)
