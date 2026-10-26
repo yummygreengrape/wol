@@ -1451,11 +1451,66 @@ def relay_candidates(inv, net_name, me=None):
             if data["accept"] and data["net"] == net_name and name != me]
 
 
-def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=None, log=None):
+FORWARD_RESOLVE_TIMEOUT = 3.0   # seconds; no source for the value: short enough not to hold up the relay much,
+                                # long next to a normal lookup (tens of ms)
+
+
+def resolve_ipv4(host, timeout=FORWARD_RESOLVE_TIMEOUT, lookup=None):
+    """The IPv4 address of a forwarding destination. getaddrinfo has no time
+    limit of its own, so the lookup runs in a thread that is given up after
+    `timeout` seconds. Raises OSError."""
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ValueError:
+        pass
+    import threading
+    lookup = lookup or (lambda h: socket.getaddrinfo(h, None, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0])
+    result = {}
+
+    def run():
+        try:
+            result["ip"] = lookup(host)
+        except Exception as exc:  # reported as the reason the send did not happen
+            result["error"] = exc
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise OSError("no answer from the name lookup of %s within %gs" % (host, timeout))
+    if "error" in result:
+        raise OSError("cannot resolve %s: %s" % (host, result["error"]))
+    return check_ipv4(result["ip"], "address of %s" % host)
+
+
+def forward_target(dev, net):
+    """(host, port) the router forwards for this device: the device's own port if it has one."""
+    host, _, port = net["forward"].rpartition(":")
+    return host, dev.get("forward_port", int(port))
+
+
+def forward_message(name, dev, net, ip):
+    host, port = forward_target(dev, net)
+    return "sent %s (%s) -> %s:%d%s" % (name, dev["mac"], host, port, " (%s)" % ip if ip and ip != host else "")
+
+
+def send_forward(name, dev, net, send_fn=None, lookup=None, timeout=FORWARD_RESOLVE_TIMEOUT):
+    """Send the magic packet to the router's forwarded port from outside its
+    network. Returns a message; raises OSError. UDP: that it was sent says
+    nothing about whether it arrived."""
+    send_fn = send_fn or send_magic
+    host, port = forward_target(dev, net)
+    ip = resolve_ipv4(host, timeout, lookup)
+    send_fn(dev["mac"], ip, port)
+    return forward_message(name, dev, net, ip)
+
+
+def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=None, log=None, forward_fn=None):
     """Direct broadcast when inside the device's network, otherwise (or when
-    the direct send fails) ask the network's nodes in turn.
-    Returns (status, messages)."""
+    the direct send fails) ask the network's nodes in turn; a router whose
+    method is forward also gets the packet on its forwarded port, before and
+    whatever the relay does. Returns (status, messages)."""
     transport = transport or ssh_transport
+    forward_fn = forward_fn or send_forward
     log = log if log is not None else []
     devs = live(inv, "dev")
     if name not in devs:
@@ -1470,10 +1525,18 @@ def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=
             log.append("wol: %s" % exc)
             return exc.status, log
         log.append("direct: %s" % exc)
+    forwarded = False
+    net = live(inv, "net")[net_name]                  # (wake_here has refused a device whose network is not there)
+    if wake_method(net) == "forward":
+        try:
+            log.append("forward: %s" % forward_fn(name, devs[name], net))
+            forwarded = True
+        except OSError as exc:
+            log.append("forward: %s" % exc)
     candidates = relay_candidates(inv, net_name, me)
     if not candidates:
         log.append("wol: no node in network %s accepts requests" % net_name)
-        return EXIT_FAIL, log
+        return (EXIT_OK if forwarded else EXIT_FAIL), log
     for node, data in candidates:
         status, first, _, err = transport(data["ssh"], format_request("wake", name))
         first, err = _clean(first), _clean(err.splitlines()[-1]) if err else ""
@@ -1486,6 +1549,8 @@ def wake_device(name, inv, me=None, in_network_fn=None, send_fn=None, transport=
             log.append("via %s: refused: %s" % (node, first[4:]))
         else:
             log.append("via %s: unreachable (ssh exit %s)%s" % (node, status, (": " + err) if err else ""))
+    if forwarded:                                     # sent one way: whether it arrived only the check can tell
+        return EXIT_OK, log
     log.append("wol: could not wake %s" % name)
     return EXIT_FAIL, log
 

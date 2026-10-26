@@ -221,5 +221,248 @@ class RefusedTest(unittest.TestCase):
                 self.assertEqual(fh.read(), before)
 
 
+
+# ---- waking (DEV-2) ---------------------------------------------------------
+
+NODE_WIN_HOME = {"ssh": "User@192.0.2.10", "net": "home", "accept": True, "os": "windows"}
+NODE_LAPTOP_AWAY = {"ssh": "user@203.0.113.7", "net": "", "accept": True, "os": "macos"}
+MAC = "00:00:5e:00:53:10"
+RELAY_OK = (0, "OK sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9", b"", "")
+SSH_DOWN = (255, "", b"", "ssh: connect timed out")
+
+
+def wake_inv(net, dev=DEV_PC, relays=True):
+    nodes = [entry("node", "laptop", NODE_LAPTOP_AWAY)]
+    if relays:
+        nodes += [entry("node", "mini", NODE_MINI), entry("node", "win", NODE_WIN_HOME)]
+    return wol.validate_inventory(inventory(entry("net", "home", net), entry("dev", "pc", dev), *nodes), NOW)
+
+
+def inside(net):
+    return True, "inside"
+
+
+def outside(net):
+    return False, "gateway has a different MAC"
+
+
+class Calls:
+    """Stands in for the ssh transport, the broadcast and the forwarded send, and keeps the order they were used in."""
+
+    def __init__(self, relay=(), forward_error=None, send_error=None):
+        self.order, self.relay, self.forward_error, self.send_error = [], list(relay), forward_error, send_error
+
+    def transport(self, dest, request, stdin_bytes=b""):
+        self.order.append(("relay", dest))
+        return self.relay.pop(0) if self.relay else SSH_DOWN
+
+    def send(self, mac, broadcast, port):
+        self.order.append(("direct", broadcast, port))
+        if self.send_error:
+            raise self.send_error
+
+    def forward(self, name, dev, net):
+        self.order.append(("forward", name))
+        if self.forward_error:
+            raise self.forward_error
+        return wol.forward_message(name, dev, net, None)
+
+    def wake(self, inv, in_network_fn):
+        return wol.wake_device("pc", inv, "laptop", in_network_fn, self.send, self.transport, forward_fn=self.forward)
+
+
+class CurrentMethodTest(unittest.TestCase):
+    """QA-3: a router that does not say forward wakes as before, line for line. The expected lines and exit codes
+    were taken from the base commit afa87fb (evidence/base-logs-afa87fb.txt of the task)."""
+
+    CASES = {
+        "direct": (inside, [], True,
+                   (0, ["sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9"])),
+        "relay ok": (outside, [(255, "", b"", "ssh: connect to host timed out"), RELAY_OK], True,
+                     (0, ["direct: not inside home: gateway has a different MAC",
+                          "via mini: unreachable (ssh exit 255): ssh: connect to host timed out",
+                          "via win: sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9"])),
+        "relay all fail": (outside, [(0, "ERR not-in-network not inside home: no ARP entry", b"", ""), SSH_DOWN], True,
+                           (3, ["direct: not inside home: gateway has a different MAC",
+                                "via mini: refused: not-in-network not inside home: no ARP entry",
+                                "via win: unreachable (ssh exit 255): ssh: connect timed out",
+                                "wol: could not wake pc"])),
+        "no candidates": (outside, [], False,
+                          (3, ["direct: not inside home: gateway has a different MAC",
+                               "wol: no node in network home accepts requests"])),
+    }
+
+    def test_the_lines_and_the_exit_status_are_those_of_the_base_commit(self):
+        for net in (NET_HOME, dict(NET_HOME, forward="203.0.113.5:40009"),          # a destination, but not chosen
+                    dict(NET_HOME, wake="relay", forward="203.0.113.5:40009")):
+            for name, (where, relay, relays, wanted) in self.CASES.items():
+                with self.subTest(net=net, case=name):
+                    calls = Calls(relay)
+                    self.assertEqual(calls.wake(wake_inv(net, DEV_FWD, relays), where), wanted)
+                    self.assertNotIn("forward", [c[0] for c in calls.order])
+
+
+class ForwardMethodTest(unittest.TestCase):
+    """QA-4: a router that says forward: inside its network only the broadcast; outside (or when the broadcast
+    cannot be sent) the forwarded send and the relay both, neither waiting on nor skipping the other."""
+
+    FWD_LINE = "forward: sent pc (00:00:5e:00:53:10) -> 203.0.113.5:40009"
+    DIRECT_NO = "direct: not inside home: gateway has a different MAC"
+
+    def test_inside_its_network_only_the_broadcast(self):
+        calls = Calls()
+        self.assertEqual(calls.wake(wake_inv(NET_FWD), inside), (0, ["sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9"]))
+        self.assertEqual(calls.order, [("direct", "192.0.2.255", 9)])
+
+    def test_outside_both_are_sent(self):
+        calls = Calls([RELAY_OK])
+        self.assertEqual(calls.wake(wake_inv(NET_FWD), outside),
+                         (0, [self.DIRECT_NO, self.FWD_LINE, "via mini: sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9"]))
+        self.assertEqual(calls.order, [("forward", "pc"), ("relay", "user@192.0.2.3")])
+
+    def test_a_broadcast_that_cannot_be_sent_counts_as_outside(self):
+        calls = Calls([RELAY_OK], send_error=OSError(65, "No route to host"))
+        status, log = calls.wake(wake_inv(NET_FWD), inside)
+        self.assertEqual(status, 0)
+        self.assertEqual([c[0] for c in calls.order], ["direct", "forward", "relay"])
+        self.assertEqual(log[1:], [self.FWD_LINE, "via mini: sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9"])
+
+    def test_a_forwarded_send_that_fails_does_not_stop_the_relay(self):
+        calls = Calls([RELAY_OK], forward_error=OSError("cannot resolve wol.example.net: no such name"))
+        self.assertEqual(calls.wake(wake_inv(NET_FWD), outside),
+                         (0, [self.DIRECT_NO, "forward: cannot resolve wol.example.net: no such name",
+                              "via mini: sent pc (00:00:5e:00:53:10) -> 192.0.2.255:9"]))
+
+    def test_a_relay_that_fails_does_not_undo_the_forwarded_send(self):
+        calls = Calls([SSH_DOWN, SSH_DOWN])
+        self.assertEqual(calls.wake(wake_inv(NET_FWD), outside),
+                         (0, [self.DIRECT_NO, self.FWD_LINE,
+                              "via mini: unreachable (ssh exit 255): ssh: connect timed out",
+                              "via win: unreachable (ssh exit 255): ssh: connect timed out"]))
+
+    def test_both_failing_is_a_failure(self):
+        calls = Calls([SSH_DOWN, SSH_DOWN], forward_error=OSError("Network is unreachable"))
+        self.assertEqual(calls.wake(wake_inv(NET_FWD), outside),
+                         (3, [self.DIRECT_NO, "forward: Network is unreachable",
+                              "via mini: unreachable (ssh exit 255): ssh: connect timed out",
+                              "via win: unreachable (ssh exit 255): ssh: connect timed out",
+                              "wol: could not wake pc"]))
+
+    def test_without_a_node_to_ask_the_forwarded_send_alone(self):
+        calls = Calls()
+        self.assertEqual(calls.wake(wake_inv(NET_FWD, relays=False), outside),
+                         (0, [self.DIRECT_NO, self.FWD_LINE, "wol: no node in network home accepts requests"]))
+        calls = Calls(forward_error=OSError("Network is unreachable"))
+        self.assertEqual(calls.wake(wake_inv(NET_FWD, relays=False), outside),
+                         (3, [self.DIRECT_NO, "forward: Network is unreachable",
+                              "wol: no node in network home accepts requests"]))
+
+    def test_the_device_port_comes_first(self):
+        self.assertEqual(Calls([RELAY_OK]).wake(wake_inv(NET_FWD, DEV_FWD), outside)[1][1],
+                         "forward: sent pc (00:00:5e:00:53:10) -> 203.0.113.5:40010")
+
+    def test_a_request_from_another_node_never_goes_out_through_the_forwarding(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "inventory.json")
+        wol.save_inventory_file(path, wake_inv(NET_FWD, DEV_FWD))
+        sent = []
+        from unittest import mock
+        with mock.patch.object(wol, "send_forward", side_effect=AssertionError("serve sent through the forwarding")), \
+                mock.patch.object(wol, "resolve_ipv4", side_effect=AssertionError("serve looked a name up")):
+            for where, first in ((outside, b"ERR not-in-network"), (inside, b"OK sent pc")):
+                out = io.BytesIO()
+                wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 wake pc"}, io.BytesIO(b""), out, path, in_network_fn=where,
+                          send_fn=lambda mac, bc, port: sent.append((mac, bc, port)), now=NOW)
+                self.assertTrue(out.getvalue().startswith(first), out.getvalue())
+        self.assertEqual(sent, [(MAC, "192.0.2.255", 9)])                    # the broadcast, once, from inside
+
+
+class RealSendTest(unittest.TestCase):
+    """QA-5: what a UDP socket on this machine actually receives."""
+
+    def receiver(self):
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(5)
+        return sock, sock.getsockname()[1]
+
+    def test_the_magic_packet_arrives_at_the_router_port_or_the_device_port(self):
+        router, router_port = self.receiver()
+        device, device_port = self.receiver()
+        net = dict(NET_HOME, wake="forward", forward="127.0.0.1:%d" % router_port)
+        for dev, sock, port in ((DEV_PC, router, router_port), (dict(DEV_PC, forward_port=device_port), device, device_port)):
+            message = wol.send_forward("pc", dev, net)
+            self.assertEqual(message, "sent pc (%s) -> 127.0.0.1:%d" % (MAC, port))
+            for _ in range(wol.WOL_COUNT):
+                data, _ = sock.recvfrom(1024)
+                self.assertEqual(data, wol.magic_packet(MAC))
+
+    def test_a_name_is_looked_up_when_sending(self):
+        sock, port = self.receiver()
+        looked = []
+        net = dict(NET_HOME, wake="forward", forward="wol.example.net:%d" % port)
+        lookup = lambda host: looked.append(host) or "127.0.0.1"             # (no real name service is asked)
+        self.assertEqual(wol.send_forward("pc", DEV_PC, net, lookup=lookup),
+                         "sent pc (%s) -> wol.example.net:%d (127.0.0.1)" % (MAC, port))
+        self.assertEqual(looked, ["wol.example.net"])
+        self.assertEqual(sock.recvfrom(1024)[0], wol.magic_packet(MAC))
+
+    def test_localhost_through_the_system_lookup(self):
+        sock, port = self.receiver()                                         # (localhost comes from the hosts file)
+        net = dict(NET_HOME, wake="forward", forward="localhost:%d" % port)
+        self.assertEqual(wol.send_forward("pc", DEV_PC, net), "sent pc (%s) -> localhost:%d (127.0.0.1)" % (MAC, port))
+        self.assertEqual(sock.recvfrom(1024)[0], wol.magic_packet(MAC))
+
+
+class LookupFailureTest(unittest.TestCase):
+    """ADV-2: a name that cannot be looked up, a lookup that does not end, a send the OS refuses: one line, and the
+    relay still goes."""
+
+    def test_a_name_that_is_not_found(self):
+        import socket
+
+        def lookup(host):
+            raise socket.gaierror(8, "nodename nor servname provided, or not known")
+        net = dict(NET_HOME, wake="forward", forward="wol.example.net:9")
+        with self.assertRaises(OSError) as cm:
+            wol.send_forward("pc", DEV_PC, net, lookup=lookup)
+        self.assertEqual(str(cm.exception), "cannot resolve wol.example.net: [Errno 8] nodename nor servname provided, "
+                                            "or not known")
+
+    def test_a_lookup_that_does_not_end_is_given_up_and_the_relay_goes_on(self):
+        import threading
+        import time
+        release = threading.Event()
+        self.addCleanup(release.set)
+        net = dict(NET_HOME, wake="forward", forward="wol.example.net:9")
+
+        def stuck(host):
+            release.wait(30)
+            return "127.0.0.1"
+        calls = Calls([RELAY_OK])
+        forward = lambda name, dev, n: wol.send_forward(name, dev, n, lookup=stuck, timeout=0.2)
+        start = time.monotonic()
+        status, log = wol.wake_device("pc", wake_inv(net), "laptop", outside, calls.send, calls.transport, forward_fn=forward)
+        took = time.monotonic() - start
+        self.assertEqual(status, 0)
+        self.assertEqual(log[1], "forward: no answer from the name lookup of wol.example.net within 0.2s")
+        self.assertEqual(calls.order, [("relay", "user@192.0.2.3")])
+        self.assertLess(took, 5)
+        self.assertEqual(wol.FORWARD_RESOLVE_TIMEOUT, 3.0)
+
+    def test_a_send_the_system_refuses(self):
+        def refused(mac, ip, port):
+            raise PermissionError(1, "Operation not permitted")
+        net = dict(NET_HOME, wake="forward", forward="203.0.113.5:9")
+        calls = Calls([RELAY_OK])
+        forward = lambda name, dev, n: wol.send_forward(name, dev, n, send_fn=refused)
+        status, log = wol.wake_device("pc", wake_inv(net), "laptop", outside, calls.send, calls.transport, forward_fn=forward)
+        self.assertEqual((status, log[1]), (0, "forward: [Errno 1] Operation not permitted"))
+        self.assertEqual(calls.order, [("relay", "user@192.0.2.3")])
+
+
 if __name__ == "__main__":
     unittest.main()
