@@ -164,8 +164,9 @@ class RefusedTest(unittest.TestCase):
     def bad_inventories(self):
         for data in self.BAD_NET:
             yield inventory(entry("net", "home", data))
-        for dest in self.BAD_DEST:
-            yield inventory(entry("net", "home", dict(NET_FWD, forward=dest)))
+        for dest in self.BAD_DEST:                                         # whatever the method: a destination is checked
+            for router in (NET_FWD, NET_HOME, dict(NET_HOME, wake="relay")):
+                yield inventory(entry("net", "home", dict(router, forward=dest)))
         for port in self.BAD_PORT:
             yield inventory(entry("net", "home", NET_HOME), entry("dev", "pc", dict(DEV_PC, forward_port=port)))
         yield format_one(entry("net", "home", NET_FWD))                     # format 1 never had these fields
