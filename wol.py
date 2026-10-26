@@ -28,7 +28,7 @@ import time
 # Inventory model
 #
 # {
-#   "format": 1,
+#   "format": 2,
 #   "entries": {
 #     "<kind>/<name>": {"kind": ..., "name": ..., "ts": <ms>, "by": <node>,
 #                       "deleted": false, "data": {...}},
@@ -38,9 +38,17 @@ import time
 #
 # Merge rule (per entry): the larger (ts, by) wins; deletes are entries too
 # (tombstones), so a removed entry does not come back from an older copy.
+#
+# Format 2 added the way a router's devices are woken from outside its
+# network (net: "wake", "forward"; dev: "forward_port"). Format 1 lists, from
+# older nodes or older files, are still read (they cannot have those fields);
+# what is written is always format 2, which format 1 nodes refuse.
 # ---------------------------------------------------------------------------
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+READ_FORMATS = (1, 2)
+WAKE_METHODS = ("relay", "forward")     # relay: ask a node on the network; forward: also the router's forwarded port
+FORMAT_2_FIELDS = {"net": ("wake", "forward"), "dev": ("forward_port",)}
 MAX_INVENTORY_BYTES = 1024 * 1024
 MAX_FUTURE_MS = 24 * 60 * 60 * 1000
 KINDS = ("net", "dev", "node")
@@ -177,6 +185,23 @@ def check_check(value):
     return value
 
 
+def check_forward(value):
+    """Where the router forwards magic packets from outside: '<host>:<port>',
+    host an IPv4 address or a DNS name (never starting with '-')."""
+    _need(_is_str(value), "forward must be a string '<host>:<port>'")
+    host, sep, port = value.rpartition(":")
+    _need(sep == ":" and host != "" and re.fullmatch(r"[0-9]{1,5}", port) is not None,
+          "forward must be '<host>:<port>' (got %r)" % value)
+    check_host(host, "forward host")
+    check_port(int(port), "forward port")
+    return value
+
+
+def wake_method(net):
+    """How the devices of this router are woken from outside its network."""
+    return net.get("wake", "relay")
+
+
 def _exact_keys(data, required, optional=()):
     _need(isinstance(data, dict), "data must be an object")
     keys = set(data)
@@ -186,21 +211,33 @@ def _exact_keys(data, required, optional=()):
     _need(not unknown, "unknown field(s): %s" % ", ".join(sorted(unknown)))
 
 
-def normalize_data(kind, data):
-    """Validate the data of a live entry and return its canonical form."""
+def normalize_data(kind, data, fmt=FORMAT_VERSION):
+    """Validate the data of a live entry and return its canonical form.
+    fmt is the format of the list it came in (format 1 had no wake fields)."""
+    new = FORMAT_2_FIELDS.get(kind, ()) if fmt >= 2 else ()
     if kind == "net":
-        _exact_keys(data, ("gateway_ip", "gateway_mac", "broadcast"), ("port",))
+        _exact_keys(data, ("gateway_ip", "gateway_mac", "broadcast"), ("port",) + new)
         out = {"gateway_ip": check_ipv4(data["gateway_ip"], "gateway_ip"),
                "gateway_mac": normalize_mac(data["gateway_mac"]),
                "broadcast": check_ipv4(data["broadcast"], "broadcast")}
         if "port" in data:
             out["port"] = check_port(data["port"])
+        if "forward" in data:
+            out["forward"] = check_forward(data["forward"])
+        if "wake" in data:
+            _need(_is_str(data["wake"]) and data["wake"] in WAKE_METHODS,
+                  "wake must be one of %s (got %r)" % (", ".join(WAKE_METHODS), data["wake"]))
+            _need(data["wake"] != "forward" or "forward" in out, "wake forward needs forward '<host>:<port>'")
+            if data["wake"] != "relay":                            # relay is the default: not written
+                out["wake"] = data["wake"]
         return out
     if kind == "dev":
-        _exact_keys(data, ("mac", "net"), ("check",))
+        _exact_keys(data, ("mac", "net"), ("check",) + new)
         out = {"mac": normalize_mac(data["mac"]), "net": check_name(data["net"], "net")}
         if "check" in data and check_check(data["check"]) != "":   # empty check == no check
             out["check"] = data["check"]
+        if "forward_port" in data:
+            out["forward_port"] = check_port(data["forward_port"], "forward_port")
         return out
     if kind == "node":
         _exact_keys(data, ("ssh", "net", "accept", "os"))
@@ -214,7 +251,7 @@ def normalize_data(kind, data):
     raise InventoryError("unknown kind %r" % (kind,))
 
 
-def normalize_entry(key, entry, now, future_limit=True):
+def normalize_entry(key, entry, now, future_limit=True, fmt=FORMAT_VERSION):
     _need(isinstance(entry, dict), "entry %r must be an object" % (key,))
     _exact_keys(entry, ("kind", "name", "ts", "by", "deleted", "data"))
     kind = entry["kind"]
@@ -233,7 +270,7 @@ def normalize_entry(key, entry, now, future_limit=True):
         data = {}
     else:
         try:
-            data = normalize_data(kind, entry["data"])
+            data = normalize_data(kind, entry["data"], fmt)
         except InventoryError as exc:
             raise InventoryError("entry %r: %s" % (key, exc))
     return {"kind": kind, "name": name, "ts": ts, "by": by, "deleted": deleted, "data": data}
@@ -248,15 +285,15 @@ def validate_inventory(obj, now=None, future_limit=True):
     now = now_ms() if now is None else now
     _need(isinstance(obj, dict), "inventory must be a JSON object")
     fmt = obj.get("format")
-    if type(fmt) is not int or fmt != FORMAT_VERSION:
-        raise FormatVersionError(
-            "inventory format %r, this wol reads format %d; update wol on the older node" % (fmt, FORMAT_VERSION))
+    if type(fmt) is not int or fmt not in READ_FORMATS:
+        raise FormatVersionError("inventory format %r, this wol reads format %s; update wol on the older node"
+                                 % (fmt, " or ".join(str(f) for f in READ_FORMATS)))
     _exact_keys(obj, ("format", "entries"))
     entries = obj["entries"]
     _need(isinstance(entries, dict), "entries must be an object")
     out = {}
     for key in entries:
-        out[key] = normalize_entry(key, entries[key], now, future_limit)
+        out[key] = normalize_entry(key, entries[key], now, future_limit, fmt)
     return {"format": FORMAT_VERSION, "entries": out}
 
 
