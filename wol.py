@@ -192,7 +192,7 @@ def check_forward(value):
     host, sep, port = value.rpartition(":")
     _need(sep == ":" and host != "" and re.fullmatch(r"[0-9]{1,5}", port) is not None,
           "forward must be '<host>:<port>' (got %r)" % value)
-    return "%s:%d" % (check_host(host, "forward host"), check_port(int(port), "forward port"))   # one spelling
+    return "%s:%d" % (check_host(host, "forward host").lower(), check_port(int(port), "forward port"))   # one spelling
 
 
 def wake_method(net):

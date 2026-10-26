@@ -63,7 +63,8 @@ class FieldsTest(unittest.TestCase):
 
     def test_a_destination_is_kept_in_one_spelling(self):
         # (the same destination must not differ between nodes: merging compares the content too)
-        for given, kept in (("203.0.113.5:00009", "203.0.113.5:9"), ("wol.example.net:04009", "wol.example.net:4009")):
+        for given, kept in (("203.0.113.5:00009", "203.0.113.5:9"), ("wol.example.net:04009", "wol.example.net:4009"),
+                            ("WOL.Example.NET:9", "wol.example.net:9")):            # (DNS names are not case-sensitive)
             data = self.roundtrip(inventory(entry("net", "home", dict(NET_FWD, forward=given))))["entries"]["net/home"]["data"]
             self.assertEqual(data["forward"], kept)
 
