@@ -219,18 +219,18 @@ class _Base(unittest.TestCase):
 
 class AddRouterTest(_Base):
     def test_defaults_come_from_the_network_this_node_is_on(self):
-        status, out, err, prompts = self.run_cli(["add", "router"], ["office", "", "", "", ""])
+        status, out, err, prompts = self.run_cli(["add", "router"], ["office", "", "", "", "", ""])
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertEqual(wol.live(self.inv(), "net")["office"],
                          {"gateway_ip": "198.51.100.1", "gateway_mac": "00:00:5e:00:53:02", "broadcast": "198.51.100.255"})
-        self.assertEqual(len(prompts), 5)                                     # name, gateway, MAC, broadcast, port
+        self.assertEqual(len(prompts), 6)                                     # name, gateway, MAC, broadcast, port, forwarded
         for value in self.detected.values():
             self.assertTrue([p for p in prompts if "[%s]" % value in p], value)
         self.assertEqual(self.inv()["entries"]["net/office"]["by"], "laptop")
         self.assertIn("added router office", out)
 
     def test_typed_values_win_and_the_port_is_kept(self):
-        status, _, err, _ = self.run_cli(["add", "router"], ["lab", "203.0.113.1", "00-00-5E-00-53-07", "203.0.113.255", "7"])
+        status, _, err, _ = self.run_cli(["add", "router"], ["lab", "203.0.113.1", "00-00-5E-00-53-07", "203.0.113.255", "7", ""])
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertEqual(wol.live(self.inv(), "net")["lab"],
                          {"gateway_ip": "203.0.113.1", "gateway_mac": "00:00:5e:00:53:07", "broadcast": "203.0.113.255", "port": 7})
@@ -238,10 +238,10 @@ class AddRouterTest(_Base):
     def test_nothing_readable_means_no_defaults_and_empty_answers_are_asked_again(self):
         self.detected = {}
         status, out, err, prompts = self.run_cli(["add", "router"],
-                                                 ["lab", "", "203.0.113.1", "00:00:5e:00:53:07", "203.0.113.255", ""])
+                                                 ["lab", "", "203.0.113.1", "00:00:5e:00:53:07", "203.0.113.255", "", ""])
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertNotIn("[", "".join(prompts[:4]))                           # no default shown
-        self.assertEqual(len(prompts), 6)                                     # the empty gateway answer was asked again
+        self.assertEqual(len(prompts), 7)                                     # the empty gateway answer was asked again
         self.assertNotIn("port", wol.live(self.inv(), "net")["lab"])
 
     def test_badly_formed_answers_are_asked_again(self):
@@ -249,7 +249,8 @@ class AddRouterTest(_Base):
                    "203.0.113.999", "203.0.113.1",                            # gateway
                    "00:00:5e:00:53", "00:00:5e:00:53:07",                     # MAC
                    "nope", "203.0.113.255",                                   # broadcast
-                   "0", "70000", "x", "9"]                                    # port
+                   "0", "70000", "x", "9",                                    # port
+                   ""]                                                        # forwarded: none
         status, out, err, prompts = self.run_cli(["add", "router"], answers)
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertEqual(len(prompts), len(answers))
@@ -265,7 +266,7 @@ class AddRouterTest(_Base):
         self.assertEqual(self.file_bytes(), before)
 
     def test_a_name_taken_while_the_questions_were_asked_is_refused_at_save(self):
-        answers = ["office", "", "", "", ""]
+        answers = ["office", "", "", "", "", ""]
 
         def ask(prompt):
             if len(answers) == 1:              # before the last answer, a sync brings in an entry of that name
@@ -281,14 +282,14 @@ class AddRouterTest(_Base):
         self.assertEqual(wol.live(self.inv(), "net")["office"], NET_HOME)
 
     def test_a_command_word_is_asked_again(self):
-        status, out, err, prompts = self.run_cli(["add", "router"], ["list", "lab", "", "", "", ""])
+        status, out, err, prompts = self.run_cli(["add", "router"], ["list", "lab", "", "", "", "", ""])
         self.assertEqual(status, wol.EXIT_OK, err)
         self.assertIn("command word", out)
         self.assertIn("lab", wol.live(self.inv(), "net"))
 
     def test_sync_before_asking_and_once_after_saving(self):
-        self.run_cli(["add", "router"], ["office", "", "", "", ""])
-        self.assertEqual(self.events, ["sync"] + ["ask"] * 5 + ["sync"])
+        self.run_cli(["add", "router"], ["office", "", "", "", "", ""])
+        self.assertEqual(self.events, ["sync"] + ["ask"] * 6 + ["sync"])
 
     def test_end_of_input_cancels_and_changes_nothing(self):
         before = self.file_bytes()

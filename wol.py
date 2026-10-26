@@ -1675,8 +1675,8 @@ def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, no
 # ---------------------------------------------------------------------------
 
 TABLE_COLUMNS = {
-    "net": ("gateway_ip", "gateway_mac", "broadcast", "port"),
-    "dev": ("mac", "net", "check"),
+    "net": ("gateway_ip", "gateway_mac", "broadcast", "port", "wake", "forward"),
+    "dev": ("mac", "net", "check", "forward_port"),
     "node": ("ssh", "net", "accept", "os"),
 }
 TABLE_HEADER = """# wol inventory. One entry per line, columns separated by spaces, "-" = empty.
@@ -1728,11 +1728,11 @@ def parse_table(text):
             if col == "accept":
                 _need(val in ("yes", "no"), "line %d: accept must be yes or no" % no)
                 data[col] = val == "yes"
-            elif col == "port":
+            elif col in ("port", "forward_port"):
                 if val != "-":
-                    _need(re.fullmatch(r"[0-9]{1,5}", val) is not None, "line %d: port must be a number" % no)
+                    _need(re.fullmatch(r"[0-9]{1,5}", val) is not None, "line %d: %s must be a number" % (no, col))
                     data[col] = int(val)
-            elif col == "check":
+            elif col in ("check", "wake", "forward"):
                 if val != "-":
                     data[col] = val
             elif col == "net" and kind == "node":
@@ -2875,6 +2875,11 @@ def _ask_yes(ask, question):
         return False
 
 
+def _check_wake_text(text):
+    _need(text in WAKE_METHODS, "answer %s" % " or ".join(WAKE_METHODS))
+    return text
+
+
 def _check_port_text(text):
     _need(re.fullmatch(r"[0-9]{1,5}", text) is not None, "port must be a number 1-65535 (got %r)" % text)
     return check_port(int(text))
@@ -2913,6 +2918,12 @@ def add_router(path, by, ask, out, detect=None, now=None):
     port = _ask_value(ask, out, "magic packet port", _check_port_text, "", "(empty = %d)" % WOL_PORT)
     if port != "":
         data["port"] = port
+    forward = _ask_value(ask, out, "forwarded from outside (<public address or name>:<port>)", check_forward, "",
+                         "(empty = none: from outside, ask a node on the network)")
+    if forward != "":
+        data["forward"] = forward
+        data["wake"] = _ask_value(ask, out, "from outside: forward (also send to the forwarded port) or relay (only ask "
+                                            "a node)", _check_wake_text, "forward")
     _save_new_entry(path, "net", name, data, by, now)
     out.write("added router %s\n" % name)
     return name

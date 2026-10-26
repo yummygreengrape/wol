@@ -11,6 +11,7 @@ format 2; format 1 lists (older nodes, older files) are still read.
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -462,6 +463,92 @@ class LookupFailureTest(unittest.TestCase):
         status, log = wol.wake_device("pc", wake_inv(net), "laptop", outside, calls.send, calls.transport, forward_fn=forward)
         self.assertEqual((status, log[1]), (0, "forward: [Errno 1] Operation not permitted"))
         self.assertEqual(calls.order, [("relay", "user@192.0.2.3")])
+
+
+
+# ---- asking and editing (DEV-3) ----------------------------------------------
+
+from test_add import _Base as _AddBase  # noqa: E402
+
+
+class AddRouterForwardTest(_AddBase):
+    """QA-6: `wol add router` asks for the forwarded destination and, when there is one, the method."""
+
+    BASE = ["lab", "203.0.113.1", "00:00:5e:00:53:07", "203.0.113.255", ""]     # name, gateway, MAC, broadcast, port
+
+    def added(self):
+        return wol.live(self.inv(), "net")["lab"]
+
+    def test_no_destination_is_the_current_method_and_no_method_question(self):
+        status, _, err, prompts = self.run_cli(["add", "router"], self.BASE + [""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual(len(prompts), 6)
+        self.assertNotIn("forward", self.added())
+        self.assertNotIn("wake", self.added())
+        self.assertIn("forward", prompts[5])
+
+    def test_a_destination_and_an_empty_method_answer_is_forward(self):
+        status, _, err, prompts = self.run_cli(["add", "router"], self.BASE + ["203.0.113.5:40009", ""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual((self.added()["forward"], self.added()["wake"]), ("203.0.113.5:40009", "forward"))
+        self.assertIn("[forward]", prompts[6])
+
+    def test_a_destination_kept_with_the_current_method(self):
+        status, _, err, _ = self.run_cli(["add", "router"], self.BASE + ["wol.example.net:40009", "relay"])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual(self.added()["forward"], "wol.example.net:40009")
+        self.assertNotIn("wake", self.added())
+
+    def test_badly_formed_answers_are_asked_again(self):
+        answers = self.BASE + ["203.0.113.5", "-x:9", "203.0.113.5:0", "203.0.113.5:9", "both", "Forward", "forward"]
+        status, out, err, prompts = self.run_cli(["add", "router"], answers)
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual((len(prompts), self.leftover), (len(answers), []))
+        self.assertEqual((self.added()["forward"], self.added()["wake"]), ("203.0.113.5:9", "forward"))
+
+
+class EditTableForwardTest(unittest.TestCase):
+    """QA-6: the table shows and takes the router's method and destination and the device's forwarded port."""
+
+    def inv(self):
+        return wol.validate_inventory(inventory(entry("net", "home", NET_FWD), entry("net", "office", dict(NET_HOME, gateway_ip="198.51.100.1")),
+                                                entry("dev", "pc", DEV_FWD), entry("dev", "nas", dict(DEV_PC, mac="00:00:5e:00:53:11")),
+                                                entry("node", "mini", NODE_MINI)), NOW)
+
+    def test_the_columns_are_there_and_an_unchanged_table_changes_nothing(self):
+        inv = self.inv()
+        text = wol.render_table(inv)
+        lines = text.splitlines()
+        net_head = lines[lines.index("[net]") + 1].split()
+        dev_head = lines[lines.index("[dev]") + 1].split()
+        self.assertEqual(net_head[-2:], ["wake", "forward"])
+        self.assertEqual(dev_head[-1], "forward_port")
+        self.assertRegex(text, r"\nhome +192\.0\.2\.1 +\S+ +192\.0\.2\.255 +- +forward +203\.0\.113\.5:40009\n")
+        self.assertRegex(text, r"\npc +00:00:5e:00:53:10 +home +tcp:192\.0\.2\.10:22 +40010\n")
+        self.assertEqual(wol.table_changes(inv, wol.parse_table(text)), [])   # (nothing is lost by opening and saving)
+
+    def test_changed_cells_are_taken(self):
+        inv = self.inv()
+        text = wol.render_table(inv)
+        text = text.replace("forward  203.0.113.5:40009", "-        203.0.113.5:40009")       # back to the current method
+        text = re.sub(r"\n(office +198\.51\.100\.1 +\S+ +\S+ +-) +- +-\n", r"\n\1  forward  wol.example.net:9\n", text)
+        text = re.sub(r"\n(nas +00:00:5e:00:53:11 +home +\S+) +-\n", r"\n\1  40011\n", text)
+        edited = wol.parse_table(text)
+        self.assertEqual(edited[("net", "home")], dict(NET_HOME, forward="203.0.113.5:40009"))
+        self.assertEqual(edited[("net", "office")], dict(NET_HOME, gateway_ip="198.51.100.1", wake="forward",
+                                                         forward="wol.example.net:9"))
+        self.assertEqual(edited[("dev", "nas")]["forward_port"], 40011)
+
+    def test_bad_cells_name_the_line(self):
+        inv = self.inv()
+        for old, new, says in (("40010", "x", "forward_port must be a number"), ("40010", "0", "forward_port"),
+                               ("203.0.113.5:40009", "203.0.113.5", "forward"), ("  forward  ", "  both  ", "wake"),
+                               ("  forward  203.0.113.5:40009", "  forward  -", "wake forward needs")):
+            text = wol.render_table(inv).replace(old, new, 1)
+            with self.assertRaises(wol.InventoryError) as cm:
+                wol.parse_table(text)
+            self.assertIn("line ", str(cm.exception))
+            self.assertIn(says, str(cm.exception), (old, new))
 
 
 if __name__ == "__main__":

@@ -62,7 +62,7 @@ class EditTest(unittest.TestCase):
 
     def test_added_line(self):
         inv = wol.load_inventory_file(self.path, NOW)
-        text = wol.render_table(inv).replace("[node]", "tv  00:00:5e:00:53:30  home  -\n\n[node]")
+        text = wol.render_table(inv).replace("[node]", "tv  00:00:5e:00:53:30  home  -  -\n\n[node]")
         wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
         self.assertEqual(wol.live(wol.load_inventory_file(self.path, NOW), "dev")["tv"],
                          {"mac": "00:00:5e:00:53:30", "net": "home"})
@@ -72,7 +72,7 @@ class EditTest(unittest.TestCase):
         with open(self.path, "rb") as fh:
             before = fh.read()
         for word in wol.ACTIONS:
-            text = wol.render_table(inv).replace("[node]", "%s  00:00:5e:00:53:30  home  -\n\n[node]" % word)
+            text = wol.render_table(inv).replace("[node]", "%s  00:00:5e:00:53:30  home  -  -\n\n[node]" % word)
             with self.assertRaises(wol.InventoryError) as caught:
                 wol.save_edit(self.path, inv, text, by="laptop", now=NOW)
             self.assertIn("wol wake", str(caught.exception))
@@ -219,7 +219,7 @@ class EditReviewFindingsTest(unittest.TestCase):
 
         def editor(argv):
             with open(argv[-1], "a", encoding="utf-8") as fh:
-                fh.write("[dev]\ntv  00:00:5e:00:53:30  home  -\n")
+                fh.write("[dev]\ntv  00:00:5e:00:53:30  home  -  -\n")
             return 0
         with wol.inventory_lock(self.path):
             old = wol.EDIT_LOCK_WAIT

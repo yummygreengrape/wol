@@ -56,7 +56,8 @@ class HostileAnswersTest(unittest.TestCase):
 
     def test_router_answers(self):
         answers = BAD_NAMES + ["lab"] + BAD_IPS + ["203.0.113.1"] + BAD_MACS + ["00:00:5e:00:53:07"] \
-            + BAD_IPS + ["203.0.113.255"] + ["0", "65536", "-9", "9;id", "\x1b[31m"] + [""]
+            + BAD_IPS + ["203.0.113.255"] + ["0", "65536", "-9", "9;id", "\x1b[31m"] + [""] \
+            + ["-oProxyCommand=x:9", "\x1b[31m:9", "203.0.113.5:9;id", "203.0.113.5:9\x07", "a b:9"] + [""]
         status, text, left = self.run_cli(["add", "router"], answers)
         self.assertEqual((status, left), (wol.EXIT_OK, []), text)
         self.assertEqual(wol.live(self.inv(), "net")["lab"],
@@ -76,7 +77,7 @@ class HostileAnswersTest(unittest.TestCase):
         self.assertEqual(self.ran, [])
 
     def test_every_stored_inventory_still_passes_the_format_check(self):
-        self.run_cli(["add", "router"], ["lab", "203.0.113.1", "00:00:5e:00:53:07", "203.0.113.255", ""])
+        self.run_cli(["add", "router"], ["lab", "203.0.113.1", "00:00:5e:00:53:07", "203.0.113.255", "", ""])
         self.run_cli(["add", "device"], ["nas", "00:00:5e:00:53:20", "lab", "", ""])
         with open(wol.inventory_path(), "rb") as fh:
             wol.parse_inventory(fh.read(), NOW)                               # raises if anything odd got in
