@@ -4889,8 +4889,9 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
         out.flush()
         status, first, _, errtext = transport(node["ssh"], format_request("boot", name))
         if status == SSH_NOT_SENT or (status == 255 and not first and any(
-                line.startswith(("ssh: connect to host ", "Host key verification failed."))
-                or ": Permission denied (" in line for line in errtext.splitlines())):
+                line.lower().startswith(("ssh: connect to host ", "ssh: could not resolve hostname ",
+                                         "host key verification failed.", "kex_exchange_identification:"))
+                or ": permission denied (" in line.lower() for line in errtext.splitlines())):
             why = _clean(errtext) if status == SSH_NOT_SENT else _why_not(other, status, first, errtext)
             err.write("wol: restart request was not sent to %s (%s)\n" % (other, why))
             return EXIT_FAIL

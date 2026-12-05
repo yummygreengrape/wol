@@ -1125,6 +1125,18 @@ class WakeIntoRefusedTest(_Wake):
         self.assertNotIn("may be restarting", err)
         self.assertNotIn("Waiting", out)
 
+    def test_connection_errors_before_the_request_fail_without_waiting(self):
+        for error in ("ssh: Could not resolve hostname node.example: Name or service not known",
+                      "ssh: connect to host node.example port 22: Connection refused",
+                      "Host key verification failed.", "node.example: Permission denied (publickey).",
+                      "kex_exchange_identification: Connection closed by remote host"):
+            with self.subTest(error=error):
+                machine = FakeMachine(running="linux", answer=(255, "", b"", error))
+                status, out, err = self.run_cli(machine, "win")
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertIn("restart request was not sent", err)
+                self.assertNotIn("Waiting", out)
+
 
 class WakeAsBeforeTest(_Wake):
     """AC-3 and the assumptions: what is not one OS of a machine with others is woken as before."""
