@@ -987,7 +987,8 @@ def switch_meaning(which, os_name):
 
 def boot_setup_note(os_name):
     """What else the OS needs for it (the Linux sudo lines, the Windows administrator)."""
-    return {"windows": " The account has to be an administrator (bcdedit)."}.get(os_name, "")
+    return {"windows": " The account has to be an administrator (bcdedit).",
+            "linux": " The account needs sudo lines for it (below)."}.get(os_name, "")
 
 
 def switch_path(which):
@@ -1399,8 +1400,125 @@ def boot_here(name, load_inv, me=None, os_name=None, switch=None):
     return (switch or boot_switch_for(os_name))(target["boot"])
 
 
-def linux_boot_next(boot):
-    raise RequestError("unsupported", "restarting a linux node into another OS is not in this version of wol", EXIT_FAIL)
+# Linux: the firmware's list is read without root (efibootmgr), and only three fixed commands are run, through
+# `sudo -n` (never a password): set the next start to the number found, clear it again, restart. The sudoers lines
+# that allow them name that number as it is, with no wildcard (a wildcard in a sudoers argument also matches spaces
+# and so other options). Without those lines `sudo -n` fails at the first one and nothing has changed.
+EFIBOOTMGR = "/usr/bin/efibootmgr"
+LINUX_SUDO = "/usr/bin/sudo"
+SYSTEMCTL = "/usr/bin/systemctl"
+SUDOERS_FILE = "/etc/sudoers.d/wol-boot"
+_EFI_LINE_RE = re.compile(r"Boot([0-9A-Fa-f]{4})([* ]) (.*)")
+
+
+def parse_efibootmgr(text):
+    """[(number, active, name)] from the Boot#### lines of efibootmgr's list
+    ("Boot0000* Name<TAB>device path"); BootCurrent, BootOrder and the like
+    are not entries and are left out."""
+    entries = []
+    for line in text.splitlines():
+        m = _EFI_LINE_RE.fullmatch(line)
+        if m:
+            entries.append((m.group(1), m.group(2) == "*", m.group(3).split("\t", 1)[0]))
+    return entries
+
+
+def linux_boot_argvs(number):
+    """(set the next start, clear it, restart): the commands run through sudo -n."""
+    return [EFIBOOTMGR, "-q", "-n", number], [EFIBOOTMGR, "-q", "-N"], [SYSTEMCTL, "reboot"]
+
+
+def linux_sudoers_lines(numbers, user):
+    """The sudoers lines that allow exactly those commands, for those boot entry numbers."""
+    argvs = [linux_boot_argvs(n)[0] for n in numbers] + list(linux_boot_argvs("")[1:])
+    return ["%s ALL=(root) NOPASSWD: %s" % (user, " ".join(argv)) for argv in argvs]
+
+
+def account_user():
+    """The name of the account this process runs as, as the system records it."""
+    import pwd
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return "USER"
+
+
+def linux_boot_number(boot, query=None):
+    """The number of the one active firmware boot entry named exactly boot."""
+    status, out, _ = (query or run_query)([EFIBOOTMGR], dict(POSIX_PROGRAM_ENV))
+    if status != 0:
+        raise RequestError("query-failed", "efibootmgr exited %d (is this machine started by UEFI?)" % status, EXIT_FAIL)
+    found = [(number, active) for number, active, name in parse_efibootmgr(out.decode("utf-8", "replace"))
+             if name == boot]
+    if not found:
+        raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (efibootmgr)" % boot, EXIT_FAIL)
+    if len(found) > 1:
+        raise RequestError("no-boot-entry", "the firmware has %d boot entries named %s (Boot%s): wol cannot tell which "
+                           "one is meant" % (len(found), boot, ", Boot".join(n for n, _ in found)), EXIT_FAIL)
+    number, active = found[0]
+    if not active:
+        raise RequestError("no-boot-entry", "the firmware boot entry %s (Boot%s) is not active" % (boot, number),
+                           EXIT_FAIL)
+    return number
+
+
+def linux_boot_next(boot, query=None, power=None, user=None):
+    """Set the next start (that start only) to the firmware entry named boot
+    and restart. Nothing reads standard input; sudo is never given a password."""
+    query = query or run_query
+    env = dict(POSIX_PROGRAM_ENV)
+    number = linux_boot_number(boot, query)
+    set_next, clear_next, restart = linux_boot_argvs(number)
+    status = query([LINUX_SUDO, "-n"] + set_next, env)[0]
+    if status != 0:                               # no sudoers line for it (or a new number): nothing has changed
+        raise RequestError("boot-not-allowed", "sudo -n %s exited %d: this account may not run it without a password. "
+                           "Nothing was changed. Add these lines on that node with sudo visudo -f %s: %s"
+                           % (" ".join(set_next), status, SUDOERS_FILE,
+                              " | ".join(linux_sudoers_lines([number], user or account_user()))), EXIT_FAIL)
+    status = (power or run_power)([LINUX_SUDO, "-n"] + restart, env)
+    if status == 0:
+        return "next start: %s (Boot%s); restarting" % (boot, number)
+    if status is None:                            # it may be restarting: the next start is left as it is
+        raise RequestError("power-unknown", "systemctl reboot had not ended after %.0fs; whether the restart is going "
+                           "to happen is not known (the next start is set to %s)" % (POWER_RUN_TIMEOUT, boot), EXIT_FAIL)
+    try:
+        cleared = query([LINUX_SUDO, "-n"] + clear_next, env)[0] == 0
+    except RequestError:
+        cleared = False
+    raise RequestError("power-failed", "sudo -n systemctl reboot exited %d; %s" % (
+        status, "the next start was set back" if cleared else
+        "the next start is still set to %s (efibootmgr -q -N did not clear it): the next time this machine starts, it "
+        "starts that OS once" % boot), EXIT_FAIL)
+
+
+def linux_boot_setup_text(me=None, load_inv=None, query=None, user=None):
+    """What `wol setup boot on` adds on Linux: the sudoers lines this
+    machine needs, with the boot entry numbers of its other OSes."""
+    user = user or account_user()
+    template = "\n".join("  " + line for line in linux_sudoers_lines(["NNNN"], user))
+    head = "This account also needs sudo to run three fixed commands without a password. Add with sudo visudo -f %s" \
+           % SUDOERS_FILE
+    me = self_name() if me is None else me
+    try:
+        devs = live((load_inv or (lambda: load_inventory_file(inventory_path())))(), "dev") if me else {}
+    except (InventoryError, LocalConfigError, OSError):
+        devs = {}
+    own = devs.get(me)
+    others = sorted(n for n, d in devs.items()
+                    if own and n != me and "boot" in d and (d["mac"], d["net"]) == (own["mac"], own["net"]))
+    numbers, notes = [], []
+    for name in others:
+        try:
+            numbers.append(linux_boot_number(devs[name]["boot"], query))
+        except RequestError as exc:
+            notes.append("%s: %s" % (name, exc))
+    if not numbers:
+        why = notes or ["no other OS of this machine (a device with the MAC and router of %s and a boot entry) is in "
+                        "the list here" % (me or "this node") if me else "this node has no name yet"]
+        return "%s, with NNNN the number of the other OS's boot entry (efibootmgr, BootNNNN):\n%s\n(%s)\n" % (
+            head, template, "; ".join(why))
+    return "%s:\n%s\n%s" % (head, "\n".join("  " + line for line in linux_sudoers_lines(numbers, user)),
+                             "".join("(%s)\n" % n for n in notes))
 
 
 def windows_boot_next(boot):
@@ -4111,7 +4229,7 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                                        "requests are refused" % (why, noun))
             if argv[1] == "on":
                 if state == "in the way":         # not overwritten, not called "on"
-                    raise LocalConfigError("%s requests stay off: %s" % (noun, why))
+                    raise LocalConfigError("%s stay off: %s" % (what, why))
                 if state == "off":
                     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
                     with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as fh:
@@ -4119,6 +4237,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                 stdout.write("%s: %s (%s)\n%s Turn it off again with: wol setup %s off\n"
                              % (what, "already on" if state == "on" else "on", where, switch_meaning(which, this_os()),
                                 which))
+                if which == "boot" and this_os() == "linux":
+                    stdout.write(linux_boot_setup_text())
                 return EXIT_OK
             if state == "on":
                 os.unlink(path)

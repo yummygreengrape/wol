@@ -459,6 +459,197 @@ class SetupBootTest(_Switches):
             self.assertEqual(status, wol.EXIT_USAGE, words)
             self.assertIn("usage: wol setup boot [on|off]", err)
 
+    def test_something_in_the_way(self):
+        os.makedirs(wol.switch_path("boot"))
+        status, _, err = self.setup("on")
+        self.assertNotEqual(status, wol.EXIT_OK)
+        self.assertIn("requests to restart into another OS stay off", err)
+        self.assertFalse(wol.boot_enabled()[0])
+
+
+
+EFI_LIST = ("BootCurrent: 0002\n"
+            "Timeout: 1 seconds\n"
+            "BootOrder: 0002,0000,0001\n"
+            "Boot0000* Windows Boot Manager\tHD(1,GPT,00000000-0000-0000-0000-000000000000,0x800,0x82000)/\\EFI\\x.efi\n"
+            "Boot0001* UEFI: USB stick\tPciRoot(0x0)/Pci(0x14,0x0)\n"
+            "Boot0002* Fedora\tHD(1,GPT,00000000-0000-0000-0000-000000000000,0x800,0x82000)/\\EFI\\y.efi\n")
+
+
+class FakeLinux:
+    """Stands in for run_query (efibootmgr, sudo -n ...) and run_power (sudo -n systemctl reboot)."""
+
+    def __init__(self, listing=EFI_LIST, list_status=0, set_status=0, clear_status=0, reboot_status=0):
+        self.listing, self.list_status = listing, list_status
+        self.set_status, self.clear_status, self.reboot_status = set_status, clear_status, reboot_status
+        self.ran = []
+
+    def query(self, argv, env):
+        self.ran.append(list(argv))
+        assert env == wol.POSIX_PROGRAM_ENV, env
+        if argv == ["/usr/bin/efibootmgr"]:
+            return self.list_status, self.listing.encode(), b""
+        assert argv[:2] == ["/usr/bin/sudo", "-n"], argv
+        if argv[2:5] == ["/usr/bin/efibootmgr", "-q", "-n"]:
+            return self.set_status, b"", b""
+        if argv[2:] == ["/usr/bin/efibootmgr", "-q", "-N"]:
+            if isinstance(self.clear_status, Exception):
+                raise self.clear_status
+            return self.clear_status, b"", b""
+        raise AssertionError("ran %r" % argv)
+
+    def power(self, argv, env):
+        self.ran.append(list(argv))
+        assert argv == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reboot"], argv
+        return self.reboot_status
+
+    def boot(self, name="Windows Boot Manager"):
+        return wol.linux_boot_next(name, query=self.query, power=self.power, user="someone")
+
+
+SET_0000 = ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-n", "0000"]
+CLEAR = ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-N"]
+REBOOT = ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reboot"]
+
+
+class LinuxBootTest(unittest.TestCase):
+    """QA-6: the Linux node sets the next start and restarts, through sudo -n only."""
+
+    def test_sets_the_one_entry_and_restarts(self):
+        fake = FakeLinux()
+        self.assertEqual(fake.boot(), "next start: Windows Boot Manager (Boot0000); restarting")
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT])
+
+    def test_without_the_sudoers_line_nothing_changes_and_the_lines_are_shown(self):
+        fake = FakeLinux(set_status=1)
+        with self.assertRaises(wol.RequestError) as cm:
+            fake.boot()
+        self.assertEqual(cm.exception.code, "boot-not-allowed")
+        text = str(cm.exception)
+        for line in ("someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -n 0000",
+                     "someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -N",
+                     "someone ALL=(root) NOPASSWD: /usr/bin/systemctl reboot"):
+            self.assertIn(line, text)
+        self.assertNotIn("*", text.split("visudo", 1)[1])                  # no wildcard in the lines
+        self.assertIn("Nothing was changed", text)
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000])     # no restart
+
+    def test_a_failed_restart_clears_the_next_start(self):
+        fake = FakeLinux(reboot_status=1)
+        with self.assertRaises(wol.RequestError) as cm:
+            fake.boot()
+        self.assertEqual(cm.exception.code, "power-failed")
+        self.assertIn("set back", str(cm.exception))
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT, CLEAR])
+
+    def test_a_clear_that_fails_too_is_said(self):
+        for clear in (1, wol.RequestError("query-failed", "cannot run sudo (OSError)", wol.EXIT_FAIL)):
+            fake = FakeLinux(reboot_status=1, clear_status=clear)
+            with self.assertRaises(wol.RequestError) as cm:
+                fake.boot()
+            self.assertIn("still set to Windows Boot Manager", str(cm.exception))
+
+    def test_a_restart_that_does_not_end_leaves_the_next_start(self):
+        fake = FakeLinux(reboot_status=None)
+        with self.assertRaises(wol.RequestError) as cm:
+            fake.boot()
+        self.assertEqual(cm.exception.code, "power-unknown")
+        self.assertNotIn(CLEAR, fake.ran)
+
+    def test_without_uefi(self):
+        fake = FakeLinux(listing="", list_status=2)
+        with self.assertRaises(wol.RequestError) as cm:
+            fake.boot()
+        self.assertEqual(cm.exception.code, "query-failed")
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"]])
+
+    def test_through_serve(self):
+        """serve on a Linux node takes linux_boot_next, and never reads standard input."""
+        fake = FakeLinux()
+        with mock.patch.object(wol, "run_query", fake.query), mock.patch.object(wol, "run_power", fake.power), \
+                mock.patch.object(wol, "account_user", lambda: "someone"):
+            sw = _Switches("run")
+            sw.setUp()
+            try:
+                sw.turn("boot", True)
+                status, out = sw.serve("wol/1 boot win", switch=False)
+            finally:
+                sw.doCleanups()
+        self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Windows Boot Manager (Boot0000); restarting\n"))
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT])
+
+
+class EfiListTest(unittest.TestCase):
+    """ADV-3: only one entry named exactly so, and only Boot#### lines are entries."""
+
+    def refused(self, listing, name="Fedora"):
+        fake = FakeLinux(listing=listing)
+        with self.assertRaises(wol.RequestError) as cm:
+            fake.boot(name)
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"]], listing)      # nothing run through sudo
+        return cm.exception
+
+    def test_parse(self):
+        self.assertEqual(wol.parse_efibootmgr(EFI_LIST + "Boot0003  Off\n"),
+                         [("0000", True, "Windows Boot Manager"), ("0001", True, "UEFI: USB stick"),
+                          ("0002", True, "Fedora"), ("0003", False, "Off")])
+        self.assertEqual(wol.parse_efibootmgr("Boot0004* Plain\n"), [("0004", True, "Plain")])   # no device path
+
+    def test_similar_names_are_not_it(self):
+        for listing in ("Boot0002* Fedora \tHD()\n", "Boot0002* Fedora2\tHD()\n", "Boot0002* fedora\tHD()\n",
+                        "Boot0002* FEDORA\tHD()\n", "Boot0002* Fedora Linux\tHD()\n", " Boot0002* Fedora\tHD()\n",
+                        "BootCurrent: Fedora\nBootOrder: Fedora\nBootNext: Fedora\n",
+                        "BootXYZ1* Fedora\tHD()\n", "Boot002* Fedora\tHD()\n", "Boot00002* Fedora\tHD()\n",
+                        "Boot0002*Fedora\tHD()\n", "Boot0002* \tFedora\n", ""):
+            self.assertEqual(self.refused(listing).code, "no-boot-entry", listing)
+
+    def test_two_of_the_same_name(self):
+        e = self.refused("Boot0002* Fedora\tHD()\nBoot0005* Fedora\tHD()\n")
+        self.assertIn("2 boot entries", str(e))
+        e = self.refused("Boot0002* Fedora\tHD()\nBoot0005  Fedora\tHD()\n")   # an inactive one counts too
+        self.assertIn("2 boot entries", str(e))
+
+    def test_an_inactive_entry(self):
+        self.assertIn("not active", str(self.refused("Boot0002  Fedora\tHD()\n")))
+
+    def test_the_number_is_used_as_printed(self):
+        fake = FakeLinux(listing="Boot00a2* Fedora\tHD()\n")
+        fake.boot("Fedora")
+        self.assertEqual(fake.ran[1], ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-n", "00a2"])
+
+
+class LinuxSetupTest(_Switches):
+    """QA-6: wol setup boot on, on Linux, shows the sudoers lines with the number of the other OS."""
+
+    def setup_on(self, fake, node="linux"):
+        with open(os.path.join(self.tmp, "config", "node"), "w") as fh:
+            fh.write(node + "\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wol, "this_os", lambda: "linux"), mock.patch.object(wol, "run_query", fake.query), \
+                mock.patch.object(wol, "account_user", lambda: "someone"):
+            status = wol.main(["setup", "boot", "on"], stdout=out, stderr=err)
+        self.assertEqual(status, wol.EXIT_OK, err.getvalue())
+        return out.getvalue()
+
+    def test_the_lines_for_this_machine(self):
+        fake = FakeLinux()
+        out = self.setup_on(fake)
+        self.assertIn("visudo -f /etc/sudoers.d/wol-boot", out)
+        lines = [l.strip() for l in out.splitlines() if "NOPASSWD" in l]
+        self.assertEqual(lines, ["someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -n 0000",
+                                 "someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -N",
+                                 "someone ALL=(root) NOPASSWD: /usr/bin/systemctl reboot"])
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"]])               # only the list was read
+        self.assertTrue(wol.boot_enabled()[0])
+
+    def test_when_the_number_cannot_be_found(self):
+        for fake, node, why in ((FakeLinux(listing="Boot0002* Fedora\tHD()\n"), "linux", "no boot entry named"),
+                                (FakeLinux(), "mini", "no other OS of this machine")):
+            out = self.setup_on(fake, node)
+            self.assertIn("NNNN", out)
+            self.assertIn(why, out)
+            self.turn("boot", False)
+
 
 if __name__ == "__main__":
     unittest.main()
