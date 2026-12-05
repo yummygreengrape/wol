@@ -48,6 +48,7 @@ FLAG_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "1
 ALLOWED_HOME_NAMES = {"example", "you", "username", "name", "user-name"}
 
 MIN_LITERAL_LEN = 4
+PUBLIC_BOOT_LABELS = {"Windows Boot Manager", "Fedora"}
 
 
 def mask(value):
@@ -64,7 +65,9 @@ def norm_mac(text):
 def _strings_in(obj):
     """String values only; keys are schema words, not identifiers."""
     if isinstance(obj, dict):
-        for v in obj.values():
+        for field, v in obj.items():
+            if field == "boot" and isinstance(v, str) and v in PUBLIC_BOOT_LABELS:
+                continue    # public firmware defaults used in the docs and tests
             yield from _strings_in(v)
     elif isinstance(obj, list):
         for v in obj:

@@ -6,6 +6,7 @@ contains a literal private address, MAC or home path.
 
 import contextlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -209,6 +210,24 @@ class LeakCheckTest(unittest.TestCase):
         self.assertIn(PLANTED, values)
         self.assertNotIn("name", values)
         self.assertNotIn("node", values)
+
+    def test_public_firmware_labels_are_only_skipped_in_boot_fields(self):
+        inv = os.path.join(self.tmp, "inventory.json")
+        default_label = "Windows Boot Manager"
+        custom_label = "%s boot entry" % PLANTED
+        with open(inv, "w", encoding="utf-8") as fh:
+            json.dump({"entries": {"dev/one": {"data": {"boot": default_label}},
+                                   "dev/two": {"data": {"boot": custom_label}}}}, fh)
+        self.assertEqual(leak_check.load_literal_values([inv]), {custom_label})
+
+        patterns = os.path.join(self.tmp, "leak-patterns.txt")
+        with open(patterns, "w", encoding="utf-8") as fh:
+            fh.write(default_label + "\n")
+        self.assertEqual(leak_check.load_literal_values([inv, patterns]), {default_label, custom_label})
+
+        with open(inv, "w", encoding="utf-8") as fh:
+            json.dump({"other": default_label}, fh)
+        self.assertEqual(leak_check.load_literal_values([inv]), {default_label})
 
 
 if __name__ == "__main__":
