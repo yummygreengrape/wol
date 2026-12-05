@@ -733,6 +733,7 @@ PUSH_READ_TIMEOUT = 10.0
 SERVE_LOCK_WAIT = 5.0
 SSH_CONNECT_TIMEOUT = 5
 SSH_REQUEST_TIMEOUT = 30
+SSH_NOT_SENT = 254     # the client failed before opening an SSH connection for a boot request
 
 EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
 
@@ -1451,11 +1452,15 @@ def account_user():
         return "USER"
 
 
-def linux_boot_number(boot, query=None):
+def linux_boot_number(boot, query=None, refuse_pending=False):
     """The number of the one active firmware boot entry named exactly boot."""
     status, out, _ = (query or run_query)([EFIBOOTMGR], dict(POSIX_PROGRAM_ENV))
     if status != 0:
         raise RequestError("query-failed", "efibootmgr exited %d (is this machine started by UEFI?)" % status, EXIT_FAIL)
+    if len(out) >= QUERY_OUTPUT_LIMIT:
+        raise RequestError("query-failed", "efibootmgr output is too long to check all entries", EXIT_FAIL)
+    if refuse_pending and re.search(rb"(?m)^BootNext:[ \t]*[0-9A-Fa-f]{4}\r?$", out):
+        raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
     found = [(number, active) for number, active, name in parse_efibootmgr(out.decode("utf-8", "replace"))
              if name == boot]
     if not found:
@@ -1470,12 +1475,40 @@ def linux_boot_number(boot, query=None):
     return number
 
 
+@contextlib.contextmanager
+def _linux_boot_lock(path="/sys/firmware/efi/efivars"):
+    """Serialize wol requests for this firmware across node accounts."""
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise RequestError("local-setup", "cannot open the EFI variables directory (%s)" % type(exc).__name__,
+                           EXIT_FAIL) from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RequestError("boot-busy", "another wol request is changing the next start", EXIT_FAIL) from exc
+        except OSError as exc:
+            raise RequestError("boot-failed", "cannot lock the EFI variables directory (%s)" % type(exc).__name__,
+                               EXIT_FAIL) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def linux_boot_next(boot, query=None, power=None, user=None):
     """Set the next start (that start only) to the firmware entry named boot
     and restart. Nothing reads standard input; sudo is never given a password."""
+    with _linux_boot_lock():
+        return _linux_boot_next_locked(boot, query, power, user)
+
+
+def _linux_boot_next_locked(boot, query, power, user):
     query = query or run_query
     env = dict(POSIX_PROGRAM_ENV)
-    number = linux_boot_number(boot, query)
+    number = linux_boot_number(boot, query, refuse_pending=True)
     set_next, clear_next, restart = linux_boot_argvs(number)
     try:
         status, _, errtext = query([LINUX_SUDO, "-n"] + set_next, env)
@@ -1492,17 +1525,24 @@ def linux_boot_next(boot, query=None, power=None, user=None):
         last = errtext.decode("utf-8", "replace").strip().splitlines()
         raise RequestError("boot-failed", "sudo -n %s exited %d%s; the restart was not asked for" % (
             " ".join(set_next), status, ": " + _clean(last[-1], 200) if last else ""), EXIT_FAIL)
-    status = (power or run_power)([LINUX_SUDO, "-n"] + restart, env)
+    try:
+        status = (power or run_power)([LINUX_SUDO, "-n"] + restart, env)
+    except RequestError as exc:
+        note = _linux_failed_restart_note(query, clear_next, env, boot)
+        raise RequestError(exc.code, "%s; %s" % (exc, note), exc.status) from exc
     if status == 0:
         return "next start: %s (Boot%s); restarting" % (boot, number)
     if status is None:                            # it may be restarting: the next start is left as it is
         raise RequestError("power-unknown", "systemctl reboot had not ended after %.0fs; whether the restart is going "
                            "to happen is not known (the next start is set to %s)" % (POWER_RUN_TIMEOUT, boot), EXIT_FAIL)
-    cleared = _linux_clear_next(query, clear_next, env)
-    raise RequestError("power-failed", "sudo -n systemctl reboot exited %d; %s" % (
-        status, "the next start was set back" if cleared else
-        "the next start is still set to %s (efibootmgr -q -N did not clear it): the next time this machine starts, it "
-        "starts that OS once" % boot), EXIT_FAIL)
+    note = _linux_failed_restart_note(query, clear_next, env, boot)
+    raise RequestError("power-failed", "sudo -n systemctl reboot exited %d; %s" % (status, note), EXIT_FAIL)
+
+
+def _linux_failed_restart_note(query, clear_next, env, boot):
+    if _linux_clear_next(query, clear_next, env):
+        return "the next start was set back"
+    return "the next start is still set to %s (efibootmgr -q -N did not clear it)" % boot
 
 
 def _linux_clear_next(query, clear_next, env):
@@ -1814,16 +1854,17 @@ def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout
     """Run one request. Returns (status, first_line, body_bytes, stderr_text)."""
     timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
     key = key or key_path()
+    preconnect_failure = SSH_NOT_SENT if request.startswith("wol/%d boot " % PROTOCOL_VERSION) else 255
     if not os.path.isfile(key):
         # ssh would silently fall back to the default keys; never let it.
-        return 255, "", b"", "wol key %s not found (create it with the key setup step)" % key
+        return preconnect_failure, "", b"", "wol key %s not found (create it with the key setup step)" % key
     runner = runner or (lambda argv, data: run_captured(argv, data, timeout))
     try:
         proc = runner(ssh_argv(dest, request, key), stdin_bytes)
     except subprocess.TimeoutExpired:
         return 255, "", b"", "timed out after %.0fs" % timeout
     except OSError as exc:
-        return 255, "", b"", "cannot run ssh: %s" % exc
+        return preconnect_failure, "", b"", "cannot run ssh: %s" % exc
     out = proc.stdout or b""
     first, _, body = out.partition(b"\n")
     return proc.returncode, first.decode("utf-8", "replace").strip(), body, (proc.stderr or b"").decode("utf-8", "replace").strip()
@@ -2078,6 +2119,8 @@ def _cell(kind, col, value):
         return "yes" if value else "no"
     if value in ("", None):
         return "-"
+    if kind == "dev" and col == "boot" and (value == "-" or value.startswith("\\")):
+        return "\\" + value
     return str(value)
 
 
@@ -2126,7 +2169,7 @@ def parse_table(text):
                     data[col] = int(val)
             elif col in ("check", "wake", "forward", "boot"):
                 if val != "-":
-                    data[col] = val
+                    data[col] = val[1:] if col == "boot" and (val == r"\-" or val.startswith("\\\\")) else val
             elif col == "net" and kind == "node":
                 data[col] = "" if val == "-" else val
             else:
@@ -4845,6 +4888,12 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
         out.write("%s is up instead of %s (the same machine): asking %s to restart into %s\n" % (other, name, other, name))
         out.flush()
         status, first, _, errtext = transport(node["ssh"], format_request("boot", name))
+        if status == SSH_NOT_SENT or (status == 255 and not first and any(
+                line.startswith(("ssh: connect to host ", "Host key verification failed."))
+                or ": Permission denied (" in line for line in errtext.splitlines())):
+            why = _clean(errtext) if status == SSH_NOT_SENT else _why_not(other, status, first, errtext)
+            err.write("wol: restart request was not sent to %s (%s)\n" % (other, why))
+            return EXIT_FAIL
         if status == EXIT_OK and first.startswith("OK "):
             out.write("%s: %s\n" % (other, _clean(first[3:], BOOT_ANSWER_MAX)))
         elif first.startswith("ERR "):

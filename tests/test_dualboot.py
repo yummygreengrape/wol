@@ -252,6 +252,14 @@ class EditTableBootTest(unittest.TestCase):
         self.assertEqual(edited[("dev", "nas")]["boot"], "ubuntu")
         self.assertNotIn("boot", edited[("dev", "linux")])
 
+    def test_a_literal_dash_and_leading_backslashes_roundtrip(self):
+        for label in ("-", r"\-", r"\EFI\boot.efi", r"\\label"):
+            with self.subTest(label=label):
+                inv = wol.set_entry(self.inv(), "dev", "linux", dict(DEV_LINUX, boot=label), "mini", NOW)
+                edited = wol.parse_table(wol.render_table(inv))
+                self.assertEqual(edited[("dev", "linux")]["boot"], label)
+                self.assertEqual(wol.table_changes(inv, edited), [])
+
     def test_a_line_without_the_boot_column_is_still_taken(self):
         text = wol.render_table(self.inv()).replace("\n[node]", "pc2  00:00:5e:00:53:12  home  -  -\n\n[node]")
         self.assertEqual(wol.parse_table(text)[("dev", "pc2")], {"mac": "00:00:5e:00:53:12", "net": "home"})
@@ -505,10 +513,13 @@ class FakeLinux:
     def power(self, argv, env):
         self.ran.append(list(argv))
         assert argv == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reboot"], argv
+        if isinstance(self.reboot_status, wol.RequestError):
+            raise self.reboot_status
         return self.reboot_status
 
     def boot(self, name="Windows Boot Manager"):
-        return wol.linux_boot_next(name, query=self.query, power=self.power, user="someone")
+        with mock.patch.object(wol, "_linux_boot_lock", contextlib.nullcontext):
+            return wol.linux_boot_next(name, query=self.query, power=self.power, user="someone")
 
 
 SET_0000 = ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-n", "0000"]
@@ -565,6 +576,26 @@ class LinuxBootTest(unittest.TestCase):
         self.assertIn("set back", str(cm.exception))
         self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT, CLEAR])
 
+    def test_a_restart_program_that_cannot_start_clears_the_next_start(self):
+        error = wol.RequestError("power-failed", "cannot run sudo (OSError)", wol.EXIT_FAIL)
+        fake = FakeLinux(reboot_status=error)
+        with self.assertRaisesRegex(wol.RequestError, "the next start was set back"):
+            fake.boot()
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT, CLEAR])
+
+    def test_an_existing_next_start_is_left_in_place(self):
+        fake = FakeLinux(listing="BootNext: 0002\nBoot0000* Windows Boot Manager\tHD()\n")
+        with self.assertRaisesRegex(wol.RequestError, "already has a next start set"):
+            fake.boot()
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"]])
+
+    def test_truncated_listing_cannot_establish_a_unique_match(self):
+        listing = "Boot0000* Windows Boot Manager\tHD()\n".ljust(wol.QUERY_OUTPUT_LIMIT, "\n")
+        fake = FakeLinux(listing=listing)
+        with self.assertRaisesRegex(wol.RequestError, "too long to check all entries"):
+            fake.boot()
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"]])
+
     def test_a_clear_that_fails_too_is_said(self):
         for clear in (1, wol.RequestError("query-failed", "cannot run sudo (OSError)", wol.EXIT_FAIL)):
             fake = FakeLinux(reboot_status=1, clear_status=clear)
@@ -590,7 +621,8 @@ class LinuxBootTest(unittest.TestCase):
         """serve on a Linux node takes linux_boot_next, and never reads standard input."""
         fake = FakeLinux()
         with mock.patch.object(wol, "run_query", fake.query), mock.patch.object(wol, "run_power", fake.power), \
-                mock.patch.object(wol, "account_user", lambda: "someone"):
+                mock.patch.object(wol, "account_user", lambda: "someone"), \
+                mock.patch.object(wol, "_linux_boot_lock", contextlib.nullcontext):
             sw = _Switches("run")
             sw.setUp()
             try:
@@ -600,6 +632,18 @@ class LinuxBootTest(unittest.TestCase):
                 sw.doCleanups()
         self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Windows Boot Manager (Boot0000); restarting\n"))
         self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT])
+
+
+@unittest.skipUnless(os.name == "posix", "the Linux lock uses flock")
+class LinuxBootLockTest(unittest.TestCase):
+    def test_the_lock_excludes_a_second_request_and_is_released(self):
+        with tempfile.TemporaryDirectory() as firmware:
+            with wol._linux_boot_lock(firmware):
+                with self.assertRaisesRegex(wol.RequestError, "another wol request"):
+                    with wol._linux_boot_lock(firmware):
+                        self.fail("entered while another request held the lock")
+            with wol._linux_boot_lock(firmware):
+                pass
 
 
 BCD_ID = "{12345678-1234-1234-1234-123456789abc}"
@@ -1070,6 +1114,16 @@ class WakeIntoRefusedTest(_Wake):
         self.assertIn("may be restarting", err)
         m = FakeMachine(running="linux", answer=(255, "", b"", ""))
         self.assertEqual(self.run_cli(m, "-n", "win")[0], wol.EXIT_FAIL)
+
+    def test_a_missing_local_key_fails_without_waiting(self):
+        missing = os.path.join(self.tmp, "missing-key")
+        answer = wol.ssh_transport("user@192.0.2.11", "wol/1 boot win", key=missing)
+        machine = FakeMachine(running="linux", answer=answer)
+        status, out, err = self.run_cli(machine, "win")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("not found", err)
+        self.assertNotIn("may be restarting", err)
+        self.assertNotIn("Waiting", out)
 
 
 class WakeAsBeforeTest(_Wake):

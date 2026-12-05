@@ -168,7 +168,8 @@ Starting with wol 0.4.0, `wol <name>` can wake a dual-boot PC into the Windows o
    MAC and router. Each `check` must answer only while its own OS is running, for example via separate IP addresses.
 2. Set the `boot` field on both entries to the exact firmware entry name (for example `Windows Boot Manager`
    or `Fedora`). Use 1–64 printable ASCII characters without leading or trailing spaces. To list the entries,
-   run `efibootmgr` on Linux or `bcdedit /enum firmware` in a Windows administrator session.
+   run `efibootmgr` on Linux or `bcdedit /enum firmware` in a Windows administrator session. In `wol edit`,
+   write `\-` for a literal dash and double the first backslash of a name that begins with one.
 3. Register each OS as a wol node under its device name, then run `wol setup boot on` as the account that
    receives wol requests on both OSes. This switch starts off and is independent of `wol setup power`.
    On Windows that account must run `bcdedit` with administrator privileges. On Linux, use
@@ -191,10 +192,9 @@ device from an older node can replace the newer entry without those fields.
 wol add node
 ```
 
-Against real machines this has so far only been run for a node that was already set up (every step answered
-"already") and, for the step that changes `authorized_keys`, with one test line added to and removed from a
-Windows node's file. Setting up a new node from the start and changing a macOS `authorized_keys` have been run
-against stand-ins in the tests only.
+The full `wol add node` command has been run on an already configured node. Its setup steps have also been used
+to register a new Fedora node, including real restricted key registration on Fedora and macOS. Windows
+`authorized_keys` handling has been checked by adding and removing a test line.
 
 Run it on a machine whose normal ssh already reaches the new one without typing anything (that login, and turning
 sshd on there, are yours to set up). It asks for the name, the ssh destination (an ssh alias of this machine is
@@ -372,6 +372,6 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   받은 뒤에만 넣어요. 백업을 남기고, 바꾼 뒤 30초 안에 새 로그인이 성공하지 않으면 그 노드가 스스로 되돌려요. 심볼릭
   링크인 파일과 요청받지 않은 줄은 건드리지 않아요. `wol remove node` 도 확인을 받은 뒤 다른 노드에 있는 그 노드의
   wol 줄을 지워요.
-- **실제 장비에서 실행해 보지 않은 경로가 있습니다.** 새 노드를 처음부터 설정하는 과정, macOS 의
-  `authorized_keys` 변경, 실제 Mac 의 종료·재시작(`sudo` 를 대신하는 시험용 프로그램으로만 실행), 로그인한 사람이
+- **실제 장비에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번으로 새 노드를 처음부터 설정하는 과정, 실제 Mac 의
+  종료·재시작(`sudo` 를 대신하는 시험용 프로그램으로만 실행), 로그인한 사람이
   있는 Windows 의 종료, 실제 공유기를 거친 포트포워딩 전송이 여기에 들어요. 어디까지 확인했는지는 영어 본문의 해당 절에 적혀 있어요.
