@@ -1416,8 +1416,8 @@ def parse_efibootmgr(text):
     ("Boot0000* Name<TAB>device path"); BootCurrent, BootOrder and the like
     are not entries and are left out."""
     entries = []
-    for line in text.splitlines():
-        m = _EFI_LINE_RE.fullmatch(line)
+    for line in text.split("\n"):               # not splitlines(): a name could hold U+0085 and the like
+        m = _EFI_LINE_RE.fullmatch(line[:-1] if line.endswith("\r") else line)
         if m:
             entries.append((m.group(1), m.group(2) == "*", m.group(3).split("\t", 1)[0]))
     return entries
@@ -1469,26 +1469,40 @@ def linux_boot_next(boot, query=None, power=None, user=None):
     env = dict(POSIX_PROGRAM_ENV)
     number = linux_boot_number(boot, query)
     set_next, clear_next, restart = linux_boot_argvs(number)
-    status = query([LINUX_SUDO, "-n"] + set_next, env)[0]
-    if status != 0:                               # no sudoers line for it (or a new number): nothing has changed
-        raise RequestError("boot-not-allowed", "sudo -n %s exited %d: this account may not run it without a password. "
+    try:
+        status, _, errtext = query([LINUX_SUDO, "-n"] + set_next, env)
+    except RequestError as exc:                   # it did not end in time: it may have set the next start
+        raise RequestError("boot-failed", "%s; the restart was not asked for, and the next start %s" % (
+            exc, "was cleared" if _linux_clear_next(query, clear_next, env) else "may be set to %s (efibootmgr -q -N "
+            "did not clear it)" % boot), EXIT_FAIL)
+    if status != 0 and b"password is required" in errtext:      # sudo's own refusal (LC_ALL=C): nothing has changed
+        raise RequestError("boot-not-allowed", "sudo -n %s: this account may not run it without a password. "
                            "Nothing was changed. Add these lines on that node with sudo visudo -f %s: %s"
-                           % (" ".join(set_next), status, SUDOERS_FILE,
+                           % (" ".join(set_next), SUDOERS_FILE,
                               " | ".join(linux_sudoers_lines([number], user or account_user()))), EXIT_FAIL)
+    if status != 0:
+        last = errtext.decode("utf-8", "replace").strip().splitlines()
+        raise RequestError("boot-failed", "sudo -n %s exited %d%s; the restart was not asked for" % (
+            " ".join(set_next), status, ": " + _clean(last[-1], 200) if last else ""), EXIT_FAIL)
     status = (power or run_power)([LINUX_SUDO, "-n"] + restart, env)
     if status == 0:
         return "next start: %s (Boot%s); restarting" % (boot, number)
     if status is None:                            # it may be restarting: the next start is left as it is
         raise RequestError("power-unknown", "systemctl reboot had not ended after %.0fs; whether the restart is going "
                            "to happen is not known (the next start is set to %s)" % (POWER_RUN_TIMEOUT, boot), EXIT_FAIL)
-    try:
-        cleared = query([LINUX_SUDO, "-n"] + clear_next, env)[0] == 0
-    except RequestError:
-        cleared = False
+    cleared = _linux_clear_next(query, clear_next, env)
     raise RequestError("power-failed", "sudo -n systemctl reboot exited %d; %s" % (
         status, "the next start was set back" if cleared else
         "the next start is still set to %s (efibootmgr -q -N did not clear it): the next time this machine starts, it "
         "starts that OS once" % boot), EXIT_FAIL)
+
+
+def _linux_clear_next(query, clear_next, env):
+    """Clear the next start again; True if that was done."""
+    try:
+        return query([LINUX_SUDO, "-n"] + clear_next, env)[0] == 0
+    except RequestError:
+        return False
 
 
 def linux_boot_setup_text(me=None, load_inv=None, query=None, user=None):

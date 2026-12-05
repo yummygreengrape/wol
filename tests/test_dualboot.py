@@ -479,8 +479,9 @@ EFI_LIST = ("BootCurrent: 0002\n"
 class FakeLinux:
     """Stands in for run_query (efibootmgr, sudo -n ...) and run_power (sudo -n systemctl reboot)."""
 
-    def __init__(self, listing=EFI_LIST, list_status=0, set_status=0, clear_status=0, reboot_status=0):
-        self.listing, self.list_status = listing, list_status
+    def __init__(self, listing=EFI_LIST, list_status=0, set_status=0, clear_status=0, reboot_status=0,
+                 set_err=b"sudo: a password is required\n"):
+        self.listing, self.list_status, self.set_err = listing, list_status, set_err
         self.set_status, self.clear_status, self.reboot_status = set_status, clear_status, reboot_status
         self.ran = []
 
@@ -491,7 +492,9 @@ class FakeLinux:
             return self.list_status, self.listing.encode(), b""
         assert argv[:2] == ["/usr/bin/sudo", "-n"], argv
         if argv[2:5] == ["/usr/bin/efibootmgr", "-q", "-n"]:
-            return self.set_status, b"", b""
+            if isinstance(self.set_status, Exception):
+                raise self.set_status
+            return self.set_status, b"", self.set_err if self.set_status else b""
         if argv[2:] == ["/usr/bin/efibootmgr", "-q", "-N"]:
             if isinstance(self.clear_status, Exception):
                 raise self.clear_status
@@ -533,6 +536,25 @@ class LinuxBootTest(unittest.TestCase):
         self.assertNotIn("*", text.split("visudo", 1)[1])                  # no wildcard in the lines
         self.assertIn("Nothing was changed", text)
         self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000])     # no restart
+
+    def test_efibootmgr_itself_fails(self):
+        fake = FakeLinux(set_status=5, set_err=b"Could not set BootNext: Input/output error\n")
+        with self.assertRaises(wol.RequestError) as cm:
+            fake.boot()
+        self.assertEqual(cm.exception.code, "boot-failed")
+        self.assertIn("exited 5: Could not set BootNext", str(cm.exception))
+        self.assertNotIn("visudo", str(cm.exception))
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000])     # no restart
+
+    def test_setting_it_does_not_end(self):
+        for clear, said in ((0, "was cleared"), (1, "may be set to Windows Boot Manager")):
+            fake = FakeLinux(set_status=wol.RequestError("query-failed", "sudo did not answer within 5s", wol.EXIT_FAIL),
+                             clear_status=clear)
+            with self.assertRaises(wol.RequestError) as cm:
+                fake.boot()
+            self.assertEqual(cm.exception.code, "boot-failed")
+            self.assertIn(said, str(cm.exception))
+            self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, CLEAR])   # no restart
 
     def test_a_failed_restart_clears_the_next_start(self):
         fake = FakeLinux(reboot_status=1)
@@ -594,6 +616,10 @@ class EfiListTest(unittest.TestCase):
                          [("0000", True, "Windows Boot Manager"), ("0001", True, "UEFI: USB stick"),
                           ("0002", True, "Fedora"), ("0003", False, "Off")])
         self.assertEqual(wol.parse_efibootmgr("Boot0004* Plain\n"), [("0004", True, "Plain")])   # no device path
+        self.assertEqual(wol.parse_efibootmgr("Boot0004* Plain\r\n"), [("0004", True, "Plain")])
+        for sep in ("\u0085", "\x1c", "\x0b", "\x0c", "\u2028", "\r"):  # inside a name: not a line of its own
+            self.assertEqual([n for n, _, _ in wol.parse_efibootmgr("Boot0001* Evil%sBoot0009* Fedora\tX\n" % sep)],
+                             ["0001"], repr(sep))
 
     def test_similar_names_are_not_it(self):
         for listing in ("Boot0002* Fedora \tHD()\n", "Boot0002* Fedora2\tHD()\n", "Boot0002* fedora\tHD()\n",
