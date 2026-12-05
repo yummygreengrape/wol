@@ -601,6 +601,151 @@ class LinuxBootTest(unittest.TestCase):
         self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT])
 
 
+BCD_ID = "{12345678-1234-1234-1234-123456789abc}"
+BCD_LIST = """Firmware Boot Manager
+---------------------
+identifier              {fwbootmgr}
+displayorder            {bootmgr}
+                        %s
+
+Windows Boot Manager
+--------------------
+identifier              {bootmgr}
+path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi
+description             Windows Boot Manager
+
+Firmware Application (101fffff)
+-------------------------------
+identifier              %s
+device                  partition=\\Device\\HarddiskVolume5
+path                    \\EFI\\fedora\\shimx64.efi
+description             Fedora
+""" % (BCD_ID, BCD_ID)
+
+
+class WindowsBootTest(_Switches):
+    """QA-7 and ADV-3 through the normal serve dispatch, with fake programs."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.tmp, "config", "node"), "w") as fh:
+            fh.write("win\n")
+        self.turn("boot", True)
+        self.win_values = (r"X:\Windows\System32", r"X:\Windows", "example")
+        self.bcdedit = self.win_values[0] + r"\bcdedit.exe"
+        self.enum = [self.bcdedit, "/enum", "firmware"]
+        self.select = [self.bcdedit, "/set", "{fwbootmgr}", "bootsequence", BCD_ID]
+        self.clear = [self.bcdedit, "/deletevalue", "{fwbootmgr}", "bootsequence"]
+        self.restart = [self.win_values[0] + r"\shutdown.exe", "/r", "/t", "5", "/c",
+                        "wol: reboot asked for by a wol node"]
+        self.ran = []
+        self.env = {"SystemRoot": self.win_values[1], "windir": self.win_values[1],
+                    "PATH": self.win_values[0], "COMPUTERNAME": self.win_values[2]}
+
+    def boot(self, listing=BCD_LIST, enum=0, select=0, reboot=0, clear=0, target="linux"):
+        self.ran.clear()
+
+        def record(argv, env):
+            self.assertEqual(env, self.env)
+            self.ran.append(argv)
+
+        def query(argv, env):
+            record(argv, env)
+            code, out = {tuple(self.enum): (enum, listing.encode("latin-1")),
+                         tuple(self.select): (select, b""), tuple(self.clear): (clear, b"")}[tuple(argv)]
+            if isinstance(code, wol.RequestError):
+                raise code
+            return code, out, b"\xe9chec\r\n" if code else b""
+
+        def power(argv, env):
+            record(argv, env)
+            self.assertEqual(argv, self.restart)
+            if isinstance(reboot, wol.RequestError):
+                raise reboot
+            return reboot
+
+        with mock.patch.object(wol, "_win_values", lambda: self.win_values), \
+                mock.patch.object(wol, "run_query", query), mock.patch.object(wol, "run_power", power):
+            return self.serve("wol/1 boot " + target, os_name="windows", switch=False)
+
+    def test_selects_one_entry_then_restarts(self):
+        for listing in (BCD_LIST, BCD_LIST.replace("identifier", "identifiant").replace(
+                "description", "nom affich\xe9").replace("Firmware Application", "Application du micrologiciel").replace(
+                "\n", "\r\n")):
+            with self.subTest(listing=listing):
+                status, out = self.boot(listing)
+                self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Fedora (%s); restarting\n" % BCD_ID))
+                self.assertEqual(self.ran, [self.enum, self.select, self.restart])
+
+    def test_well_known_boot_manager_identifier(self):
+        self.save(inventory(entry("net", "home", NET_HOME), entry("dev", "win", DEV_WIN),
+                            entry("dev", "linux", DEV_LINUX)))
+        self.select[-1] = "{bootmgr}"
+        with open(os.path.join(self.tmp, "config", "node"), "w") as fh:
+            fh.write("linux\n")
+        self.assertEqual(self.boot(target="win")[0], wol.EXIT_OK)
+        self.assertEqual(self.ran, [self.enum, self.select, self.restart])
+
+    def test_missing_or_ambiguous_values_only_list_entries(self):
+        for listing in (BCD_LIST.replace("description             Fedora", "description             fedora"),
+                        BCD_LIST.replace("description             Fedora", "description             Fedora "),
+                        BCD_LIST.replace("description             Fedora", "description             Fedora\x85text"),
+                        BCD_LIST.replace("Firmware Application (101fffff)", "Fedora").replace(
+                            "description             Fedora", "description             other"),
+                        BCD_LIST.replace("description             Fedora", "                        Fedora"),
+                        BCD_LIST.replace("path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi", "path Fedora"),
+                        BCD_LIST.replace("device                  partition=\\Device\\HarddiskVolume5",
+                                         "description             Fedora").replace(
+                            "description             Windows Boot Manager", "description             Fedora")):
+            with self.subTest(listing=listing):
+                status, out = self.boot(listing)
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertTrue(out.startswith("ERR no-boot-entry "), out)
+                self.assertEqual(self.ran, [self.enum])
+
+    def test_failed_bcdedit_refuses_and_mentions_administrator(self):
+        for kwargs, argv in (({"enum": 1}, [self.enum]), ({"select": 1}, [self.enum, self.select])):
+            with self.subTest(kwargs=kwargs):
+                status, out = self.boot(**kwargs)
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertIn("administrator", out)
+                self.assertEqual(self.ran, argv)
+
+    def test_truncated_listing_cannot_establish_a_unique_match(self):
+        listing = BCD_LIST.ljust(wol.QUERY_OUTPUT_LIMIT, "\n")
+        status, out = self.boot(listing)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("too long to check all entries", out)
+        self.assertEqual(self.ran, [self.enum])
+
+    def test_timed_out_selection_is_cleared_without_restarting(self):
+        timeout = wol.QueryTimeout("query-failed", "bcdedit.exe did not answer", wol.EXIT_FAIL)
+        status, out = self.boot(select=timeout)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("the next start was cleared", out)
+        self.assertEqual(self.ran, [self.enum, self.select, self.clear])
+
+    def test_failed_restart_clears_the_one_time_selection(self):
+        for reboot in (1, wol.RequestError("power-failed", "cannot run shutdown.exe", wol.EXIT_FAIL)):
+            with self.subTest(reboot=reboot):
+                status, out = self.boot(reboot=reboot)
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertIn("the next start was cleared", out)
+                self.assertEqual(self.ran, [self.enum, self.select, self.restart, self.clear])
+
+    def test_failed_clear_is_reported(self):
+        status, out = self.boot(reboot=1, clear=1)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("bcdedit /deletevalue did not clear the next start", out)
+        self.assertEqual(self.ran, [self.enum, self.select, self.restart, self.clear])
+
+    def test_restart_timeout_leaves_the_selection_in_place(self):
+        status, out = self.boot(reboot=None)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertTrue(out.startswith("ERR power-unknown "), out)
+        self.assertEqual(self.ran, [self.enum, self.select, self.restart])
+
+
 class EfiListTest(unittest.TestCase):
     """ADV-3: only one entry named exactly so, and only Boot#### lines are entries."""
 

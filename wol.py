@@ -846,7 +846,8 @@ def wake_here(name, inv, in_network_fn=None, send_fn=None):
 # gateway with `arp` or `ip`, found through PATH with the session's
 # environment, see read_arp. With sshd's defaults a session cannot set PATH.)
 
-QUERY_TIMEOUT = 5.0          # who / quser
+QUERY_TIMEOUT = 5.0          # who / quser / boot entry queries
+QUERY_OUTPUT_LIMIT = 65536
 POWER_RUN_TIMEOUT = 10.0     # how long the program that schedules the shutdown may take to return
 POWER_DELAY = 5              # seconds Windows waits before it goes down, so that the answer gets back first
 POWER_OPS = ("shutdown", "reboot")
@@ -888,8 +889,12 @@ def system_programs(os_name=None, win_values=None):
     if not (system and windows and computer):     # never a path like "\\quser.exe"
         raise RequestError("local-setup", "Windows did not say where its system folder is or what the computer is called",
                            EXIT_FAIL)
-    return ({"who": system + "\\quser.exe", "power": system + "\\shutdown.exe"},
+    return ({"who": system + "\\quser.exe", "power": system + "\\shutdown.exe", "bcdedit": system + "\\bcdedit.exe"},
             {"SystemRoot": windows, "windir": windows, "PATH": system, "COMPUTERNAME": computer})
+
+
+class QueryTimeout(RequestError):
+    """The program ran but was killed before reporting a result."""
 
 
 def run_query(argv, env, timeout=None):
@@ -907,8 +912,8 @@ def run_query(argv, env, timeout=None):
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.communicate(timeout=2)
-        raise RequestError("query-failed", "%s did not answer within %.0fs" % (what, timeout), EXIT_FAIL)
-    return proc.returncode, out[:65536], err[:4096]
+        raise QueryTimeout("query-failed", "%s did not answer within %.0fs" % (what, timeout), EXIT_FAIL)
+    return proc.returncode, out[:QUERY_OUTPUT_LIMIT], err[:4096]
 
 
 def run_power(argv, env, timeout=None):
@@ -1341,9 +1346,7 @@ def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=Non
     if os_name != "windows":                      # no Linux node was there to measure with: not in this version
         raise RequestError("unsupported", "%s of a %s node is not in this version of wol" % (op, os_name), EXIT_FAIL)
     paths, env = (programs or system_programs)(os_name)
-    argv = [paths["power"], "/s" if op == "shutdown" else "/r", "/t", "%d" % POWER_DELAY,
-            "/c", "wol: %s asked for by a wol node" % op]
-    status = (power or run_power)(argv, env)
+    status = (power or run_power)(windows_power_argv(paths["power"], op), env)
     if status is None:
         raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether the %s is going to happen "
                            "is not known" % (POWER_RUN_TIMEOUT, op), EXIT_FAIL)
@@ -1356,6 +1359,11 @@ def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=Non
         raise RequestError("power-failed", "shutdown.exe exited %d%s; it did not report that the %s was scheduled"
                            % (status, why.get(status, ""), op), EXIT_FAIL)
     return "%s in %d seconds" % (op, POWER_DELAY)
+
+
+def windows_power_argv(program, op):
+    return [program, "/s" if op == "shutdown" else "/r", "/t", "%d" % POWER_DELAY,
+            "/c", "wol: %s asked for by a wol node" % op]
 
 
 # ---- boot: restart into another OS of the same machine (what serve runs on its own machine) ----
@@ -1535,8 +1543,72 @@ def linux_boot_setup_text(me=None, load_inv=None, query=None, user=None):
                              "".join("(%s)\n" % n for n in notes))
 
 
+_BCD_FIELD = re.compile(r"(?:\S(?:.*?\S)?[ \t]{2,}|\S+[ \t])(\S.*)", re.ASCII)
+_BCD_BOOT_ID = re.compile(r"\{(?:bootmgr|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\}", re.ASCII | re.IGNORECASE)
+
+
+def parse_bcd_firmware(text):
+    """[(identifier, field values)] from bcdedit /enum firmware. Field names
+    and block titles can be localized; the identifier is the first field."""
+    entries = []
+    for block in re.split(r"\n[ \t]*\n", text.replace("\r\n", "\n")):
+        lines = block.strip("\n").split("\n")
+        if len(lines) < 3 or not re.fullmatch(r"-+", lines[1]):
+            continue
+        first = _BCD_FIELD.fullmatch(lines[2])
+        if first and _BCD_BOOT_ID.fullmatch(first[1]):
+            values = [field[1] for line in lines[3:] if (field := _BCD_FIELD.fullmatch(line))]
+            entries.append((first[1], values))
+    return entries
+
+
+def _windows_clear_next(query, bcdedit, env, boot):
+    try:
+        status, _, _ = query([bcdedit, "/deletevalue", "{fwbootmgr}", "bootsequence"], env)
+        if status == 0:
+            return "the next start was cleared"
+    except RequestError:
+        pass
+    return "bcdedit /deletevalue did not clear the next start; it may still be set to %s" % boot
+
+
 def windows_boot_next(boot):
-    raise RequestError("unsupported", "restarting a windows node into another OS is not in this version of wol", EXIT_FAIL)
+    paths, env = system_programs("windows")
+    bcdedit = paths["bcdedit"]
+    status, listing, _ = run_query([bcdedit, "/enum", "firmware"], env)
+    if status != 0:
+        raise RequestError("query-failed", "bcdedit /enum firmware exited %d; this account may need administrator "
+                           "privileges" % status, EXIT_FAIL)
+    if len(listing) >= QUERY_OUTPUT_LIMIT:
+        raise RequestError("query-failed", "bcdedit /enum firmware output is too long to check all entries", EXIT_FAIL)
+    # Boot names are printable ASCII. Keep every byte when comparing against localized output.
+    found = [ident for ident, values in parse_bcd_firmware(listing.decode("latin-1")) if boot in values]
+    if not found:
+        raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (bcdedit)" % boot, EXIT_FAIL)
+    if len(found) != 1:
+        raise RequestError("no-boot-entry", "the firmware has %d boot entries named %s (bcdedit)" % (len(found), boot),
+                           EXIT_FAIL)
+    ident = found[0]
+    try:
+        status, _, _ = run_query([bcdedit, "/set", "{fwbootmgr}", "bootsequence", ident], env)
+    except QueryTimeout as exc:
+        cleared = _windows_clear_next(run_query, bcdedit, env, boot)
+        raise RequestError("boot-failed", "%s; %s" % (exc, cleared), EXIT_FAIL) from exc
+    if status != 0:
+        raise RequestError("boot-failed", "bcdedit /set exited %d; this account may need administrator privileges"
+                           % status, EXIT_FAIL)
+    try:
+        status = run_power(windows_power_argv(paths["power"], "reboot"), env)
+    except RequestError as exc:
+        cleared = _windows_clear_next(run_query, bcdedit, env, boot)
+        raise RequestError(exc.code, "%s; %s" % (exc, cleared), exc.status) from exc
+    if status == 0:
+        return "next start: %s (%s); restarting" % (boot, ident)
+    if status is None:
+        raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether the restart is going "
+                           "to happen is not known (the next start is set to %s)" % (POWER_RUN_TIMEOUT, boot), EXIT_FAIL)
+    cleared = _windows_clear_next(run_query, bcdedit, env, boot)
+    raise RequestError("power-failed", "shutdown.exe exited %d; %s" % (status, cleared), EXIT_FAIL)
 
 
 def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None,
