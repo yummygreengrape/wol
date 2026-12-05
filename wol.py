@@ -710,7 +710,18 @@ def self_name():
 #                         a growing wait (see "Password attempts"). Linux
 #                         answers "ERR unsupported"
 #
-# An older wol answers the last three with "ERR bad-request not a wol request".
+#   wol/1 boot <device>   receiver restarts itself into another OS of the
+#                         same machine: <device> is that OS's device entry
+#                         (same MAC and router as the receiver's own device
+#                         entry, with a UEFI boot entry). Only if that was
+#                         turned on on it (`wol setup boot on`, a switch of
+#                         its own, apart from the one for shutdown and
+#                         reboot). The next start only: the boot order kept
+#                         by the firmware is not changed. macOS answers
+#                         "ERR unsupported"
+#
+# An older wol answers who, shutdown, reboot (before 0.2) and boot (before
+# 0.4) with "ERR bad-request not a wol request".
 #
 # Response: first stdout line "OK <text>" or "ERR <code> <text>", then an
 # optional body (pull, who). Exit status mirrors it.
@@ -726,7 +737,8 @@ SSH_REQUEST_TIMEOUT = 30
 EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
 
 _REQ_VERSION_RE = re.compile(r"wol/([0-9]{1,3})(?: |\Z)")
-_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
+_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot|boot)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
+NAMED_OPS = ("wake", "boot")                 # the requests that name a device
 
 
 class RequestError(Exception):
@@ -749,8 +761,8 @@ def parse_request(text):
     if not m:
         raise RequestError("bad-request", "not a wol request")
     op, arg = m.group(1), m.group(2)
-    if (op == "wake") != (arg is not None):
-        raise RequestError("bad-request", "wake needs exactly one device name; the other requests take none")
+    if (op in NAMED_OPS) != (arg is not None):
+        raise RequestError("bad-request", "wake and boot need exactly one device name; the other requests take none")
     return op, arg
 
 
@@ -950,11 +962,48 @@ def account_home():
         k32.CloseHandle(token)
 
 
-def power_flag_path():
-    """Where the switch is; "" if the home folder cannot be told. The command
+SWITCHES = ("power", "boot")    # power: shutdown and reboot requests; boot: restarting into another OS (0.4)
+
+
+def switch_meaning(which, os_name):
+    """What turning a switch on means on this OS (said by `wol setup <switch> on`)."""
+    if which == "power":
+        return {"windows": "Every node whose wol key is registered for this account can now shut this machine "
+                           "down or restart it (Windows asks for no password).",
+                "macos": "Every node whose wol key is registered for this account can now shut this machine "
+                         "down or restart it by sending this account's password (the account has to be an "
+                         "administrator), and can try passwords (each attempt is followed by a growing "
+                         "wait). If sudo asks this account for no password, the wol key alone is "
+                         "enough."}.get(
+            os_name, "This version of wol does not shut down or restart a Linux node: the switch has no "
+                     "effect here yet.")
+    if os_name == "macos":
+        return "This version of wol does not restart a macOS node into another OS: the switch has no effect here."
+    return ("Every node whose wol key is registered for this account can now restart this machine, at once and "
+            "without asking, into another OS of it that has a device entry with a boot entry (same MAC and router as "
+            "this node's own device entry). Shutdown and reboot requests are not affected (wol setup power)."
+            + boot_setup_note(os_name))
+
+
+def boot_setup_note(os_name):
+    """What else the OS needs for it (the Linux sudo lines, the Windows administrator)."""
+    return {"windows": " The account has to be an administrator (bcdedit)."}.get(os_name, "")
+
+
+def switch_path(which):
+    """Where a switch is; "" if the home folder cannot be told. The command
     that sets it and serve both ask here, so they can never mean two files."""
+    assert which in SWITCHES
     home = account_home()
-    return os.path.join(home, ".config", "wol", "power") if home else ""
+    return os.path.join(home, ".config", "wol", which) if home else ""
+
+
+def power_flag_path():
+    return switch_path("power")
+
+
+def boot_flag_path():
+    return switch_path("boot")
 
 
 def power_look(path=None):
@@ -980,6 +1029,12 @@ def power_enabled(path=None):
     """(on?, why it is not when it is not simply off). Only "on" is on:
     serve refuses in every other state."""
     state, why = power_look(path)
+    return state == "on", why
+
+
+def boot_enabled(path=None):
+    """The same for the boot switch (`wol setup boot on`)."""
+    state, why = power_look(boot_flag_path() if path is None else path)
     return state == "on", why
 
 
@@ -1302,8 +1357,58 @@ def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=Non
     return "%s in %d seconds" % (op, POWER_DELAY)
 
 
+# ---- boot: restart into another OS of the same machine (what serve runs on its own machine) ----
+#
+# One machine with more than one OS has one device entry per OS (the same MAC
+# and router), each with the UEFI boot entry of its OS (dev "boot"). A node
+# asked `wol/1 boot <device>` sets the firmware's next start (that start only)
+# to that device's boot entry and restarts. It does so only where it was
+# turned on (`wol setup boot on`) and only for another OS of its own machine;
+# nothing else in the list can make it start anything.
+
+def boot_switch_for(os_name):
+    """The function that sets the next start and restarts, for this OS:
+    (boot entry name) -> text of the answer, or RequestError."""
+    def unsupported(boot):
+        raise RequestError("unsupported", "restarting a %s node into another OS is not in this version of wol" % os_name,
+                           EXIT_FAIL)
+    return {"linux": linux_boot_next, "windows": windows_boot_next}.get(os_name, unsupported)
+
+
+def boot_here(name, load_inv, me=None, os_name=None, switch=None):
+    """Restart this machine into the OS of device <name> (load_inv: () -> the
+    list). Returns the text of the answer; RequestError when it is not done."""
+    if not boot_enabled()[0]:                     # before anything else: nothing is run, nothing is read
+        raise RequestError("boot-off", "restarting into another OS is turned off on this node (on that node: wol setup "
+                           "boot on)", EXIT_FAIL)
+    os_name = os_name or this_os()
+    me = self_name() if me is None else me
+    if me is None:
+        raise RequestError("local-setup", "this node has no name yet", EXIT_FAIL)
+    devs = live(load_inv(), "dev")
+    target, own = devs.get(name), devs.get(me)
+    if target is None:
+        raise RequestError("not-a-device", "%s is not a device in the list here" % name)
+    if "boot" not in target:
+        raise RequestError("no-boot-entry", "%s has no boot entry in the list" % name)
+    if name == me:
+        raise RequestError("already", "%s is the OS that is running" % name)
+    if own is None or (own["mac"], own["net"]) != (target["mac"], target["net"]):
+        raise RequestError("not-this-machine", "%s is not another OS of this machine (%s): MAC and router differ%s"
+                           % (name, me, "" if own else ", or %s is not a device in the list" % me))
+    return (switch or boot_switch_for(os_name))(target["boot"])
+
+
+def linux_boot_next(boot):
+    raise RequestError("unsupported", "restarting a linux node into another OS is not in this version of wol", EXIT_FAIL)
+
+
+def windows_boot_next(boot):
+    raise RequestError("unsupported", "restarting a windows node into another OS is not in this version of wol", EXIT_FAIL)
+
+
 def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None,
-          os_name=None, query=None, power=None, programs=None, sudo=None, clock=None):
+          os_name=None, query=None, power=None, programs=None, sudo=None, clock=None, boot_switch=None):
     """Entry point for the restricted key. Returns the exit status."""
     inv_path = inv_path or inventory_path()
 
@@ -1322,6 +1427,8 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
                   "".join("user %s %s\n" % user for user in users).encode("utf-8"))
         elif op in POWER_OPS:
             reply("OK " + power_here(op, os_name, power, programs, stdin, sudo, clock))
+        elif op == "boot":
+            reply("OK " + boot_here(arg, lambda: load_inventory_file(inv_path, now), None, os_name, boot_switch))
         else:  # push
             data = _read_limited(stdin, MAX_INVENTORY_BYTES, PUSH_READ_TIMEOUT)
             try:
@@ -3704,6 +3811,8 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol setup power [on|off]      whether this node takes shutdown and reboot requests (off until turned on)
+       wol setup boot [on|off]       whether this node takes requests to restart into another OS of its machine
+                                     (off until turned on)
        wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
        wol setup confirm [--check] TOKEN | setup probe | setup name NODE
                                      (steps that `wol add node` runs on the other node; key on standard input)
@@ -3938,7 +4047,7 @@ def format_device_list(inv, me=None):
     return text + "".join("%-*s  %-17s  %-10s  %s\n" % (width, n, mac, net, last) for n, mac, net, last in rows)
 
 
-SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name", "power")
+SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name", "power", "boot")
 
 
 def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
@@ -3980,46 +4089,41 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             _need(len(argv) == 1, "usage: wol setup probe")
             stdout.write(json.dumps(probe_this_node(), sort_keys=True) + "\n")
             return EXIT_OK
-        if argv[0] == "power":
+        if argv[0] in SWITCHES:
             # The switch belongs to the account that runs this, not to the machine: the path is always shown, so that
             # running it as another account (sudo, another administrator) cannot pass for the account that serves.
-            _need(argv[1:] in ([], ["on"], ["off"]), "usage: wol setup power [on|off]")
-            path = power_flag_path()
+            which = argv[0]
+            what = {"power": "shutdown and reboot requests", "boot": "requests to restart into another OS"}[which]
+            noun = {"power": "shutdown and reboot", "boot": "restarts into another OS"}[which]
+            _need(argv[1:] in ([], ["on"], ["off"]), "usage: wol setup %s [on|off]" % which)
+            path = switch_path(which)
             state, why = power_look(path)
             where = "this account's switch: %s" % path if path else "no switch: %s" % why
             if os.name == "posix" and os.getuid() == 0:
                 stderr.write("wol: note: this is the switch of root. Requests are answered by the account whose "
                              "authorized_keys has the wol key lines; run this as that account, without sudo\n")
             if not argv[1:]:
-                stdout.write("shutdown and reboot requests: %s (%s%s)\n" % (
-                    "on" if state == "on" else "off", where, "; %s" % why if why and path else ""))
+                stdout.write("%s: %s (%s%s)\n" % (
+                    what, "on" if state == "on" else "off", where, "; %s" % why if why and path else ""))
                 return EXIT_OK
             if state == "unknown":                # cannot tell what is there: neither "turned on" nor "turned off"
-                raise LocalConfigError("%s. wol cannot tell whether shutdown and reboot are on for this account; while "
-                                       "that lasts, requests are refused" % why)
+                raise LocalConfigError("%s. wol cannot tell whether %s are on for this account; while that lasts, "
+                                       "requests are refused" % (why, noun))
             if argv[1] == "on":
                 if state == "in the way":         # not overwritten, not called "on"
-                    raise LocalConfigError("shutdown and reboot requests stay off: %s" % why)
+                    raise LocalConfigError("%s requests stay off: %s" % (noun, why))
                 if state == "off":
                     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
                     with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as fh:
                         fh.write("on\n")
-                meaning = {"windows": "Every node whose wol key is registered for this account can now shut this machine "
-                                      "down or restart it (Windows asks for no password).",
-                           "macos": "Every node whose wol key is registered for this account can now shut this machine "
-                                    "down or restart it by sending this account's password (the account has to be an "
-                                    "administrator), and can try passwords (each attempt is followed by a growing "
-                                    "wait). If sudo asks this account for no password, the wol key alone is "
-                                    "enough."}.get(
-                    this_os(), "This version of wol does not shut down or restart a Linux node: the switch has no "
-                               "effect here yet.")
-                stdout.write("shutdown and reboot requests: %s (%s)\n%s Turn it off again with: wol setup power off\n"
-                             % ("already on" if state == "on" else "on", where, meaning))
+                stdout.write("%s: %s (%s)\n%s Turn it off again with: wol setup %s off\n"
+                             % (what, "already on" if state == "on" else "on", where, switch_meaning(which, this_os()),
+                                which))
                 return EXIT_OK
             if state == "on":
                 os.unlink(path)
-            stdout.write("shutdown and reboot requests: %s (%s%s)\n" % (
-                "off" if state != "in the way" else "off as far as wol goes", where,
+            stdout.write("%s: %s (%s%s)\n" % (
+                what, "off" if state != "in the way" else "off as far as wol goes", where,
                 "; %s: clear that away by hand" % why if state == "in the way" else "" if state == "on" else "; already"))
             return EXIT_OK
         if argv[0] == "name":
