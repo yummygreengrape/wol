@@ -1694,7 +1694,7 @@ def sync(inv_path=None, me=None, transport=None, budget=None, lock_wait=None, no
 
 TABLE_COLUMNS = {
     "net": ("gateway_ip", "gateway_mac", "broadcast", "port", "wake", "forward"),
-    "dev": ("mac", "net", "check", "forward_port"),
+    "dev": ("mac", "net", "check", "forward_port", "boot"),      # boot last: it may hold spaces
     "node": ("ssh", "net", "accept", "os"),
 }
 TABLE_HEADER = """# wol inventory. One entry per line, columns separated by spaces, "-" = empty.
@@ -1736,8 +1736,11 @@ def parse_table(text):
             _need(kind in KINDS, "line %d: unknown section [%s]" % (no, kind))
             continue
         _need(kind is not None, "line %d: entry before any [net]/[dev]/[node] section" % no)
-        cells = line.split()
         cols = TABLE_COLUMNS[kind]
+        # the last [dev] column (boot) is the rest of the line: a boot entry name may hold spaces
+        cells = line.split(None, len(cols)) if kind == "dev" else line.split()
+        if kind == "dev" and len(cells) == len(cols):           # a line written before the boot column: no boot entry
+            cells.append("-")
         _need(len(cells) == len(cols) + 1, "line %d: [%s] needs %d columns (name %s), got %d"
               % (no, kind, len(cols) + 1, " ".join(cols), len(cells)))
         name = cells[0]
@@ -1750,7 +1753,7 @@ def parse_table(text):
                 if val != "-":
                     _need(re.fullmatch(r"[0-9]{1,5}", val) is not None, "line %d: %s must be a number" % (no, col))
                     data[col] = int(val)
-            elif col in ("check", "wake", "forward"):
+            elif col in ("check", "wake", "forward", "boot"):
                 if val != "-":
                     data[col] = val
             elif col == "net" and kind == "node":
@@ -2968,6 +2971,17 @@ def add_device(path, by, ask, out, now=None, name=None):
                       "(empty = do not wait for it)")
     if host:
         data["check"] = "tcp:%s:%d" % (host, _ask_value(ask, out, "port to check", _check_port_text, "22"))
+    same = sorted(n for n, d in live(inv, "dev").items() if d["mac"] == data["mac"] and d["net"] == data["net"])
+    if same:                                      # another OS of the same machine: which one this entry starts
+        out.write("%s has the same MAC as %s: one machine with more than one OS, one device entry per OS.\n"
+                  % (name, ", ".join(same)))
+        boot = _ask_value(ask, out, "UEFI boot entry of this OS", lambda v: check_boot(v), "",
+                          "(as efibootmgr or bcdedit /enum firmware lists it; empty = none)")
+        if boot:
+            data["boot"] = boot
+        without = [n for n in same if "boot" not in live(inv, "dev")[n]]
+        if without:
+            out.write("  give %s its boot entry too (wol edit, column boot)\n" % ", ".join(without))
     _save_new_entry(path, "dev", name, data, by, now)
     out.write("added device %s\n" % name)
     return name

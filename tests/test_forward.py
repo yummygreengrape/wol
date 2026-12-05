@@ -523,9 +523,9 @@ class EditTableForwardTest(unittest.TestCase):
         net_head = lines[lines.index("[net]") + 1].split()
         dev_head = lines[lines.index("[dev]") + 1].split()
         self.assertEqual(net_head[-2:], ["wake", "forward"])
-        self.assertEqual(dev_head[-1], "forward_port")
+        self.assertEqual(dev_head[-2:], ["forward_port", "boot"])           # (boot came after it, see test_dualboot)
         self.assertRegex(text, r"\nhome +192\.0\.2\.1 +\S+ +192\.0\.2\.255 +- +forward +203\.0\.113\.5:40009\n")
-        self.assertRegex(text, r"\npc +00:00:5e:00:53:10 +home +tcp:192\.0\.2\.10:22 +40010\n")
+        self.assertRegex(text, r"\npc +00:00:5e:00:53:10 +home +tcp:192\.0\.2\.10:22 +40010 +-\n")
         self.assertEqual(wol.table_changes(inv, wol.parse_table(text)), [])   # (nothing is lost by opening and saving)
 
     def test_changed_cells_are_taken(self):
@@ -533,7 +533,7 @@ class EditTableForwardTest(unittest.TestCase):
         text = wol.render_table(inv)
         text = text.replace("forward  203.0.113.5:40009", "-        203.0.113.5:40009")       # back to the current method
         text = re.sub(r"\n(office +198\.51\.100\.1 +\S+ +\S+ +-) +- +-\n", r"\n\1  forward  wol.example.net:9\n", text)
-        text = re.sub(r"\n(nas +00:00:5e:00:53:11 +home +\S+) +-\n", r"\n\1  40011\n", text)
+        text = re.sub(r"\n(nas +00:00:5e:00:53:11 +home +\S+) +- +-\n", r"\n\1  40011  -\n", text)
         edited = wol.parse_table(text)
         self.assertEqual(edited[("net", "home")], dict(NET_HOME, forward="203.0.113.5:40009"))
         self.assertEqual(edited[("net", "office")], dict(NET_HOME, gateway_ip="198.51.100.1", wake="forward",

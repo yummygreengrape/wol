@@ -6,6 +6,7 @@ starts the machine in that OS, asking the other OS to restart into it.
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -178,6 +179,89 @@ class BootRefusedTest(unittest.TestCase):
             self.assertIn("rejected", report["mini"])
             with open(net.paths["laptop"], "rb") as fh:
                 self.assertEqual(fh.read(), before)
+
+
+# ---- asking and the table (DEV-2) ------------------------------------------------
+
+from test_add import _Base  # noqa: E402
+
+
+class AddDeviceBootTest(_Base):
+    """QA-1: wol add device asks for the boot entry when the machine already has a device entry (another OS)."""
+
+    def test_a_second_os_of_the_same_machine_is_asked_for_its_boot_entry(self):
+        # name, MAC (the same as pc), router, check host, check port, boot entry, also a node?
+        status, out, err, prompts = self.run_cli(["add", "device"],
+                                                 ["pc-linux", MAC_PC, "", "192.0.2.11", "", "Fedora", ""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual(wol.live(self.inv(), "dev")["pc-linux"],
+                         {"mac": MAC_PC, "net": "home", "check": "tcp:192.0.2.11:22", "boot": "Fedora"})
+        self.assertIn("UEFI boot entry", prompts[5])
+        self.assertIn("same MAC as pc", out)
+        self.assertIn("give pc its boot entry too", out)                    # the first OS has none yet
+        self.assertEqual(self.leftover, [])
+
+    def test_a_name_with_spaces_and_an_empty_answer(self):
+        status, _, err, _ = self.run_cli(["add", "device"],
+                                         ["pc-win", MAC_PC, "", "192.0.2.12", "", "Windows Boot Manager", ""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual(wol.live(self.inv(), "dev")["pc-win"]["boot"], "Windows Boot Manager")
+        status, _, err, _ = self.run_cli(["add", "device"], ["pc-3", MAC_PC, "", "", "", ""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertNotIn("boot", wol.live(self.inv(), "dev")["pc-3"])
+
+    def test_a_bad_boot_entry_is_asked_again(self):
+        status, out, err, prompts = self.run_cli(["add", "device"],
+                                                 ["pc-linux", MAC_PC, "", "", "Fédora", "x" * (wol.BOOT_MAX + 1), " Fedora\t", ""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual(wol.live(self.inv(), "dev")["pc-linux"]["boot"], "Fedora")
+        self.assertEqual(sum("UEFI boot entry" in p for p in prompts), 3)  # (an answer is stripped, as every answer is)
+        self.assertIn("printable ASCII", out)
+
+    def test_a_device_of_its_own_is_not_asked(self):
+        status, _, err, prompts = self.run_cli(["add", "device"], ["nas", "00:00:5e:00:53:20", "", "192.0.2.30", "", ""])
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertFalse(any("boot" in p for p in prompts))
+        self.assertNotIn("boot", wol.live(self.inv(), "dev")["nas"])
+
+
+class EditTableBootTest(unittest.TestCase):
+    """QA-1: the table shows the boot entry as its last [dev] column and takes it back, spaces and all."""
+
+    def inv(self):
+        return wol.validate_inventory(inventory(entry("net", "home", NET_HOME), entry("dev", "win", DEV_WIN),
+                                                entry("dev", "linux", DEV_LINUX), entry("dev", "nas", dict(DEV_PC, mac="00:00:5e:00:53:11"))), NOW)
+
+    def test_the_column_is_there_and_an_unchanged_table_changes_nothing(self):
+        inv = self.inv()
+        text = wol.render_table(inv)
+        lines = text.splitlines()
+        self.assertEqual(lines[lines.index("[dev]") + 1].split()[-1], "boot")
+        self.assertRegex(text, r"\nwin +\S+ +home +tcp:192\.0\.2\.10:22 +- +Windows Boot Manager\n")
+        self.assertRegex(text, r"\nnas +\S+ +home +\S+ +- +-\n")
+        self.assertEqual(wol.table_changes(inv, wol.parse_table(text)), [])
+
+    def test_changed_cells_are_taken(self):
+        text = wol.render_table(self.inv())
+        text = text.replace("Windows Boot Manager", "Windows  Boot Manager  ")       # (inner spaces are kept)
+        text = re.sub(r"\n(nas +\S+ +home +\S+ +-) +-\n", r"\n\1  ubuntu\n", text)
+        text = re.sub(r"\n(linux +\S+ +home +\S+ +-) +Fedora\n", r"\n\1  -\n", text)
+        edited = wol.parse_table(text)
+        self.assertEqual(edited[("dev", "win")]["boot"], "Windows  Boot Manager")
+        self.assertEqual(edited[("dev", "nas")]["boot"], "ubuntu")
+        self.assertNotIn("boot", edited[("dev", "linux")])
+
+    def test_a_line_without_the_boot_column_is_still_taken(self):
+        text = wol.render_table(self.inv()).replace("\n[node]", "pc2  00:00:5e:00:53:12  home  -  -\n\n[node]")
+        self.assertEqual(wol.parse_table(text)[("dev", "pc2")], {"mac": "00:00:5e:00:53:12", "net": "home"})
+
+    def test_bad_cells_name_the_line(self):
+        for bad in ("Fédora", "x" * (wol.BOOT_MAX + 1)):
+            text = wol.render_table(self.inv()).replace("Fedora", bad, 1)
+            with self.assertRaises(wol.InventoryError) as cm:
+                wol.parse_table(text)
+            self.assertIn("line ", str(cm.exception))
+            self.assertIn("boot must be", str(cm.exception))
 
 
 if __name__ == "__main__":
