@@ -73,19 +73,20 @@ class FieldsTest(unittest.TestCase):
         kept = self.roundtrip(inventory(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_FWD)))
         self.assertEqual(kept["entries"]["dev/pc"]["data"]["forward_port"], 40010)
 
-    def test_what_is_written_is_format_2(self):
+    def test_what_is_written_is_the_current_format(self):
+        # (format 2 when these fields came; format 3 since the boot entry, see test_dualboot)
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "inventory.json")
         wol.save_inventory_file(path, wol.validate_inventory(format_one(entry("net", "home", NET_HOME)), NOW))
         with open(path, "rb") as fh:
-            self.assertEqual(json.loads(fh.read())["format"], 2)
-        self.assertEqual(wol.FORMAT_VERSION, 2)
-        self.assertEqual(wol.empty_inventory()["format"], 2)
+            self.assertEqual(json.loads(fh.read())["format"], wol.FORMAT_VERSION)
+        self.assertGreaterEqual(wol.FORMAT_VERSION, 2)
+        self.assertEqual(wol.empty_inventory()["format"], wol.FORMAT_VERSION)
 
 
 class FormatOneTest(unittest.TestCase):
-    """QA-2: format 1 is read wherever a list comes in, and written as format 2."""
+    """QA-2: format 1 is read wherever a list comes in, and written as the current format (2, then 3)."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -96,15 +97,15 @@ class FormatOneTest(unittest.TestCase):
         with open(self.path, "w") as fh:
             json.dump(obj, fh)
 
-    def test_a_format_1_file_is_read_and_saved_as_format_2(self):
+    def test_a_format_1_file_is_read_and_saved_as_the_current_format(self):
         self.write_raw(format_one(entry("net", "home", NET_HOME), entry("dev", "pc", DEV_PC)))
         inv = wol.load_inventory_file(self.path, NOW)
-        self.assertEqual(inv["format"], 2)
+        self.assertEqual(inv["format"], wol.FORMAT_VERSION)
         self.assertEqual(inv["entries"]["dev/pc"]["data"], DEV_PC)
         wol.save_inventory_file(self.path, wol.set_entry(inv, "net", "home", NET_FWD, "laptop", NOW))
         with open(self.path) as fh:
             saved = json.load(fh)
-        self.assertEqual((saved["format"], saved["entries"]["net/home"]["data"]), (2, NET_FWD))
+        self.assertEqual((saved["format"], saved["entries"]["net/home"]["data"]), (wol.FORMAT_VERSION, NET_FWD))
 
     def test_a_format_1_push_is_merged(self):
         wol.save_inventory_file(self.path, wol.validate_inventory(sample_inventory(), NOW))
@@ -114,7 +115,7 @@ class FormatOneTest(unittest.TestCase):
         self.assertEqual(status, wol.EXIT_OK, out.getvalue())
         with open(self.path) as fh:
             saved = json.load(fh)
-        self.assertEqual(saved["format"], 2)
+        self.assertEqual(saved["format"], wol.FORMAT_VERSION)
         self.assertIn("dev/nas", saved["entries"])
 
     def test_a_format_1_pull_is_merged(self):

@@ -28,7 +28,7 @@ import time
 # Inventory model
 #
 # {
-#   "format": 2,
+#   "format": 3,
 #   "entries": {
 #     "<kind>/<name>": {"kind": ..., "name": ..., "ts": <ms>, "by": <node>,
 #                       "deleted": false, "data": {...}},
@@ -41,14 +41,21 @@ import time
 #
 # Format 2 added the way a router's devices are woken from outside its
 # network (net: "wake", "forward"; dev: "forward_port"). Format 1 lists, from
-# older nodes or older files, are still read (they cannot have those fields);
-# what is written is always format 2, which format 1 nodes refuse.
+# older nodes or older files, are still read (they cannot have those fields).
+#
+# Format 3 added the UEFI boot entry of a device (dev: "boot"): the OS that
+# device entry stands for, on a machine with more than one OS (one device
+# entry per OS, the same MAC). Format 1 and 2 lists are still read (without
+# it); what is written is always format 3, which format 1 and 2 nodes refuse.
 # ---------------------------------------------------------------------------
 
-FORMAT_VERSION = 2
-READ_FORMATS = (1, 2)
+FORMAT_VERSION = 3
+READ_FORMATS = (1, 2, 3)
 WAKE_METHODS = ("relay", "forward")     # relay: ask a node on the network; forward: also the router's forwarded port
 FORMAT_2_FIELDS = {"net": ("wake", "forward"), "dev": ("forward_port",)}
+FORMAT_3_FIELDS = {"dev": ("boot",)}
+BOOT_MAX = 64                           # characters of a boot entry name (dev "boot")
+BOOT_RE = re.compile(r"[ -~]{1,%d}" % BOOT_MAX)
 MAX_INVENTORY_BYTES = 1024 * 1024
 MAX_FUTURE_MS = 24 * 60 * 60 * 1000
 KINDS = ("net", "dev", "node")
@@ -195,6 +202,14 @@ def check_forward(value):
     return "%s:%d" % (check_host(host, "forward host").lower(), check_port(int(port), "forward port"))   # one spelling
 
 
+def check_boot(value):
+    """The name of a UEFI boot entry as the firmware lists it (efibootmgr,
+    bcdedit /enum firmware): printable ASCII, no space at either end."""
+    _need(_is_str(value) and BOOT_RE.fullmatch(value) is not None and value == value.strip(),
+          "boot must be 1-%d printable ASCII characters with no space at either end (got %r)" % (BOOT_MAX, value))
+    return value
+
+
 def wake_method(net):
     """How the devices of this router are woken from outside its network."""
     return net.get("wake", "relay")
@@ -211,8 +226,9 @@ def _exact_keys(data, required, optional=()):
 
 def normalize_data(kind, data, fmt=FORMAT_VERSION):
     """Validate the data of a live entry and return its canonical form.
-    fmt is the format of the list it came in (format 1 had no wake fields)."""
-    new = FORMAT_2_FIELDS.get(kind, ()) if fmt >= 2 else ()
+    fmt is the format of the list it came in (format 1 had no wake fields,
+    format 2 no boot entry)."""
+    new = (FORMAT_2_FIELDS.get(kind, ()) if fmt >= 2 else ()) + (FORMAT_3_FIELDS.get(kind, ()) if fmt >= 3 else ())
     if kind == "net":
         _exact_keys(data, ("gateway_ip", "gateway_mac", "broadcast"), ("port",) + new)
         out = {"gateway_ip": check_ipv4(data["gateway_ip"], "gateway_ip"),
@@ -236,6 +252,8 @@ def normalize_data(kind, data, fmt=FORMAT_VERSION):
             out["check"] = data["check"]
         if "forward_port" in data:
             out["forward_port"] = check_port(data["forward_port"], "forward_port")
+        if "boot" in data:
+            out["boot"] = check_boot(data["boot"])
         return out
     if kind == "node":
         _exact_keys(data, ("ssh", "net", "accept", "os"))
