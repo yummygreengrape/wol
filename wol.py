@@ -4630,9 +4630,110 @@ _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0
                 "version": (0, 0), "add": (1, 1), "remove": (2, 2), "shutdown": (1, 1), "reboot": (1, 1)}
 
 
+# ---- one machine with more than one OS (dev "boot") ----
+#
+# Waking it starts whichever OS the firmware starts first. So `wol <T>` wakes the machine, waits for whichever of
+# its OSes answers first, and if that is another OS S, asks the node S to restart into T (`wol/1 boot T`); then it
+# waits for T. Which OS is up is told by the checks alone, so only devices whose check differs from T's count.
+
+BOOT_ANSWER_MAX = 1000       # characters of a node's answer to a boot request that are shown (sudoers lines)
+
+
+def other_oses(name, inv):
+    """The other OSes of the machine of device <name>, by name: devices with
+    its MAC and router and a check of their own that differs from its
+    check. Empty when <name> has no boot entry or no check: then it is
+    woken as any other device."""
+    devs = live(inv, "dev")
+    target = devs[name]
+    if "boot" not in target or not target.get("check"):
+        return []
+    return sorted(n for n, d in devs.items()
+                  if n != name and (d["mac"], d["net"]) == (target["mac"], target["net"])
+                  and d.get("check") and d["check"] != target["check"])
+
+
+def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, clock, wait_seconds, sync_fn, out, err):
+    """wol <name> for a device that is one OS of a machine with others.
+    Exit status as for any wake: 0 up (or sent, with -n), 1 not up in
+    time, 3 could not be woken or the other OS was not restarted."""
+    devs = live(inv, "dev")
+    check = devs[name]["check"]
+
+    def wait_for(names, what):
+        """The first of names whose check answers, or None after wait_seconds."""
+        out.write("Waiting for %s (up to %ds)" % (what, wait_seconds))
+        out.flush()
+        start = clock()
+        while clock() - start < wait_seconds:
+            for n in names:
+                if check_fn(devs[n]["check"]):
+                    out.write("\n%s is up (%ds).\n" % (n, int(clock() - start)))
+                    return n
+            out.write(".")
+            out.flush()
+            sleep_fn(WAIT_INTERVAL)
+        out.write("\n")
+        return None
+
+    def arrived():
+        if name in live(inv, "node"):             # a woken node catches up with what it missed while off
+            try:
+                _print_sync_problems(sync_fn(), err)
+            except (InventoryError, OSError, UnicodeDecodeError) as exc:
+                err.write("wol: sync after waking %s: %s\n" % (name, exc))
+        return EXIT_OK
+
+    def restart_into(other):
+        """Ask the node <other> to restart into <name>, then wait for <name>."""
+        node = live(inv, "node").get(other)
+        if node is None or not node["accept"]:
+            err.write("wol: %s is up instead of %s (the same machine), and %s; it was not asked to restart\n"
+                      % (other, name, "it is not a node" if node is None else "it does not accept requests"))
+            return EXIT_FAIL
+        out.write("%s is up instead of %s (the same machine): asking %s to restart into %s\n" % (other, name, other, name))
+        out.flush()
+        status, first, _, errtext = transport(node["ssh"], format_request("boot", name))
+        if status == EXIT_OK and first.startswith("OK "):
+            out.write("%s: %s\n" % (other, _clean(first[3:], BOOT_ANSWER_MAX)))
+        elif first.startswith("ERR "):
+            err.write("wol: %s refused: %s\n" % (other, _clean(first[4:], BOOT_ANSWER_MAX)))
+            if first == OLD_VERSION_ANSWER:
+                err.write("     the wol on %s may be an older version that does not know this request; update it\n"
+                          % other)
+            elif first.startswith("ERR boot-off "):
+                err.write("     to let it, run on %s: wol setup boot on\n" % other)
+            return EXIT_FAIL
+        else:                                     # the restart can end the connection before the answer is out
+            err.write("wol: no answer from %s (%s); it may be restarting\n"
+                      % (other, _why_not(other, status, first, errtext)))
+            if not wait:
+                return EXIT_FAIL
+        if not wait:
+            return EXIT_OK
+        if wait_for([name], name) is None:
+            err.write("wol: %s did not come up within %ds.\n" % (name, wait_seconds))
+            return EXIT_TIMEOUT
+        return arrived()
+
+    up = [n for n in others if check_fn(devs[n]["check"])]
+    if up:
+        return restart_into(up[0])
+    status, log = wake_fn(name, inv)
+    for line in log:
+        (out if status == EXIT_OK else err).write(line + "\n")
+    if status != EXIT_OK or not wait:
+        return status
+    first = wait_for([name] + others, "%s or another OS of it (%s)" % (name, ", ".join(others)))
+    if first is None:
+        err.write("wol: %s did not come up within %ds.\n" % (name, wait_seconds))
+        return EXIT_TIMEOUT
+    return arrived() if first == name else restart_into(first)
+
+
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None, transport_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -4862,6 +4963,10 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     if check and check_fn(check):
         stdout.write("%s is already up.\n" % name)
         return EXIT_OK
+    others = other_oses(name, inv)
+    if others:                                    # one machine, more than one OS: it may have to be restarted into it
+        return boot_wake(name, inv, others, wait, wake_fn, transport_fn or ssh_transport, check_fn, sleep_fn, clock,
+                         wait_seconds, sync_fn, stdout, stderr)
 
     status, log = wake_fn(name, inv)
     for line in log:

@@ -651,5 +651,221 @@ class LinuxSetupTest(_Switches):
             self.turn("boot", False)
 
 
+
+class FakeMachine:
+    """One PC with Windows (check .10) and Linux (check .11). Woken, it starts `first`; a node asked
+    `wol/1 boot X` restarts into X after `restart_checks` more checks."""
+
+    CHECKS = {"tcp:192.0.2.10:22": "win", "tcp:192.0.2.11:22": "linux"}
+
+    def __init__(self, running=None, first="linux", boot_after=2, restart_checks=2, answer=None, wake_status=None):
+        self.running, self.first = running, first
+        self.boot_after, self.restart_checks = boot_after, restart_checks
+        self.answer, self.wake_status = answer, wake_status
+        self.events, self.countdown, self.next_os = [], None, None
+
+    def tick(self):
+        if self.countdown is not None:
+            self.countdown -= 1
+            if self.countdown <= 0:
+                self.running, self.countdown = self.next_os, None
+
+    def check_fn(self, check):
+        self.tick()
+        return self.running is not None and self.CHECKS.get(check) == self.running
+
+    def wake_fn(self, name, inv):
+        self.events.append("wake:" + name)
+        if self.wake_status is not None:
+            return self.wake_status, ["wol: could not wake %s" % name]
+        if self.running is None:
+            self.countdown, self.next_os = self.boot_after, self.first
+        return wol.EXIT_OK, ["sent %s" % name]
+
+    def transport(self, dest, request, body=b""):
+        self.events.append("%s %s" % (dest, request))
+        if self.answer is not None:
+            return self.answer
+        target = request.split()[-1]
+        self.countdown, self.next_os = self.restart_checks, target
+        return wol.EXIT_OK, "OK next start: x; restarting", b"", ""
+
+
+NODE_WIN = {"ssh": "user@192.0.2.10", "net": "home", "accept": True, "os": "windows"}
+NODE_LINUX = {"ssh": "user@192.0.2.11", "net": "home", "accept": True, "os": "linux"}
+
+
+class _Wake(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        p = mock.patch.dict(os.environ, {"WOL_CONFIG_DIR": self.tmp})
+        p.start()
+        self.addCleanup(p.stop)
+        self.entries = [entry("net", "home", NET_HOME), entry("net", "office", NET_OFFICE),
+                        entry("dev", "win", DEV_WIN), entry("dev", "linux", DEV_LINUX),
+                        entry("node", "win", NODE_WIN), entry("node", "linux", NODE_LINUX),
+                        entry("node", "mini", NODE_MINI)]
+        self.save()
+
+    def save(self, *more):
+        wol.save_inventory_file(wol.inventory_path(), wol.validate_inventory(inventory(*(self.entries + list(more))), NOW))
+
+    def run_cli(self, machine, *argv, wait_seconds=30):
+        out, err = io.StringIO(), io.StringIO()
+        t = {"now": 0.0}
+        status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=lambda: machine.events.append("sync") or [],
+                          wake_fn=machine.wake_fn, check_fn=machine.check_fn, transport_fn=machine.transport,
+                          sleep_fn=lambda s: t.__setitem__("now", t["now"] + s), clock=lambda: t["now"],
+                          wait_seconds=wait_seconds)
+        return status, out.getvalue(), err.getvalue()
+
+
+BOOT_WIN = "user@192.0.2.11 wol/1 boot win"
+BOOT_LINUX = "user@192.0.2.10 wol/1 boot linux"
+
+
+class WakeIntoTest(_Wake):
+    """QA-3, QA-4: wol <T> on a machine with two OSes."""
+
+    def test_already_up(self):
+        m = FakeMachine(running="win")
+        status, out, _ = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("win is already up", out)
+        self.assertEqual(m.events, ["sync"])
+
+    def test_the_other_os_is_up_so_it_is_restarted(self):
+        for want, other, request in (("win", "linux", BOOT_WIN), ("linux", "win", BOOT_LINUX)):
+            m = FakeMachine(running=other)
+            status, out, err = self.run_cli(m, want)
+            self.assertEqual(status, wol.EXIT_OK, err)
+            self.assertEqual(m.events[:2], ["sync", request])                # no magic packet
+            self.assertNotIn("wake:" + want, m.events)
+            self.assertIn("asking %s to restart into %s" % (other, want), out)
+            self.assertIn("%s is up" % want, out)
+            self.assertEqual(m.events[-1], "sync")                          # a node that came up: synced again
+
+    def test_off_wakes_and_the_first_os_is_the_one(self):
+        m = FakeMachine(first="win")
+        status, out, _ = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win"])
+        self.assertIn("Waiting for win or another OS of it (linux)", out)
+
+    def test_off_wakes_into_the_other_os_and_then_restarts(self):
+        m = FakeMachine(first="linux")
+        status, out, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win", BOOT_WIN])
+        self.assertIn("linux is up", out)
+        self.assertIn("win is up", out)
+
+    def test_each_stage_has_its_own_wait(self):
+        # 8 checks to the first OS and 8 more to the restart: more than one 30s wait (3s per check), less than two.
+        m = FakeMachine(first="linux", boot_after=16, restart_checks=8)
+        status, _, err = self.run_cli(m, "win", wait_seconds=30)
+        self.assertEqual(status, wol.EXIT_OK, err)
+
+    def test_nothing_answers(self):
+        m = FakeMachine(boot_after=10 ** 6)
+        status, _, err = self.run_cli(m, "win", wait_seconds=9)
+        self.assertEqual(status, wol.EXIT_TIMEOUT)
+        self.assertIn("did not come up within 9s", err)
+        self.assertNotIn(BOOT_WIN, m.events)
+
+    def test_the_restart_does_not_bring_it_up_in_time(self):
+        m = FakeMachine(running="linux", restart_checks=10 ** 6)
+        status, _, err = self.run_cli(m, "win", wait_seconds=9)
+        self.assertEqual(status, wol.EXIT_TIMEOUT)
+        self.assertIn("win did not come up within 9s", err)
+
+    def test_no_wait(self):
+        m = FakeMachine(first="linux")                                       # off: the magic packet only
+        status, _, _ = self.run_cli(m, "-n", "win")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win"])
+        m = FakeMachine(running="linux")                                     # the other OS up: the request only
+        status, out, _ = self.run_cli(m, "-n", "win")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual([e for e in m.events if e != "sync"], [BOOT_WIN])
+        self.assertNotIn("Waiting", out)
+
+    def test_the_wake_fails(self):
+        m = FakeMachine(wake_status=wol.EXIT_FAIL)
+        status, _, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could not wake win", err)
+
+
+class WakeIntoRefusedTest(_Wake):
+    """QA-4: when the other OS cannot be restarted, the reason and exit 3; no magic packet."""
+
+    def test_refused(self):
+        for first, extra in (("ERR boot-off restarting into another OS is turned off on this node", "wol setup boot on"),
+                             (wol.OLD_VERSION_ANSWER, "older version"),
+                             ("ERR boot-not-allowed sudo -n ... Add these lines: " + "x" * 400 + " END", " END")):
+            m = FakeMachine(running="linux", answer=(wol.EXIT_FAIL, first, b"", ""))
+            status, _, err = self.run_cli(m, "win")
+            self.assertEqual(status, wol.EXIT_FAIL, first)
+            self.assertIn("linux refused", err)
+            self.assertIn(extra, err)                                        # long answers are shown whole
+            self.assertNotIn("wake:win", m.events)
+
+    def test_not_a_node(self):
+        self.entries = [e for e in self.entries if e != entry("node", "linux", NODE_LINUX)]
+        self.save()
+        m = FakeMachine(running="linux")
+        status, _, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("it is not a node", err)
+        self.assertEqual(m.events, ["sync"])
+
+    def test_a_node_that_takes_no_requests(self):
+        self.entries[5] = entry("node", "linux", dict(NODE_LINUX, accept=False))
+        self.save()
+        m = FakeMachine(running="linux")
+        status, _, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("does not accept requests", err)
+
+    def test_no_answer_may_be_the_restart(self):
+        m = FakeMachine(running="linux", answer=(255, "", b"", "Connection closed by remote host"))
+        m.countdown, m.next_os = 3, "win"                                    # it was restarting all the same
+        status, _, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertIn("may be restarting", err)
+        m = FakeMachine(running="linux", answer=(255, "", b"", ""))
+        self.assertEqual(self.run_cli(m, "-n", "win")[0], wol.EXIT_FAIL)
+
+
+class WakeAsBeforeTest(_Wake):
+    """AC-3 and the assumptions: what is not one OS of a machine with others is woken as before."""
+
+    def plain(self, name, *more, running=None):
+        self.save(*more)
+        m = FakeMachine(first="linux", running=running)
+        status, out, err = self.run_cli(m, "-n", name)
+        return m, out
+
+    def test_without_a_boot_entry(self):
+        for running in (None, "linux"):                                    # off, or another OS of it up: as before
+            m, _ = self.plain("pc2", entry("dev", "pc2", dict(DEV_PC, check="tcp:192.0.2.12:22")), running=running)
+            self.assertEqual([e for e in m.events if e != "sync"], ["wake:pc2"], running)
+
+    def test_other_oses(self):
+        inv = wol.load_inventory_file(wol.inventory_path(), NOW)
+        self.assertEqual(wol.other_oses("win", inv), ["linux"])
+        self.save(entry("dev", "away", dict(DEV_LINUX, net="office", check="tcp:192.0.2.12:22")),     # another router
+                  entry("dev", "twin", dict(DEV_LINUX, check=DEV_WIN["check"])),                     # the same check
+                  entry("dev", "blind", dict(DEV_LINUX, check="")),                                  # no check
+                  entry("dev", "other", dict(DEV_LINUX, mac="00:00:5e:00:53:11", check="tcp:192.0.2.13:22")))
+        inv = wol.load_inventory_file(wol.inventory_path(), NOW)
+        self.assertEqual(wol.other_oses("win", inv), ["linux"])
+        self.save(entry("dev", "nocheck", dict(DEV_WIN, check="")))
+        inv = wol.load_inventory_file(wol.inventory_path(), NOW)
+        self.assertEqual(wol.other_oses("nocheck", inv), [])
+
+
 if __name__ == "__main__":
     unittest.main()
