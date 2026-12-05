@@ -1543,34 +1543,37 @@ def linux_boot_setup_text(me=None, load_inv=None, query=None, user=None):
                              "".join("(%s)\n" % n for n in notes))
 
 
-_BCD_FIELD = re.compile(r"(?:\S(?:.*?\S)?[ \t]{2,}|\S+[ \t])(\S.*)", re.ASCII)
+_BCD_FIELD = re.compile(r"(\S(?:.*?\S)?)[ \t]{2,}(\S.*)|(\S+)[ \t](\S.*)", re.ASCII)
 _BCD_BOOT_ID = re.compile(r"\{(?:fwbootmgr|bootmgr|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\}",
                           re.ASCII | re.IGNORECASE)
 
 
 def parse_bcd_firmware(text):
-    """[(identifier, field values)] from bcdedit /enum firmware. Field names
-    and block titles can be localized; the identifier is the first field."""
+    """[(identifier, [(field label, verbatim value)])] from bcdedit.
+    The first field is the identifier in every language. Its value column
+    distinguishes padding from spaces at the beginning of later values."""
     entries = []
     for block in re.split(r"\n[ \t]*\n", text.replace("\r\n", "\n")):
         lines = block.strip("\n").split("\n")
         if len(lines) < 3 or not re.fullmatch(r"-+", lines[1]):
             continue
         first = _BCD_FIELD.fullmatch(lines[2])
-        if first and _BCD_BOOT_ID.fullmatch(first[1]):
-            values = [field[1] for line in lines[3:] if (field := _BCD_FIELD.fullmatch(line))]
-            entries.append((first[1], values))
+        if not first:
+            continue
+        id_group = 2 if first[2] is not None else 4
+        ident, column = first[id_group], first.start(id_group)
+        if not _BCD_BOOT_ID.fullmatch(ident):
+            continue
+        fields = []
+        for line in lines[3:]:
+            if not line or line[0] in " \t":
+                continue                       # continuation of a multi-value field
+            if len(line) > column and line[column - 1] in " \t":
+                fields.append((line[:column].rstrip(" \t"), line[column:]))
+            elif field := _BCD_FIELD.fullmatch(line):
+                fields.append((field[1], field[2]) if field[2] is not None else (field[3], field[4]))
+        entries.append((ident, fields))
     return entries
-
-
-def _bcd_firmware_name(values):
-    # After the identifier: the device, the absolute EFI path if present,
-    # then the description. Additional fields follow it on {bootmgr}.
-    if len(values) >= 2:
-        index = 2 if values[1].startswith("\\") else 1
-        if len(values) > index:
-            return values[index]
-    return None
 
 
 @contextlib.contextmanager
@@ -1622,22 +1625,29 @@ def _windows_boot_next_locked(boot):
         raise RequestError("query-failed", "bcdedit /enum firmware output is too long to check all entries", EXIT_FAIL)
     # Boot names are printable ASCII. Keep every byte when comparing against localized output.
     entries = parse_bcd_firmware(listing.decode("latin-1"))
-    managers = [values for ident, values in entries if ident.lower() == "{fwbootmgr}"]
+    managers = [[value for _, value in fields] for ident, fields in entries if ident.lower() == "{fwbootmgr}"]
     # The manager lists an ID-valued display order, then an ID-valued boot
     # sequence only when a one-time boot is set. Continuation lines are ignored.
     if len(managers) != 1 or not managers[0] or not _BCD_BOOT_ID.fullmatch(managers[0][0]):
         raise RequestError("query-failed", "bcdedit did not show the firmware boot manager's display order", EXIT_FAIL)
     if any(_BCD_BOOT_ID.fullmatch(value) for value in managers[0][1:]):
         raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
-    applications = [(ident, values) for ident, values in entries if ident.lower() != "{fwbootmgr}"]
-    found = [ident for ident, values in applications if boot in values]
+    # In the Windows Boot Manager's block, device and absolute path precede
+    # the description. Learn its label there and use it in every block so
+    # that application descriptions can look like paths or other BCD values.
+    bootmgr = [fields for ident, fields in entries if ident.lower() == "{bootmgr}"]
+    if len(bootmgr) != 1 or len(bootmgr[0]) < 3 or not bootmgr[0][1][1].startswith("\\"):
+        raise RequestError("query-failed", "bcdedit did not show the Windows Boot Manager's description", EXIT_FAIL)
+    description = bootmgr[0][2][0]
+    found = [(ident, fields) for ident, fields in entries if ident.lower() != "{fwbootmgr}"
+             and any(value == boot for _, value in fields)]
     if not found:
         raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (bcdedit)" % boot, EXIT_FAIL)
     if len(found) != 1:
         raise RequestError("no-boot-entry", "the firmware has %d boot entries named %s (bcdedit)" % (len(found), boot),
                            EXIT_FAIL)
-    ident = found[0]
-    if not any(entry_id == ident and _bcd_firmware_name(values) == boot for entry_id, values in applications):
+    ident, fields = found[0]
+    if [value for label, value in fields if label == description] != [boot]:
         raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (bcdedit)" % boot, EXIT_FAIL)
     try:
         status, _, _ = run_query([bcdedit, "/set", "{fwbootmgr}", "bootsequence", ident], env)

@@ -672,9 +672,12 @@ class WindowsBootTest(_Switches):
             return self.serve("wol/1 boot " + target, os_name="windows", switch=False)
 
     def test_selects_one_entry_then_restarts(self):
-        for listing in (BCD_LIST, BCD_LIST.replace("identifier", "identifiant").replace(
-                "description", "nom affich\xe9").replace("Firmware Application", "Application du micrologiciel").replace(
-                "\n", "\r\n")):
+        translated = {"identifier": "identifiant", "description": "nom affich\xe9", "device": "p\xe9riph\xe9rique"}
+        localized = "\r\n".join(translated.get(line[:24].rstrip(), line[:24].rstrip()).ljust(24) + line[24:]
+                                if len(line) > 24 and line[23] == " " and line[0] != " " else line
+                                for line in BCD_LIST.replace("Firmware Application", "Application du micrologiciel")
+                                .split("\n"))
+        for listing in (BCD_LIST, localized):
             with self.subTest(listing=listing):
                 status, out = self.boot(listing)
                 self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Fedora (%s); restarting\n" % BCD_ID))
@@ -691,12 +694,15 @@ class WindowsBootTest(_Switches):
 
     def test_missing_or_ambiguous_values_only_list_entries(self):
         for listing in (BCD_LIST.replace("description             Fedora", "description             fedora"),
+                        BCD_LIST.replace("description             Fedora", "description              Fedora"),
                         BCD_LIST.replace("description             Fedora", "description             Fedora "),
                         BCD_LIST.replace("description             Fedora", "description             Fedora\x85text"),
                         BCD_LIST.replace("Firmware Application (101fffff)", "Fedora").replace(
                             "description             Fedora", "description             other"),
                         BCD_LIST.replace("description             Fedora", "                        Fedora"),
-                        BCD_LIST.replace("path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi", "path Fedora"),
+                        BCD_LIST + "\nFirmware Application\n--------------------\n"
+                        "identifier              {22345678-1234-1234-1234-123456789abc}\n"
+                        "path                    Fedora\ndescription             Other\n",
                         BCD_LIST.replace("device                  partition=\\Device\\HarddiskVolume5",
                                          "description             Fedora").replace(
                             "description             Windows Boot Manager", "description             Fedora")):
@@ -738,6 +744,16 @@ class WindowsBootTest(_Switches):
                 self.assertEqual(status, wol.EXIT_FAIL)
                 self.assertTrue(out.startswith("ERR no-boot-entry "), out)
                 self.assertEqual(self.ran, [self.enum])
+
+    def test_a_description_that_looks_like_a_path_is_still_a_description(self):
+        listing = BCD_LIST.replace("path                    \\EFI\\fedora\\shimx64.efi\n", "").replace(
+            "description             Fedora", "description             \\test\nlocale                  en-XZ")
+        for value, result in ((r"\test", wol.EXIT_OK), ("en-XZ", wol.EXIT_FAIL)):
+            with self.subTest(value=value):
+                self.save(inventory(entry("net", "home", NET_HOME), entry("dev", "win", DEV_WIN),
+                                    entry("dev", "linux", dict(DEV_LINUX, boot=value))))
+                self.assertEqual(self.boot(listing)[0], result)
+                self.assertEqual(self.ran, [self.enum, self.select, self.restart] if result == wol.EXIT_OK else [self.enum])
 
     def test_timed_out_selection_is_cleared_without_restarting(self):
         timeout = wol.QueryTimeout("query-failed", "bcdedit.exe did not answer", wol.EXIT_FAIL)
