@@ -1544,7 +1544,8 @@ def linux_boot_setup_text(me=None, load_inv=None, query=None, user=None):
 
 
 _BCD_FIELD = re.compile(r"(?:\S(?:.*?\S)?[ \t]{2,}|\S+[ \t])(\S.*)", re.ASCII)
-_BCD_BOOT_ID = re.compile(r"\{(?:bootmgr|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\}", re.ASCII | re.IGNORECASE)
+_BCD_BOOT_ID = re.compile(r"\{(?:fwbootmgr|bootmgr|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\}",
+                          re.ASCII | re.IGNORECASE)
 
 
 def parse_bcd_firmware(text):
@@ -1562,6 +1563,39 @@ def parse_bcd_firmware(text):
     return entries
 
 
+def _bcd_firmware_name(values):
+    # After the identifier: the device, the absolute EFI path if present,
+    # then the description. Additional fields follow it on {bootmgr}.
+    if len(values) >= 2:
+        index = 2 if values[1].startswith("\\") else 1
+        if len(values) > index:
+            return values[index]
+    return None
+
+
+@contextlib.contextmanager
+def _windows_boot_lock():
+    """One wol process at a time may check and write the machine's boot sequence."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = k32.CreateMutexW(None, False, r"Global\wol-firmware-boot")
+    error = ctypes.get_last_error()
+    if not handle:
+        raise RequestError("boot-busy", "cannot reserve the firmware boot sequence (Windows error %d)" % error,
+                           EXIT_FAIL)
+    try:
+        if error == 183:  # ERROR_ALREADY_EXISTS: another request holds a handle to this object
+            raise RequestError("boot-busy", "another wol request is changing the next start", EXIT_FAIL)
+        yield
+    finally:
+        k32.CloseHandle(handle)
+
+
 def _windows_clear_next(query, bcdedit, env, boot):
     try:
         status, _, _ = query([bcdedit, "/deletevalue", "{fwbootmgr}", "bootsequence"], env)
@@ -1573,6 +1607,11 @@ def _windows_clear_next(query, bcdedit, env, boot):
 
 
 def windows_boot_next(boot):
+    with _windows_boot_lock():
+        return _windows_boot_next_locked(boot)
+
+
+def _windows_boot_next_locked(boot):
     paths, env = system_programs("windows")
     bcdedit = paths["bcdedit"]
     status, listing, _ = run_query([bcdedit, "/enum", "firmware"], env)
@@ -1582,13 +1621,24 @@ def windows_boot_next(boot):
     if len(listing) >= QUERY_OUTPUT_LIMIT:
         raise RequestError("query-failed", "bcdedit /enum firmware output is too long to check all entries", EXIT_FAIL)
     # Boot names are printable ASCII. Keep every byte when comparing against localized output.
-    found = [ident for ident, values in parse_bcd_firmware(listing.decode("latin-1")) if boot in values]
+    entries = parse_bcd_firmware(listing.decode("latin-1"))
+    managers = [values for ident, values in entries if ident.lower() == "{fwbootmgr}"]
+    # The manager lists an ID-valued display order, then an ID-valued boot
+    # sequence only when a one-time boot is set. Continuation lines are ignored.
+    if len(managers) != 1 or not managers[0] or not _BCD_BOOT_ID.fullmatch(managers[0][0]):
+        raise RequestError("query-failed", "bcdedit did not show the firmware boot manager's display order", EXIT_FAIL)
+    if any(_BCD_BOOT_ID.fullmatch(value) for value in managers[0][1:]):
+        raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
+    applications = [(ident, values) for ident, values in entries if ident.lower() != "{fwbootmgr}"]
+    found = [ident for ident, values in applications if boot in values]
     if not found:
         raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (bcdedit)" % boot, EXIT_FAIL)
     if len(found) != 1:
         raise RequestError("no-boot-entry", "the firmware has %d boot entries named %s (bcdedit)" % (len(found), boot),
                            EXIT_FAIL)
     ident = found[0]
+    if not any(entry_id == ident and _bcd_firmware_name(values) == boot for entry_id, values in applications):
+        raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (bcdedit)" % boot, EXIT_FAIL)
     try:
         status, _, _ = run_query([bcdedit, "/set", "{fwbootmgr}", "bootsequence", ident], env)
     except QueryTimeout as exc:

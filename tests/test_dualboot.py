@@ -3,6 +3,7 @@ each with the UEFI boot entry of its OS ("boot", list format 3). `wol <one>`
 starts the machine in that OS, asking the other OS to restart into it.
 """
 
+import contextlib
 import io
 import json
 import os
@@ -611,6 +612,7 @@ displayorder            {bootmgr}
 Windows Boot Manager
 --------------------
 identifier              {bootmgr}
+device                  partition=\\Device\\HarddiskVolume1
 path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi
 description             Windows Boot Manager
 
@@ -665,6 +667,7 @@ class WindowsBootTest(_Switches):
             return reboot
 
         with mock.patch.object(wol, "_win_values", lambda: self.win_values), \
+                mock.patch.object(wol, "_windows_boot_lock", contextlib.nullcontext), \
                 mock.patch.object(wol, "run_query", query), mock.patch.object(wol, "run_power", power):
             return self.serve("wol/1 boot " + target, os_name="windows", switch=False)
 
@@ -718,6 +721,24 @@ class WindowsBootTest(_Switches):
         self.assertIn("too long to check all entries", out)
         self.assertEqual(self.ran, [self.enum])
 
+    def test_pending_firmware_sequence_is_not_overwritten_or_cleared(self):
+        listing = BCD_LIST.replace("\n\nWindows Boot Manager", "\nordre de d\xe9marrage    " + BCD_ID +
+                                   "\n\nWindows Boot Manager")
+        status, out = self.boot(listing, reboot=1190)
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertTrue(out.startswith("ERR boot-pending "), out)
+        self.assertEqual(self.ran, [self.enum])
+
+    def test_path_or_device_alone_is_not_a_boot_entry_name(self):
+        for value in (r"\EFI\Microsoft\Boot\bootmgfw.efi", r"partition=\Device\HarddiskVolume1"):
+            with self.subTest(value=value):
+                self.save(inventory(entry("net", "home", NET_HOME), entry("dev", "win", DEV_WIN),
+                                    entry("dev", "linux", dict(DEV_LINUX, boot=value))))
+                status, out = self.boot()
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertTrue(out.startswith("ERR no-boot-entry "), out)
+                self.assertEqual(self.ran, [self.enum])
+
     def test_timed_out_selection_is_cleared_without_restarting(self):
         timeout = wol.QueryTimeout("query-failed", "bcdedit.exe did not answer", wol.EXIT_FAIL)
         status, out = self.boot(select=timeout)
@@ -744,6 +765,17 @@ class WindowsBootTest(_Switches):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertTrue(out.startswith("ERR power-unknown "), out)
         self.assertEqual(self.ran, [self.enum, self.select, self.restart])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows needs a machine-wide mutex")
+class WindowsBootLockTest(unittest.TestCase):
+    def test_a_second_request_cannot_enter_until_the_first_leaves(self):
+        with wol._windows_boot_lock():
+            with self.assertRaisesRegex(wol.RequestError, "another wol request"):
+                with wol._windows_boot_lock():
+                    self.fail("entered while another request held the mutex")
+        with wol._windows_boot_lock():
+            pass
 
 
 class EfiListTest(unittest.TestCase):
