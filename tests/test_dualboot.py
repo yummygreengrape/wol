@@ -857,14 +857,45 @@ class WakeAsBeforeTest(_Wake):
         inv = wol.load_inventory_file(wol.inventory_path(), NOW)
         self.assertEqual(wol.other_oses("win", inv), ["linux"])
         self.save(entry("dev", "away", dict(DEV_LINUX, net="office", check="tcp:192.0.2.12:22")),     # another router
-                  entry("dev", "twin", dict(DEV_LINUX, check=DEV_WIN["check"])),                     # the same check
                   entry("dev", "blind", dict(DEV_LINUX, check="")),                                  # no check
                   entry("dev", "other", dict(DEV_LINUX, mac="00:00:5e:00:53:11", check="tcp:192.0.2.13:22")))
         inv = wol.load_inventory_file(wol.inventory_path(), NOW)
         self.assertEqual(wol.other_oses("win", inv), ["linux"])
+        self.save(entry("dev", "twin", dict(DEV_LINUX, check=DEV_WIN["check"])))      # T's check: none of it applies
+        inv = wol.load_inventory_file(wol.inventory_path(), NOW)
+        self.assertEqual((wol.other_oses("win", inv), wol.other_oses("twin", inv)), ([], []))
+        self.assertEqual(wol.other_oses("linux", inv), [])                            # win and twin cannot be told apart
+        self.save(entry("dev", "twin", dict(DEV_LINUX, check=DEV_WIN["check"])),
+                  entry("dev", "third", dict(DEV_LINUX, boot="Third", check="tcp:192.0.2.14:22")))
+        inv = wol.load_inventory_file(wol.inventory_path(), NOW)
+        self.assertEqual(wol.other_oses("linux", inv), ["third"])
         self.save(entry("dev", "nocheck", dict(DEV_WIN, check="")))
         inv = wol.load_inventory_file(wol.inventory_path(), NOW)
         self.assertEqual(wol.other_oses("nocheck", inv), [])
+
+
+
+class WakeOutputAsBeforeTest(_Wake):
+    """QA-3: the whole output and exit status of the four cases, with another OS of the machine up."""
+
+    def test_the_four_cases(self):
+        self.save(entry("dev", "pc2", dict(DEV_PC, check="tcp:192.0.2.12:22")),                    # no boot entry
+                  entry("dev", "lone", dict(DEV_LINUX, mac="00:00:5e:00:53:11", boot="Lone",       # no other OS
+                                            check="tcp:192.0.2.13:22")),
+                  entry("dev", "blind", dict(DEV_WIN, boot="Blind", check="")),                    # no check
+                  entry("dev", "twin", dict(DEV_WIN, boot="Twin", check="tcp:192.0.2.15:22")),     # check of
+                  entry("dev", "twin2", dict(DEV_WIN, boot="Twin2", check="tcp:192.0.2.15:22")))   # another OS
+        waited = "Waiting for {0} (up to 9s)...\n"
+        for name, status, out, err in (
+                ("pc2", wol.EXIT_TIMEOUT, "sent pc2\n" + waited.format("pc2"), "wol: pc2 did not come up within 9s.\n"),
+                ("lone", wol.EXIT_TIMEOUT, "sent lone\n" + waited.format("lone"),
+                 "wol: lone did not come up within 9s.\n"),
+                ("blind", wol.EXIT_OK, "sent blind\n(no check for blind; not waiting)\n", ""),
+                ("twin", wol.EXIT_TIMEOUT, "sent twin\n" + waited.format("twin"),
+                 "wol: twin did not come up within 9s.\n")):
+            m = FakeMachine(running="linux")
+            self.assertEqual(self.run_cli(m, name, wait_seconds=9), (status, out, err), name)
+            self.assertEqual([e for e in m.events if e != "sync"], ["wake:" + name], name)
 
 
 if __name__ == "__main__":

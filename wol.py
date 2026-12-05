@@ -4641,16 +4641,20 @@ BOOT_ANSWER_MAX = 1000       # characters of a node's answer to a boot request t
 
 def other_oses(name, inv):
     """The other OSes of the machine of device <name>, by name: devices with
-    its MAC and router and a check of their own that differs from its
-    check. Empty when <name> has no boot entry or no check: then it is
-    woken as any other device."""
+    its MAC and router and a check of their own. Empty when <name> has no
+    boot entry or no check, or shares its check with one of them (then the
+    checks cannot tell which OS is up): then it is woken as any other
+    device. Two of the others with the same check are left out."""
     devs = live(inv, "dev")
     target = devs[name]
     if "boot" not in target or not target.get("check"):
         return []
-    return sorted(n for n, d in devs.items()
-                  if n != name and (d["mac"], d["net"]) == (target["mac"], target["net"])
-                  and d.get("check") and d["check"] != target["check"])
+    same = {n: d["check"] for n, d in devs.items()
+            if n != name and (d["mac"], d["net"]) == (target["mac"], target["net"]) and d.get("check")}
+    checks = list(same.values())
+    if target["check"] in checks:
+        return []
+    return sorted(n for n, c in same.items() if checks.count(c) == 1)
 
 
 def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, clock, wait_seconds, sync_fn, out, err):
