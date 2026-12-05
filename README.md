@@ -17,7 +17,7 @@ A powered-off NIC does not answer ARP, so unicast WoL, and port forwarding to th
 entry expires. Port forwarding to the LAN's broadcast address does not have that problem, where the router allows it (see
 "Wake through port forwarding").
 
-Requires Python 3.9+ (standard library only) and OpenSSH on every node. Used on macOS and Windows; Linux is supported in the code but has not been run on a real node.
+Requires Python 3.9+ (standard library only) and OpenSSH on every node. Supports macOS, Windows, and Linux.
 
 ## Terms
 
@@ -158,10 +158,32 @@ What opening that port means: anyone on the internet can send packets to it, so 
 your devices (they only wake; nothing answers). The packet carries the device's MAC address unencrypted across
 the internet. A relay over ssh has neither.
 
-These fields came with list format 2 (wol 0.3.0). Format 2 nodes still read lists from format 1 nodes, but a
-format 1 node (wol 0.2.x) refuses what format 2 nodes send it ("update wol on the older node", shown in the
-`sync:` line), so update every node. Until then, a router or device entry changed on a 0.2.x node replaces the
-newer entry without its forwarding fields (they have to be entered again).
+These fields first appeared in list format 2 (wol 0.3.0).
+
+## Wake into a specific OS
+
+Starting with wol 0.4.0, `wol <name>` can wake a dual-boot PC into the Windows or Linux OS named by that device.
+
+1. Use `wol add device` or `wol edit` to give each OS its own device entry and name. Give both entries the same
+   MAC and router. Each `check` must answer only while its own OS is running, for example via separate IP addresses.
+2. Set the `boot` field on both entries to the exact firmware entry name (for example `Windows Boot Manager`
+   or `Fedora`). Use 1–64 printable ASCII characters without leading or trailing spaces. To list the entries,
+   run `efibootmgr` on Linux or `bcdedit /enum firmware` in a Windows administrator session.
+3. Register each OS as a wol node under its device name, then run `wol setup boot on` as the account that
+   receives wol requests on both OSes. This switch starts off and is independent of `wol setup power`.
+   On Windows that account must run `bcdedit` with administrator privileges. On Linux, use
+   `sudo visudo -f /etc/sudoers.d/wol-boot` to add the lines printed by `wol setup boot on` for that account and boot
+   entry number. They allow the exact next-boot selection, its removal, and reboot through `sudo -n`. Recheck
+   the number after firmware changes and update the lines if it changes.
+
+**If the other OS is running, wol asks it to restart without prompting. Save open work first.** The request
+sets the firmware entry for the next boot only. If the PC is off, wol sends a magic packet and checks which OS
+comes up first. With `-n`, it sends just the magic packet when both OSes are down, or sends the restart request
+without waiting if the other OS is already up. macOS nodes can send these requests to Windows and Linux nodes.
+
+wol 0.4.0 writes list format 3 and reads formats 1 and 2. Older nodes refuse a format 3 list and the `sync:` line
+says to update wol on the older node. Update every node before editing the new fields, since an edit of the same
+device from an older node can replace the newer entry without those fields.
 
 ## Add a node
 
@@ -226,6 +248,8 @@ wol setup authorize <public key>                                on the receiving
 wol setup trust <node>                                          first contact: records and shows the host key
 wol setup power [on|off]                                        on a node: whether it takes shutdown and reboot
                                                                 requests from the other nodes (off until turned on)
+wol setup boot [on|off]                                         on a node: whether it can restart into another OS
+                                                                of the same machine (off until turned on)
 wol setup path                                                  put ~/.local/bin on the PATH of every shell
 ```
 
@@ -241,7 +265,8 @@ a name in `~/.config/wol/node` and add it under `[node]` with `wol edit`.
 
 What a holder of a node's wol key can ask another node for, and nothing else: wake a device on that node's network,
 read the list, send a list to be merged, be told who is logged in there (names and kinds of session, and whether
-the node takes the next request), and shut that node down or restart it. Shutdown and restart are answered only by
+the node takes the next request), shut that node down or restart it, and request a one-time restart into another OS
+if `wol setup boot on` was run there. Ordinary shutdown and restart are answered only by
 a node on which they were turned on with `wol setup power on`, run as that node's own account (the switch is a file
 in that account's home, `~/.config/wol/power`; the wol key cannot set it and it is not part of the shared list).
 The switch belongs to the account, not to the machine: the command always shows the file it looked at, and run as
@@ -291,7 +316,7 @@ python3 tools/leak_check.py
 
 wol 은 **여러 네트워크에 흩어진 장비를 어디서든 켜는 Wake-on-LAN 명령**이에요. `wol <이름>` 을 실행하면 장비와 같은
 LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 곳에 있을 때는 그 LAN 에 있는 노드에게 SSH 로 대신 보내 달라고
-요청해요. Python 3.9 이상(표준 라이브러리만)과 OpenSSH 가 모든 노드에 있어야 하고, macOS 와 Windows 에서 쓰고 있어요.
+요청해요. macOS·Windows·Linux 를 지원하고, 모든 노드에 Python 3.9 이상(표준 라이브러리만)과 OpenSSH 가 있어야 해요.
 
 - **매직 패킷은 장비 IP 가 아니라 브로드캐스트 주소로 보냅니다.** 꺼진 NIC 는 ARP 에 답하지 않아서, 보내는 쪽이나
   라우터의 ARP 항목이 만료되면 유니캐스트나 장비 주소로 넘기는 포트포워딩은 더 듣지 않아요. LAN 브로드캐스트 주소로
@@ -304,9 +329,13 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   LAN 브로드캐스트 주소로, 또는 장비마다 장비 주소로 넘기고 고정 ARP 를 넣어 주세요. 그 포트는 인터넷의 누구나 보낼 수
   있어서 찾은 사람이면 장비를 켤 수 있고, 장비 MAC 이 담긴 패킷이 암호화 없이 인터넷을 지나요. 실제 공유기를 거쳐 보내
   본 적은 없어요.
-- **목록 형식이 2 가 됐습니다(wol 0.3.0).** 형식 2 노드는 형식 1 노드의 목록을 읽지만, 형식 1 노드(wol 0.2.x)는 형식 2
-  목록을 "update wol on the older node" 로 거절해요(`sync:` 줄에 나와요). 모든 노드를 함께 올려 주세요. 다 올리기 전에
-  0.2.x 노드에서 라우터나 장비 항목을 고치면, 포트포워딩 값이 없는 그 항목이 더 새 항목으로 합쳐져서 값을 다시 넣어야 해요.
+- **`wol <이름>` 으로 듀얼 부팅 PC 를 원하는 Windows 나 Linux 로 켭니다.** OS 마다 장비 항목을 만들고 MAC 과 라우터는
+  같게, `check` 는 그 OS 에서만 응답하도록 정해요. `wol add device` 나 `wol edit` 에서 두 장비에 정확한 UEFI 부팅 항목
+  이름을 넣어요. 두 OS 를 각각 장비와 같은 이름의 wol 노드로 등록하고, 요청을 받을 계정으로 `wol setup boot on` 을 실행해요.
+  Windows 에서는 관리자 권한이, Linux 에서는 `wol setup boot on` 에 나오는 번호별 `sudoers` 줄이 필요해요. 다른 OS 가
+  먼저 응답하면 확인 없이 재시작을 요청하므로 작업을 미리 저장해 주세요. UEFI 지정은 다음 부팅 한 번에만 적용돼요.
+- **wol 0.4.0 은 목록 형식 3 을 쓰고 형식 1·2 도 읽습니다.** 예전 노드는 형식 3 을 거절하고 `sync:` 줄에 업데이트 안내가
+  나와요. 새 필드를 편집하기 전에 모든 노드를 올려 주세요. 예전 노드에서 같은 장비를 편집하면 새 필드가 사라질 수 있어요.
 - **같은 네트워크인지는 게이트웨이의 MAC 으로 판정합니다.** 게이트웨이 IP 의 ARP 항목이 기록해 둔 MAC 과 같을 때만
   안쪽으로 보기 때문에, 주소 대역만 같은 다른 장소(카페, 호텔)에서는 브로드캐스트하지 않아요. 라우터를 바꾸면 기록한
   MAC 도 고쳐 주세요.
@@ -323,7 +352,8 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   끝나요.
 - **노드 사이 요청은 passphrase 가 없는 wol 전용 키로 갑니다.** 사람 없이 동기화해야 해서 passphrase 를 두지 않았고,
   받는 쪽 `authorized_keys` 의 `restrict,command=...` 줄이 이 키를 `wol serve` 로만 묶어요. 이 키로 요청할 수 있는
-  것은 그 노드 네트워크의 장비 켜기, 목록 읽기와 보내기, 로그인한 사용자 조회, 그 노드의 종료·재시작이에요.
+  것은 그 노드 네트워크의 장비 켜기, 목록 읽기와 보내기, 로그인한 사용자 조회, 그 노드의 종료·재시작과 같은 PC 의 다른 OS 로
+  한 번 재시작하기예요. 받는 계정에서 `wol setup boot on` 을 실행한 경우에만 다른 OS 로 바꿔요.
 - **종료와 재시작 요청은 그 노드에서 켜 둔 경우에만 받습니다.** `wol setup power on` 을 실행하기 전에는 꺼져 있고,
   이 설정은 장비가 아니라 그 명령을 실행한 계정에 딸려 있어요. 노드이면서 장비인 Windows·macOS 노드가 대상이고
   Linux 노드는 이 판에서 거절해요. Windows 노드는 암호 없이 꺼지므로, 켜 두면 wol 키를 손에 넣은 사람도 그 노드를 끌
@@ -342,6 +372,6 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   받은 뒤에만 넣어요. 백업을 남기고, 바꾼 뒤 30초 안에 새 로그인이 성공하지 않으면 그 노드가 스스로 되돌려요. 심볼릭
   링크인 파일과 요청받지 않은 줄은 건드리지 않아요. `wol remove node` 도 확인을 받은 뒤 다른 노드에 있는 그 노드의
   wol 줄을 지워요.
-- **실제 장비에서 실행해 보지 않은 경로가 있습니다.** Linux 노드, 새 노드를 처음부터 설정하는 과정, macOS 의
+- **실제 장비에서 실행해 보지 않은 경로가 있습니다.** 새 노드를 처음부터 설정하는 과정, macOS 의
   `authorized_keys` 변경, 실제 Mac 의 종료·재시작(`sudo` 를 대신하는 시험용 프로그램으로만 실행), 로그인한 사람이
   있는 Windows 의 종료, 실제 공유기를 거친 포트포워딩 전송이 여기에 들어요. 어디까지 확인했는지는 영어 본문의 해당 절에 적혀 있어요.

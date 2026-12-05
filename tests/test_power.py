@@ -1699,7 +1699,7 @@ class SwitchTest(unittest.TestCase):
     def test_the_command_and_serve_mean_the_same_file_whatever_the_environment_says(self):
         traps = {"WOL_CONFIG_DIR": os.path.join(_HOME["folder"], "trap-config"), "HOME": os.path.join(_HOME["folder"], "trap-home"),
                  "USERPROFILE": os.path.join(_HOME["folder"], "trap-profile"), "HOMEDRIVE": "T:", "HOMEPATH": "\\trap"}
-        with mock.patch.dict(os.environ, traps):
+        with mock.patch.dict(os.environ, traps), mock.patch.object(wol, "this_os", return_value="windows"):
             status, out, err = self.setup_power("on")
             self.assertEqual((status, err), (wol.EXIT_OK, ""))
             self.assertIn("shutdown and reboot requests: on (this account's switch: %s)" % self.path, out)

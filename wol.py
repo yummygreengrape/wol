@@ -4057,10 +4057,11 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
+                                     a dual-boot PC may restart into the named OS without asking
        wol wake [-n] <name>          the same (needed when the name is a command word)
        wol list                      devices that can be woken (this node is marked)
        wol status [<name>]           up / down / no check; sends no magic packet
