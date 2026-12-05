@@ -625,6 +625,12 @@ description             Fedora
 """ % (BCD_ID, BCD_ID)
 
 
+def localized_bcd(fields):
+    return "\r\n".join(fields.get(line[:24].rstrip(), line[:24].rstrip()).ljust(24) + line[24:]
+                       if len(line) > 24 and line[23] == " " and line[0] != " " else line
+                       for line in BCD_LIST.split("\n"))
+
+
 class WindowsBootTest(_Switches):
     """QA-7 and ADV-3 through the normal serve dispatch, with fake programs."""
 
@@ -644,7 +650,7 @@ class WindowsBootTest(_Switches):
         self.env = {"SystemRoot": self.win_values[1], "windir": self.win_values[1],
                     "PATH": self.win_values[0], "COMPUTERNAME": self.win_values[2]}
 
-    def boot(self, listing=BCD_LIST, enum=0, select=0, reboot=0, clear=0, target="linux"):
+    def boot(self, listing=BCD_LIST, enum=0, select=0, reboot=0, clear=0, target="linux", encoding="latin-1"):
         self.ran.clear()
 
         def record(argv, env):
@@ -653,7 +659,7 @@ class WindowsBootTest(_Switches):
 
         def query(argv, env):
             record(argv, env)
-            code, out = {tuple(self.enum): (enum, listing.encode("latin-1")),
+            code, out = {tuple(self.enum): (enum, listing if isinstance(listing, bytes) else listing.encode("latin-1")),
                          tuple(self.select): (select, b""), tuple(self.clear): (clear, b"")}[tuple(argv)]
             if isinstance(code, wol.RequestError):
                 raise code
@@ -666,22 +672,30 @@ class WindowsBootTest(_Switches):
                 raise reboot
             return reboot
 
+        windows_boot = wol.windows_boot_next
         with mock.patch.object(wol, "_win_values", lambda: self.win_values), \
                 mock.patch.object(wol, "_windows_boot_lock", contextlib.nullcontext), \
+                mock.patch.object(wol, "windows_boot_next", lambda boot: windows_boot(boot, encoding)), \
                 mock.patch.object(wol, "run_query", query), mock.patch.object(wol, "run_power", power):
             return self.serve("wol/1 boot " + target, os_name="windows", switch=False)
 
     def test_selects_one_entry_then_restarts(self):
         translated = {"identifier": "identifiant", "description": "nom affich\xe9", "device": "p\xe9riph\xe9rique"}
-        localized = "\r\n".join(translated.get(line[:24].rstrip(), line[:24].rstrip()).ljust(24) + line[24:]
-                                if len(line) > 24 and line[23] == " " and line[0] != " " else line
-                                for line in BCD_LIST.replace("Firmware Application", "Application du micrologiciel")
-                                .split("\n"))
+        localized = localized_bcd(translated).replace("Firmware Application", "Application du micrologiciel")
         for listing in (BCD_LIST, localized):
             with self.subTest(listing=listing):
                 status, out = self.boot(listing)
                 self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Fedora (%s); restarting\n" % BCD_ID))
                 self.assertEqual(self.ran, [self.enum, self.select, self.restart])
+
+    def test_multibyte_field_labels_preserve_the_name_and_leading_space(self):
+        listing = localized_bcd({"identifier": "識別子", "description": "説明", "path": "パス", "device": "デバイス"})
+        self.assertEqual(self.boot(listing.encode("cp932"), encoding="cp932")[0], wol.EXIT_OK)
+        self.assertEqual(self.ran, [self.enum, self.select, self.restart])
+        status, out = self.boot(listing.replace("Fedora\r\n", " Fedora\r\n").encode("cp932"), encoding="cp932")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertTrue(out.startswith("ERR no-boot-entry "), out)
+        self.assertEqual(self.ran, [self.enum])
 
     def test_well_known_boot_manager_identifier(self):
         self.save(inventory(entry("net", "home", NET_HOME), entry("dev", "win", DEV_WIN),

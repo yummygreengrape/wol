@@ -1609,12 +1609,12 @@ def _windows_clear_next(query, bcdedit, env, boot):
     return "bcdedit /deletevalue did not clear the next start; it may still be set to %s" % boot
 
 
-def windows_boot_next(boot):
+def windows_boot_next(boot, encoding="oem"):
     with _windows_boot_lock():
-        return _windows_boot_next_locked(boot)
+        return _windows_boot_next_locked(boot, encoding)
 
 
-def _windows_boot_next_locked(boot):
+def _windows_boot_next_locked(boot, encoding):
     paths, env = system_programs("windows")
     bcdedit = paths["bcdedit"]
     status, listing, _ = run_query([bcdedit, "/enum", "firmware"], env)
@@ -1623,8 +1623,8 @@ def _windows_boot_next_locked(boot):
                            "privileges" % status, EXIT_FAIL)
     if len(listing) >= QUERY_OUTPUT_LIMIT:
         raise RequestError("query-failed", "bcdedit /enum firmware output is too long to check all entries", EXIT_FAIL)
-    # Boot names are printable ASCII. Keep every byte when comparing against localized output.
-    entries = parse_bcd_firmware(listing.decode("latin-1"))
+    # BCDEdit emits the OEM code page. Decode before comparing character columns.
+    entries = parse_bcd_firmware(listing.decode(encoding, "replace"))
     managers = [[value for _, value in fields] for ident, fields in entries if ident.lower() == "{fwbootmgr}"]
     # The manager lists an ID-valued display order, then an ID-valued boot
     # sequence only when a one-time boot is set. Continuation lines are ignored.
