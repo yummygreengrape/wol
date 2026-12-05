@@ -46,8 +46,8 @@ non-login shells too. `wol setup install` takes care of it (it runs `wol setup p
 absolute path appended to the user PATH, with the registry value's type kept and the old value saved in
 `~/.config/wol/user-path-backup-<time>.txt`. Nothing is changed where it is already there: on macOS a non-login
 zsh is asked for its PATH, so any way of setting it counts. On Windows a terminal that is already open keeps the
-old PATH until it is closed. On Linux this has not
-been run on a real node, and a `~/.bashrc` that returns early for non-interactive shells will not reach the line.
+old PATH until it is closed. On Linux, put the PATH line before any early return for non-interactive shells in
+`~/.bashrc`. The installer and one-line SSH check have been tested on Fedora.
 
 ## Use
 
