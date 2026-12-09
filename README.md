@@ -18,6 +18,8 @@ entry expires. Port forwarding to the LAN's broadcast address does not have that
 "Wake through port forwarding").
 
 Requires Python 3.9+ (standard library only) and OpenSSH on every node. Supports macOS, Windows, and Linux.
+Nodes are optional: on the device's own LAN one machine wakes it without SSH. Why nodes use SSH, what that leaves
+open, and how to set them up safely are in "Why nodes talk over SSH" and "Recommendations".
 
 ## Terms
 
@@ -305,6 +307,64 @@ with sshd's defaults a session cannot set `PATH`.) A Windows edition
 without `quser.exe`, or one that does not answer in English, cannot say that nobody is logged in; wol treats that
 as "cannot tell".
 
+## Why nodes talk over SSH
+
+Every request from one node to another (wake, read or send the list, who is logged in, shut down, restart, restart
+into another OS) is one `ssh` connection with that node's wol key. wol has no network service of its own:
+
+- sshd starts `wol serve` for that one request, and it exits when the request is answered. Nothing of wol listens
+  on the network or keeps running between requests.
+- sshd checks the key, encrypts the connection, and the calling side checks the other node's host key: wol runs
+  `ssh` with `StrictHostKeyChecking=yes` and without your ssh config files (`-F none`), so a host key that changed
+  stops the request instead of being accepted. Each node has a key of its own; a node is let in by one
+  `restrict,command=...` line in `authorized_keys` and shut out again by removing that line (`wol remove node`).
+- OpenSSH is part of macOS (Remote Login), an optional feature of Windows 10 (version 1809 and later) and Windows 11
+  (look under Optional features; the server usually has to be added), and a package on Linux. Besides Python and
+  OpenSSH, a node needs nothing installed for wol.
+- A transport of its own would have to do what sshd already does. Python's standard library can speak TLS (the
+  `ssl` module), but it cannot make keys or certificates, so every node would need certificates made with another
+  tool, handed out to the other nodes and taken back when a node is retired. Each node would also need a listener
+  that keeps running, registered as a service on every OS, and a port of its own opened in the firewall.
+
+What SSH does not settle, and what you should know before adding nodes:
+
+- **All nodes are trusted alike.** Any node with a registered wol key can send a list that the others merge. One node
+  that someone has taken over can change every entry on every node, including the address a Mac's password is sent
+  to (see `wol shutdown` under "Use").
+- **The wol key has no passphrase**, because nodes sync without a person present. Whoever can read a node's
+  `~/.config/wol/id_ed25519` can make every request listed in "Set up a node by hand", and nothing else.
+- **A Windows node that has `wol setup power on` shuts down for anyone holding a wol key**: no password is asked there.
+- **A node that has `wol setup boot on` restarts into the other OS of the same PC for anyone holding a wol key**,
+  without asking anyone at the machine (see "Wake into a specific OS").
+- **To reach a node on another network, its sshd has to be reachable from where you are.**
+
+## Recommendations
+
+- **You may not need nodes.** On the device's own LAN, `wol <name>` broadcasts the magic packet directly: no SSH, no
+  key, no sshd. One machine is enough for that: run `python3 wol.py <command>` (`py wol.py <command>` on Windows),
+  or put it on your PATH as `wol`; give the machine a name in `~/.config/wol/node`, and add the router and the
+  devices with `wol add router` and `wol add device`. From outside that LAN, a router whose method is `forward` takes the packet without any node;
+  read the risks in "Wake through port forwarding" first. Add nodes when you want to wake from outside through a
+  machine on that LAN, or want the list shared between machines.
+- **Do not open SSH to the internet for wol.** Reach nodes on other networks over a VPN (WireGuard, Tailscale, your
+  router's VPN server) and give the node's VPN address as its ssh destination. If a node's sshd has to be reachable
+  from outside anyway, allow key logins only (`PasswordAuthentication no` and `KbdInteractiveAuthentication no` in
+  `sshd_config`; older OpenSSH calls the second one `ChallengeResponseAuthentication`). sshd keeps the first value
+  it reads, so a file under `sshd_config.d/` that is included at the top can still turn passwords on: check what
+  sshd really uses with `sudo sshd -T | grep -i authentication`. Before you close the connection you are using,
+  check over a new one that the key still logs you in.
+- **Make only machines you control nodes.** Any node can change the shared list, so a node is trusted as much as
+  all of them together. A machine that other people use, or that is rarely updated, should be a device, not a node.
+- **Leave `wol setup power` and `wol setup boot` off where you do not need them.** Both start off. On Windows,
+  turning power on lets any wol key shut the machine down. On Windows and Linux, turning boot on lets any wol key
+  restart the PC into its other OS without asking, so unsaved work there can be lost. On a Mac, weigh the password route described under `wol
+  shutdown` first, and do not give the account that the wol key logs in as `NOPASSWD` in `sudo`.
+- **Read every `authorized_keys` line before you answer `y`.** You can answer no and add the line yourself:
+  `wol setup authorize <public key>` on the receiving node prints it.
+- **Keep the key file to its account.** Keep the node's home folder, and any backup of it, readable only by that
+  account. When a node is retired, lost or sold, run `wol remove node <name>` on another node and let it remove the
+  node's key line from the other nodes.
+
 ## Development
 
 ```bash
@@ -372,6 +432,31 @@ LAN 에 있을 때는 매직 패킷을 직접 브로드캐스트하고, 다른 �
   받은 뒤에만 넣어요. 백업을 남기고, 바꾼 뒤 30초 안에 새 로그인이 성공하지 않으면 그 노드가 스스로 되돌려요. 심볼릭
   링크인 파일과 요청받지 않은 줄은 건드리지 않아요. `wol remove node` 도 확인을 받은 뒤 다른 노드에 있는 그 노드의
   wol 줄을 지워요.
+- **노드 사이 요청을 SSH 로 하는 것은 wol 이 따로 상주하는 서비스를 두지 않기 위해서입니다.** 요청이 오면 sshd 가
+  `wol serve` 를 한 번 실행하고, 답하면 끝나요. 키 확인, 암호화, 상대 노드의 호스트 키 확인은 OpenSSH 가 맡아요. 자체
+  전송을 만들면 이 일을 wol 이 다시 떠안아야 해요. Python 표준 라이브러리의 `ssl` 모듈로 TLS 는 쓸 수 있지만 키와
+  인증서를 만들지는 못해서, 노드마다 다른 도구로 인증서를 만들어 나눠 주고 노드를 뺄 때 거둬들여야 해요. 노드마다 늘 떠 있는
+  리스너를 OS별 서비스로 등록하고 방화벽에 포트도 열어야 해요. OpenSSH 는 macOS 에 들어 있고, Windows 10(1809 이상)·11
+  에서는 선택 기능(서버는 대개 따로 추가), Linux 에서는 패키지예요.
+- **SSH 를 써도 모든 노드는 똑같이 믿는 대상입니다.** wol 키가 등록된 노드는 어느 것이든 목록을 보내 다른 노드에 합칠 수
+  있어서, 노드 하나를 장악당하면 모든 노드의 항목이 바뀔 수 있어요. 키에는 passphrase 가 없고, Windows 노드에서 종료를
+  켜 두면 wol 키만으로 꺼져요. `wol setup boot on` 을 켠 노드는 wol 키만으로 묻지 않고 같은 PC 의 다른 OS 로 재시작돼요.
+  다른 네트워크의 노드에 닿으려면 그 노드의 sshd 에 닿을 수 있어야 해요.
+- **노드 없이 한 대로도 씁니다.** 장비와 같은 LAN 에서는 SSH·키·sshd 없이 직접 브로드캐스트해요. `python3 wol.py`
+  (Windows 에서는 `py wol.py`)로 실행하고, `~/.config/wol/node` 에 이 기기 이름을 적고, `wol add router`·`wol add device` 로 등록하면 돼요. 밖에서는
+  `forward` 방식 라우터로 노드 없이 켤 수 있어요(위험은 포트포워딩 절 참고). 밖에서 그 LAN 의 기기를 거쳐 켜거나 목록을
+  여러 기기가 나눠 쓰고 싶을 때 노드를 더하세요.
+- **wol 때문에 SSH 포트를 인터넷에 열지 않는 것을 권장합니다.** 다른 네트워크의 노드에는 WireGuard·Tailscale·공유기 VPN
+  같은 VPN 으로 닿게 하고, 노드의 ssh 목적지에 VPN 주소를 적어 주세요. 어쩔 수 없이 열어야 한다면 `sshd_config` 에서
+  키 로그인만 허용하세요(`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, 예전 OpenSSH 에서는
+  `ChallengeResponseAuthentication no`). sshd 는 처음 읽은 값을 쓰므로 앞에서 읽히는 `sshd_config.d/` 의 파일이 암호
+  로그인을 다시 켤 수 있어요. 실제 값은 `sudo sshd -T | grep -i authentication` 으로 확인하고, 지금 연결을 닫기 전에
+  새 연결에서 키로 들어가지는지 먼저 확인해 주세요.
+- **노드는 직접 관리하는 기기만 둡니다.** 다른 사람이 쓰거나 업데이트가 뜸한 기기는 노드가 아니라 장비로만 등록하세요.
+  `wol setup power` 와 `wol setup boot` 는 필요한 곳에서만 켜고(둘 다 기본은 꺼짐), Mac 에서는 wol 키가 로그인하는
+  계정에 `sudo` `NOPASSWD` 를 주지 마세요. `authorized_keys` 줄은 `y` 를 누르기 전에 읽고, 원하면 `n` 으로 답한 뒤
+  받는 노드에서 `wol setup authorize <공개 키>` 가 출력하는 줄을 직접 넣어도 돼요. 노드의 홈 폴더와 그 백업은 그 계정만
+  읽을 수 있게 두고, 노드를 폐기하거나 잃어버리거나 팔면 다른 노드에서 `wol remove node <이름>` 으로 그 키 줄을 지워 주세요.
 - **실제 장비에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번으로 새 노드를 처음부터 설정하는 과정, 실제 Mac 의
   종료·재시작(`sudo` 를 대신하는 시험용 프로그램으로만 실행), 로그인한 사람이
   있는 Windows 의 종료, 실제 공유기를 거친 포트포워딩 전송이 여기에 들어요. 어디까지 확인했는지는 영어 본문의 해당 절에 적혀 있어요.
