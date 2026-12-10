@@ -747,8 +747,8 @@ def self_name():
 #                         of session) and whether it takes the next two
 #   wol/1 shutdown        receiver shuts itself down / restarts, if that was
 #   wol/1 reboot          turned on on it (`wol setup power on`, see
-#                         power_enabled). Windows: in 5 seconds. macOS and
-#                         Linux: in one minute, through sudo -n and the rule
+#                         power_enabled), one minute later. Windows:
+#                         shutdown /t 60. macOS and Linux: through sudo -n and the rule
 #                         `wol setup power on` put in /etc/sudoers.d. No
 #                         password anywhere; a request body (an older wol's
 #                         password) is refused and nothing is run
@@ -893,7 +893,8 @@ def wake_here(name, inv, in_network_fn=None, send_fn=None):
 QUERY_TIMEOUT = 5.0          # who / quser / boot entry queries
 QUERY_OUTPUT_LIMIT = 65536
 POWER_RUN_TIMEOUT = 10.0     # how long the program that schedules the shutdown may take to return
-POWER_DELAY = 5              # seconds Windows waits before it goes down, so that the answer gets back first
+POWER_DELAY = 60             # seconds every OS waits before it goes down: the answer gets back first, and people
+                             # at the machine have a minute (Windows: shutdown /t 60, macOS and Linux: shutdown +1)
 POWER_OPS = ("shutdown", "reboot")
 WHO_KINDS = ("console", "remote", "terminal", "disconnected", "other")
 POSIX_PROGRAM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
@@ -1017,7 +1018,7 @@ def switch_meaning(which, os_name):
     """What turning a switch on means on this OS (said by `wol setup <switch> on`)."""
     if which == "power":
         return {"windows": "Every node whose wol key is registered for this account can now shut this machine "
-                           "down or restart it (Windows asks for no password).",
+                           "down or restart it, one minute after asking (Windows asks for no password).",
                 "macos": POSIX_POWER_MEANING, "linux": POSIX_POWER_MEANING}.get(
             os_name, "This version of wol does not shut down or restart a %s node: the switch has no effect here."
                      % os_name)
@@ -1094,7 +1095,8 @@ def boot_enabled(path=None):
 # same two commands; the wol key reaches them only through serve.
 
 POSIX_POWER = {"macos": "/sbin/shutdown", "linux": "/usr/sbin/shutdown"}
-POSIX_POWER_DELAY = 1        # minutes (shutdown +1): `now` could end the session before the answer is out
+BOOT_RESTART_DELAY = 5       # seconds Windows waits before restarting into another OS (wol/1 boot): wol <name> waits for it
+POSIX_POWER_DELAY = POWER_DELAY // 60   # minutes (shutdown +1): `now` could end the session before the answer is out
 SUDO = "/usr/bin/sudo"
 VISUDO = "/usr/sbin/visudo"
 SUDOERS_DIR = "/etc/sudoers.d"
@@ -1471,11 +1473,11 @@ def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=Non
                1115: " (as a Windows error code: a shutdown is in progress)"}
         raise RequestError("power-failed", "shutdown.exe exited %d%s; it did not report that the %s was scheduled"
                            % (status, why.get(status, ""), op), EXIT_FAIL)
-    return "%s in %d seconds" % (op, POWER_DELAY)
+    return "%s in %d minute" % (op, POWER_DELAY // 60)
 
 
-def windows_power_argv(program, op):
-    return [program, "/s" if op == "shutdown" else "/r", "/t", "%d" % POWER_DELAY,
+def windows_power_argv(program, op, delay=POWER_DELAY):
+    return [program, "/s" if op == "shutdown" else "/r", "/t", "%d" % delay,
             "/c", "wol: %s asked for by a wol node" % op]
 
 
@@ -1810,7 +1812,7 @@ def _windows_boot_next_locked(boot, encoding):
         raise RequestError("boot-failed", "bcdedit /set exited %d; this account may need administrator privileges"
                            % status, EXIT_FAIL)
     try:
-        status = run_power(windows_power_argv(paths["power"], "reboot"), env)
+        status = run_power(windows_power_argv(paths["power"], "reboot", BOOT_RESTART_DELAY), env)
     except RequestError as exc:
         cleared = _windows_clear_next(run_query, bcdedit, env, boot)
         raise RequestError(exc.code, "%s; %s" % (exc, cleared), exc.status) from exc
@@ -4752,7 +4754,7 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
                   % (op, node["os"], name))
         return EXIT_FAIL
     posix = node["os"] in POSIX_POWER
-    delay = POSIX_POWER_DELAY * 60 if posix else POWER_DELAY      # seconds the node waits before it goes down
+    delay = POWER_DELAY                           # seconds the node waits before it goes down (every OS)
     if not node["accept"]:
         err.write("wol: %s does not accept requests; it was not asked\n" % name)
         return EXIT_FAIL
@@ -4837,9 +4839,8 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
             sleep_fn(WAIT_INTERVAL)
         out.write("\n")
         return None
-    if posix:
-        out.write("(%s starts going down %d seconds from now)\n" % (name, delay))
-        out.flush()
+    out.write("(%s starts going down %d seconds from now)\n" % (name, delay))
+    out.flush()
     sleep_fn(delay)                               # it does not go down before that; a check that fails earlier is not it
     took = wait_until(False, "go down", DOWN_CHECKS)
     if took is None:                              # never seen down: nothing is said about a restart either

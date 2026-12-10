@@ -12,12 +12,13 @@ Locking the screen does not end a session, so a locked session still counts: on 
 and Remote Desktop sessions, and a session it lists without a session name counts as disconnected; on macOS `who` lists the user logged in at the screen as `console` until
 they log out; on Linux `who` lists the sessions at the screen and in terminals, and the ssh session the request
 itself comes in on is left out (one line of the account wol logs in as, from the address the request comes
-from). A locked screen and a switched-away user have not been watched on any of them. Windows closes programs without asking after the 5
-seconds it waits, so unsaved work is lost (this is what Microsoft documents for `shutdown /t`; a Windows node with someone logged in
-at the screen has been shut down this way, with no unsaved work open). The request goes to the machine itself with the wol key. Afterwards wol waits until the
-machine's check has stopped answering (twice in a row, not before the 5 seconds are over; a Mac or a Linux
-node is asked to go down a minute later, `shutdown +1`, and wol starts looking only then; by `man shutdown` new
-logins are refused during that minute; neither has been watched on a real Mac) and, for `reboot`, answers again; up to
+from). A locked screen and a switched-away user have not been watched on any of them. Every OS goes down one minute after the
+request (Windows `shutdown /t 60`, macOS and Linux `shutdown +1`). Windows closes programs without asking when that minute
+is over, so unsaved work is lost (this is what Microsoft documents for `shutdown /t`; a Windows node with someone logged in
+at the screen has been shut down this way, after 5 seconds in wol 0.4, with no unsaved work open). The request goes to the machine itself with the wol key. Afterwards wol waits until the
+machine's check has stopped answering (twice in a row; wol starts looking only when the minute is over; by
+`man shutdown` new logins are refused on a Mac or a Linux node during that minute; neither has been watched on a
+real Mac) and, for `reboot`, answers again; up to
 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
 watched, and wol says so instead of waiting. A restart that keeps the machine away for less than two checks in a
 row can be missed; wol then says that it does not know whether it restarted. On Windows a person who is only
@@ -41,8 +42,7 @@ another account (with `sudo`, or as another administrator) it turns that other a
 this one's. On Windows, where administrator accounts share one key file, a node's key is let in as any of them:
 the machine takes the requests through every administrator account that has turned them on.
 On every OS that has it turned on, no password is needed: anyone who gets hold of a wol key can turn such a node
-off or restart it. Windows shuts down or restarts 5 seconds after the request; a Mac or a Linux node one minute
-after it.
+off or restart it, one minute after the request.
 
 ## The sudo rule on macOS and Linux
 
