@@ -385,11 +385,9 @@ class MacPasswordAttackTest(unittest.TestCase):
         for path in (self.lock, self.lock + ".lock"):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600, path)
 
-    @unittest.skipUnless(os.name == "nt", "where there is no fcntl (not a Mac) the lock is a file that exists")
-    def test_a_lock_file_that_stays_means_nothing_is_tried(self):
-        with open(self.lock + ".lock", "w") as fh:
-            fh.write("held\n")
-        with mock.patch.object(wol, "SERVE_LOCK_WAIT", 0.2):
+    @unittest.skipUnless(os.name == "nt", "where there is no fcntl (not a Mac) the lock is inventory_lock's (msvcrt)")
+    def test_a_held_lock_means_nothing_is_tried(self):
+        with wol.inventory_lock(self.lock, timeout=1.0), mock.patch.object(wol, "SERVE_LOCK_WAIT", 0.2):
             status, first = self.serve()
             self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR lock-record the record of password attempts is in use by "
                                                               "another request; nothing was tried"))

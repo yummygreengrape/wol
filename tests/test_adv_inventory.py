@@ -219,6 +219,61 @@ class InventoryLockTest(unittest.TestCase):
         self.assertNotEqual(done[0], "held")          # a link is not followed to a file elsewhere
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "nowhere")))
 
+    def test_windows_lock_only_waits_when_the_byte_is_locked(self):
+        # The msvcrt branch, run on any system with stand-ins: a locked byte (EACCES, the C runtime's answer for
+        # LK_NBLCK) means "wait", any other error goes to the caller at once instead of turning into a wrong
+        # "locked by another wol" after the timeout.
+        import errno
+        import sys
+        import types
+        from unittest import mock
+        calls = []
+
+        def make(error):
+            fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0)
+
+            def locking(fd, mode, nbytes):
+                calls.append(mode)
+                if mode == fake.LK_NBLCK and error is not None:
+                    raise OSError(error, os.strerror(error))
+            fake.locking = locking
+            return fake
+        for error, expected in ((errno.EACCES, wol.LockBusy), (errno.EBADF, OSError), (None, None)):
+            with self.subTest(error=error):
+                del calls[:]
+                with mock.patch.dict(sys.modules, {"fcntl": None, "msvcrt": make(error)}):
+                    if expected is None:
+                        with wol.inventory_lock(self.path, timeout=0.2):
+                            pass
+                        self.assertEqual(calls, [2, 0])         # locked, then let go of before closing
+                    else:
+                        with self.assertRaises(expected) as cm:
+                            with wol.inventory_lock(self.path, timeout=0.2):
+                                pass
+                        if expected is OSError:
+                            self.assertNotIsInstance(cm.exception, wol.InventoryError)
+                            self.assertEqual(calls, [2])        # no waiting for an error that will not go away
+
+    def test_a_merge_larger_than_the_limit_is_not_saved(self):
+        # Each list alone is under the limit, the two merged are not. Saving that made the node's own file one
+        # that it refuses to read, and every later command on the node failed.
+        from unittest import mock
+        local = wol.validate_inventory(inventory(entry("net", "home", NET_HOME, ts=NOW)), NOW)
+        wol.save_inventory_file(self.path, local)
+        incoming = json.dumps(inventory(*[entry("dev", "pc%d" % i, DEV_PC, ts=NOW) for i in range(8)])).encode()
+        with open(self.path, "rb") as fh:
+            before = fh.read()
+        limit = len(incoming) + 50
+        self.assertLess(len(before), limit)
+        with mock.patch.object(wol, "MAX_INVENTORY_BYTES", limit):
+            with self.assertRaises(wol.InventoryError) as cm:
+                wol.merge_into_file(self.path, incoming, NOW)
+            self.assertIn("larger than", str(cm.exception))
+            with open(self.path, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+            wol.load_inventory_file(self.path, NOW)            # still readable
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith(".inventory-")], [])
+
     def test_saved_inventory_is_on_the_drive_before_it_replaces_the_old_one(self):
         from unittest import mock
         events = []

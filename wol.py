@@ -11,6 +11,7 @@ Python 3.9+, standard library only.
 """
 
 import contextlib
+import errno
 import io
 import ipaddress
 import json
@@ -401,8 +402,13 @@ def save_inventory_file(path, inv):
     temporary file, flushed to the drive (fsync) and then renamed over the
     old one, so a process that dies or a power cut leaves the old or the new
     list, not part of one. (On macOS fsync does not empty the drive's own
-    cache - that is F_FULLFSYNC - so there it is as safe as the drive.)"""
+    cache - that is F_FULLFSYNC - so there it is as safe as the drive.)
+
+    A list larger than MAX_INVENTORY_BYTES is not saved (InventoryError):
+    the node would refuse to read its own file afterwards."""
     data = dump_inventory(inv)
+    _need(len(data) <= MAX_INVENTORY_BYTES, "inventory would be larger than %d bytes (%d); not saved"
+          % (MAX_INVENTORY_BYTES, len(data)))
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".inventory-", dir=directory)
@@ -425,8 +431,8 @@ def _try_lock(fd):
     """Take the lock on an open lock file without waiting: True if taken,
     False if another process (or another open of the file) holds it. POSIX:
     flock. Windows: a lock on the first byte with msvcrt.locking (LK_NBLCK
-    raises OSError when the byte is locked; the byte may lie past the end of
-    the empty file)."""
+    fails with EACCES when the byte is locked - the C runtime's _locking; the
+    byte may lie past the end of the empty file). Any other error is raised."""
     try:
         import fcntl
     except ImportError:
@@ -434,8 +440,10 @@ def _try_lock(fd):
         os.lseek(fd, 0, os.SEEK_SET)              # the locked byte is counted from the file position
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, getattr(errno, "EDEADLOCK", errno.EACCES)):
+                return False
+            raise
         return True
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
