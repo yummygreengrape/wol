@@ -113,10 +113,16 @@ class ReceivingTest(unittest.TestCase):
 
     def test_a_body_that_never_ends_is_refused_and_nothing_is_run(self):
         read_end, write_end = os.pipe()
-        self.addCleanup(os.close, write_end)
+        stdin = os.fdopen(read_end, "rb")
         started = time.monotonic()
-        with os.fdopen(read_end, "rb") as stdin, mock.patch.object(wol, "POWER_BODY_TIMEOUT", 0.3):
-            status, out = self.serve("wol/1 reboot", "linux", stdin)
+        try:
+            with mock.patch.object(wol, "POWER_BODY_TIMEOUT", 0.3):
+                status, out = self.serve("wol/1 reboot", "linux", stdin)
+        finally:
+            # The write end first: the reading thread is still in os.read, and on Windows closing the read end under it
+            # waits for that read to end.
+            os.close(write_end)
+            stdin.close()
         self.assertLess(time.monotonic() - started, 5)
         self.assertTrue(out.startswith("ERR password-not-taken"), out)
         self.assertEqual(self.ran, [])
