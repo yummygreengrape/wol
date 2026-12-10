@@ -68,10 +68,13 @@ class RuleTest(unittest.TestCase):
                 self.assertIn(" ".join(wol.posix_power_argv(os_name, op)), wol.power_sudoers_rule(os_name))
 
     def test_a_name_that_cannot_go_into_the_file_as_it_is(self):
-        for name in ("alice", "a_b-c", "Bob9", "_x"):
+        for name in ("alice", "a_b-c", "Bob9", "_x", "Admin", "aLL", "all", "A-B", "defaults", "9", "ADMIn"):
             self.assertEqual(wol.sudoers_user(name), name)
-        for name in ("a.b", "", "-x", "a b", "a,b", "a:b", "ALL ", "x" * 33, "%admin", "a=b", "a\\b", "a\nb", "é"):
-            self.assertIsNone(wol.sudoers_user(name), repr(name))       # (a dot: sudo does not read such a file name)
+        for name in ("a.b", "", "-x", "a b", "a,b", "a:b", "ALL ", "x" * 33, "%admin", "a=b", "a\\b", "a\nb", "é",
+                     "ALL", "ADMIN", "A", "WOL_1", "X9", "Defaults", "User_Alias", "Runas_Alias", "Host_Alias",
+                     "Cmnd_Alias", "Cmd_Alias"):
+            # (a dot: sudo does not read such a file name; ALL: every account; capitals only: an alias)
+            self.assertIsNone(wol.sudoers_user(name), repr(name))
 
 
 class ReceivingTest(unittest.TestCase):
@@ -306,6 +309,14 @@ class RootStepTest(unittest.TestCase):
         self.check_answers = {3: 1}                                             # the whole configuration
         self.assertEqual(self.step("on"), (wol.EXIT_OK, "invalid\n"))
         self.assertEqual(os.listdir(self.dir), [])
+        for failure in (wol.RequestError("query-failed", "visudo did not end"), OSError("cannot start")):
+            def check(argv, failure=failure):
+                if len(argv) == 3:                                              # the whole check: not started / not ended
+                    raise failure
+                return 0
+            self.check = check
+            self.assertEqual(self.step("on"), (wol.EXIT_OK, "invalid\n"))
+            self.assertEqual(os.listdir(self.dir), [])
 
     def test_off_takes_away_only_wols_own_file(self):
         self.assertEqual(self.step("off"), (wol.EXIT_OK, "absent\n"))
@@ -369,6 +380,13 @@ class AccountStepTest(unittest.TestCase):
             self.assertIn("sudo does not apply", str(caught.exception))
             self.assertIn("it was taken away again", str(caught.exception))
             self.assertEqual([argv[-1] for argv in self.ran], ["on", "off"])
+        for word in (None, "different"):                                       # ... and when that does not work, it says so
+            self.words["off"] = word
+            with self.assertRaises(wol.LocalConfigError) as caught:
+                self.on()
+            self.assertNotIn("; it was taken away again", str(caught.exception))
+            self.assertIn("it could not be taken away again", str(caught.exception))
+            self.assertIn("sudo rm /etc/sudoers.d/wol-power-alice", str(caught.exception))
 
     def test_already_there_is_not_taken_away_when_sudo_does_not_apply_it(self):
         self.words["on"] = "already"
@@ -467,6 +485,16 @@ class SetupCommandTest(unittest.TestCase):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("stay off", err)
         self.assertFalse(os.path.exists(self.path))
+
+    def test_no_rule_with_the_switch_already_on_says_that_it_stays_on(self):
+        set_switch(True)                                                        # as an older wol left it
+        status, out, err = self.setup("on", on=wol.LocalConfigError("sudo did not put it in place; shutdown and reboot "
+                                                                    "stay off"))
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertNotIn("stay off", err)
+        self.assertIn("the switch was already on and stays on, but shutdown and reboot requests are refused "
+                      "(no-sudo-rule) until the rule is in place", err)
+        self.assertTrue(os.path.exists(self.path))
 
     def test_off_turns_the_switch_off_first_and_says_when_the_rule_may_still_be_there(self):
         set_switch(True)

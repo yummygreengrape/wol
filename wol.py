@@ -1110,10 +1110,17 @@ def posix_power_argv(os_name, op):
     return [POSIX_POWER[os_name], "-h" if op == "shutdown" else "-r", "+%d" % POSIX_POWER_DELAY]
 
 
+# Names that sudoers reads as something other than one account where the line starts: ALL (every account), an alias
+# (capital letters, digits and _, starting with a capital letter: whatever User_Alias of that name holds) and the
+# words that start a line of another kind.
+SUDOERS_NOT_ONE_USER = re.compile(r"[A-Z][A-Z0-9_]*|Defaults|User_Alias|Runas_Alias|Host_Alias|Cmnd_Alias|Cmd_Alias")
+
+
 def sudoers_user(user):
-    """user if it can go into a sudoers line and into the name of a file in
-    /etc/sudoers.d as it is, else None (sudo skips files whose name has a dot)."""
-    return user if USER_RE.fullmatch(user) and "." not in user else None
+    """user if it can go into a sudoers line as that one account, and into the
+    name of a file in /etc/sudoers.d as it is, else None (sudo skips files
+    whose name has a dot)."""
+    return user if USER_RE.fullmatch(user) and "." not in user and not SUDOERS_NOT_ONE_USER.fullmatch(user) else None
 
 
 def power_sudoers_path(user):
@@ -1269,7 +1276,11 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
-    if check([VISUDO, "-c", "-q"]) != 0:          # the whole configuration as sudo reads it now
+    try:
+        whole = check([VISUDO, "-c", "-q"])       # the whole configuration as sudo reads it now
+    except (RequestError, OSError):               # not started or not ended: not taken as valid
+        whole = None
+    if whole != 0:
         os.unlink(path)
         out.write("invalid\n")
         return EXIT_OK
@@ -1291,8 +1302,8 @@ def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
     it, lets this account run the two commands without a password."""
     user = sudoers_user(account_user())
     if user is None:
-        raise LocalConfigError("the name of this account (%r) cannot go into a sudoers file (letters, digits, _ and -, "
-                               "no dot); shutdown and reboot stay off" % account_user())
+        raise LocalConfigError("the name of this account (%r) cannot go into a sudoers file as one account "
+                               "(letters, digits, _ and -, no dot, not ALL or capitals only); shutdown and reboot stay off" % account_user())
     for program in (SUDO, VISUDO, POSIX_POWER[os_name]):
         if not (exists or os.path.exists)(program):
             raise LocalConfigError("%s is not there; shutdown and reboot stay off" % program)
@@ -1311,11 +1322,13 @@ def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
             + "; shutdown and reboot stay off")
     applies = power_rule_applies(os_name, (rules or sudo_rules)())
     if not applies:
+        undone = ""
         if word == "placed":
-            _power_sudoers_step("off", terminal)
+            undone = ("; it was taken away again" if _power_sudoers_step("off", terminal) in ("removed", "absent") else
+                      "; it could not be taken away again, so it may still let this account run the two commands "
+                      "without a password (remove it by hand: sudo rm %s)" % path)
         raise LocalConfigError("sudo does not apply %s (does /etc/sudoers read %s, with an includedir line?)%s; "
-                               "shutdown and reboot stay off" % (path, SUDOERS_DIR,
-                                                                 "; it was taken away again" if word == "placed" else ""))
+                               "shutdown and reboot stay off" % (path, SUDOERS_DIR, undone))
     out.write("sudo rule: %s (%s)\n" % ("in place" if word == "placed" else "already in place", path))
 
 
@@ -4543,7 +4556,16 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                 if state == "in the way":         # not overwritten, not called "on"
                     raise LocalConfigError("%s stay off: %s" % (what, why))
                 if sudoers:                       # the rule first: the switch is turned on only once sudo applies it
-                    power_sudoers_on(stdout, this_os())
+                    try:
+                        power_sudoers_on(stdout, this_os())
+                    except LocalConfigError as exc:
+                        if state != "on":
+                            raise
+                        # Already on (an older wol turned it on, or the rule was removed since): the switch is left as
+                        # it is, and requests are refused there while sudo would need a password.
+                        raise LocalConfigError(str(exc).replace(
+                            "shutdown and reboot stay off", "the switch was already on and stays on, but shutdown and "
+                            "reboot requests are refused (no-sudo-rule) until the rule is in place")) from None
                 if state == "off":
                     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
                     with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as fh:

@@ -54,8 +54,8 @@ What SSH does not settle, and what you should know before adding nodes:
   all of them together. A machine that other people use, or that is rarely updated, should be a device, not a node.
 - **Leave `wol setup power` and `wol setup boot` off where you do not need them.** Both start off. On Windows,
   turning power on lets any wol key shut the machine down, on every OS. On Windows and Linux, turning boot on lets any wol key
-  restart the PC into its other OS without asking, so unsaved work there can be lost. Apart from the two lines wol
-  puts in place for `wol setup power on` and prints for `wol setup boot on`, do not give the account that the wol
+  restart the PC into its other OS without asking, so unsaved work there can be lost. Apart from the line wol
+  puts in place for `wol setup power on` and the lines it prints for `wol setup boot on`, do not give the account that the wol
   key logs in as `NOPASSWD` in `sudo`.
 - **Read every `authorized_keys` line before you answer `y`.** You can answer no and add the line yourself:
   `wol setup authorize <public key>` on the receiving node prints it.

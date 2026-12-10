@@ -18,7 +18,7 @@ is over, so unsaved work is lost (this is what Microsoft documents for `shutdown
 at the screen has been shut down this way, after 5 seconds in wol 0.4, with no unsaved work open). The request goes to the machine itself with the wol key. Afterwards wol waits until the
 machine's check has stopped answering (twice in a row; wol starts looking only when the minute is over; by
 `man shutdown` new logins are refused on a Mac or a Linux node during that minute; neither has been watched on a
-real Mac) and, for `reboot`, answers again; up to
+real Mac or Linux node) and, for `reboot`, answers again; up to
 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
 watched, and wol says so instead of waiting. A restart that keeps the machine away for less than two checks in a
 row can be missed; wol then says that it does not know whether it restarted. On Windows a person who is only
@@ -69,8 +69,10 @@ keeps nothing. If `sudo` would need a password (the file was removed, changed, o
 What this means: the account can also run those two commands without a password outside wol, from any shell
 of that account. On Linux, `wol setup boot on` prints sudo lines of its own (in `/etc/sudoers.d/wol-boot`) that let
 the account restart with `systemctl reboot` without a password whatever `wol setup power` says; `wol setup power`
-there reminds of it. The rule is put in place on macOS and Linux with stand-ins for `sudo` and `visudo` in the tests;
-it has been put in place for real only on the machines listed in [Using wol](usage.md#what-has-not-been-run-on-real-machines).
+there reminds of it. The rule has been put in place only with stand-ins for `sudo` and `visudo` in the tests, not yet on a
+real machine (see [Using wol](usage.md#what-has-not-been-run-on-real-machines)). An account whose name sudoers would
+read as more than that one account (`ALL`, a name of capital letters, digits and `_` only, which sudoers takes as an
+alias, or a name with a dot) gets no rule, and the switch stays off.
 
 ## The programs a node runs
 
