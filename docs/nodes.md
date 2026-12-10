@@ -96,7 +96,7 @@ old PATH until it is closed. On Linux, put the PATH line before any early return
 
 What a holder of a node's wol key can ask another node for, and nothing else: wake a device on that node's network,
 read the list, send a list to be merged, be told who is logged in there (names and kinds of session, and whether
-the node takes the next request), shut that node down or restart it, and request a one-time restart into another OS
+the node takes the next request), shut that node down or restart it if `wol setup power on` was run there, and request a one-time restart into another OS
 if `wol setup boot on` was run there.
 
 Shutdown and restart, and who may ask for them, are in [Shutdown and restart](power.md).

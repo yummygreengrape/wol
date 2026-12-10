@@ -380,12 +380,17 @@ class BootRequestTest(_Switches):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertTrue(out.startswith("ERR unsupported "), out)
 
-    def test_a_linux_node_still_does_not_shut_down_or_restart(self):
+    def test_shutdown_and_reboot_of_a_linux_node_do_not_go_through_the_boot_switch(self):
         self.turn("power", True)
         self.turn("boot", True)
         for op in ("shutdown", "reboot"):
-            status, out = self.serve("wol/1 %s" % op)
-            self.assertTrue(out.startswith("ERR unsupported"), out)
+            ran, out = [], io.BytesIO()
+            status = wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 %s" % op}, io.BytesIO(b""), out, self.inv_path, now=NOW,
+                               os_name="linux", boot_switch=self.switch, power=lambda *a: self.fail("the Windows runner"),
+                               sudo=lambda argv, env: ran.append(argv) or (0, b""))
+            self.assertEqual((status, out.getvalue().decode()), (wol.EXIT_OK, "OK %s in 1 minute\n" % op))
+            self.assertEqual(ran, [["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-h" if op == "shutdown" else "-r", "+1"]])
+        self.assertEqual(self.switched, [])
 
 
 class BootRefusedRequestTest(_Switches):
@@ -455,7 +460,8 @@ class SetupBootTest(_Switches):
 
     def test_power_on_leaves_boot_off(self):
         out, err = io.StringIO(), io.StringIO()
-        self.assertEqual(wol.main(["setup", "power", "on"], stdout=out, stderr=err), wol.EXIT_OK)
+        with mock.patch.object(wol, "this_os", lambda: "windows"):              # (macOS, Linux: the sudo rule as well)
+            self.assertEqual(wol.main(["setup", "power", "on"], stdout=out, stderr=err), wol.EXIT_OK)
         self.assertTrue(wol.power_enabled()[0])
         self.assertFalse(wol.boot_enabled()[0])
 

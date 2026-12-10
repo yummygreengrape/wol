@@ -747,13 +747,11 @@ def self_name():
 #                         of session) and whether it takes the next two
 #   wol/1 shutdown        receiver shuts itself down / restarts, if that was
 #   wol/1 reboot          turned on on it (`wol setup power on`, see
-#                         power_enabled). Windows: at once, no password.
-#                         macOS: the request body (stdin) is one line, the
-#                         password of the account serve runs as (it has to
-#                         be an administrator), handed to sudo and to
-#                         nothing else; attempts are counted and followed by
-#                         a growing wait (see "Password attempts"). Linux
-#                         answers "ERR unsupported"
+#                         power_enabled). Windows: in 5 seconds. macOS and
+#                         Linux: in one minute, through sudo -n and the rule
+#                         `wol setup power on` put in /etc/sudoers.d. No
+#                         password anywhere; a request body (an older wol's
+#                         password) is refused and nothing is run
 #
 #   wol/1 boot <device>   receiver restarts itself into another OS of the
 #                         same machine: <device> is that OS's device entry
@@ -899,10 +897,6 @@ POWER_DELAY = 5              # seconds Windows waits before it goes down, so tha
 POWER_OPS = ("shutdown", "reboot")
 WHO_KINDS = ("console", "remote", "terminal", "disconnected", "other")
 POSIX_PROGRAM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
-MAC_POWER_DELAY = 1          # minutes macOS waits (shutdown +1): `now` could end the session before the answer is out
-POWER_BODY_MAX = 1024        # bytes of the request body of a macOS shutdown or reboot: one line, the password
-#                              (1023 bytes, which is as much as sudo takes, and the line end)
-POWER_BODY_TIMEOUT = 10.0
 
 
 def _win_values():
@@ -927,8 +921,8 @@ def system_programs(os_name=None, win_values=None):
     Windows: shutdown.exe ends with error 203 without COMPUTERNAME in its
     environment (measured); the values are the ones the API gives."""
     os_name = os_name or this_os()
-    if os_name == "macos":
-        return {"who": "/usr/bin/who", "sudo": "/usr/bin/sudo", "power": "/sbin/shutdown"}, dict(POSIX_PROGRAM_ENV)
+    if os_name in POSIX_POWER:
+        return {"who": "/usr/bin/who", "sudo": SUDO, "power": POSIX_POWER[os_name]}, dict(POSIX_PROGRAM_ENV)
     if os_name != "windows":
         return {"who": "/usr/bin/who"}, dict(POSIX_PROGRAM_ENV)
     system, windows, computer = (win_values or _win_values)()
@@ -1014,6 +1008,9 @@ def account_home():
 
 
 SWITCHES = ("power", "boot")    # power: shutdown and reboot requests; boot: restarting into another OS (0.4)
+POSIX_POWER_MEANING = ("Every node whose wol key is registered for this account can now shut this machine down or "
+                       "restart it, one minute after asking; no password is sent. The sudo rule lets this account run "
+                       "those two commands without a password, also from a shell of this account without wol.")
 
 
 def switch_meaning(which, os_name):
@@ -1021,13 +1018,9 @@ def switch_meaning(which, os_name):
     if which == "power":
         return {"windows": "Every node whose wol key is registered for this account can now shut this machine "
                            "down or restart it (Windows asks for no password).",
-                "macos": "Every node whose wol key is registered for this account can now shut this machine "
-                         "down or restart it by sending this account's password (the account has to be an "
-                         "administrator), and can try passwords (each attempt is followed by a growing "
-                         "wait). If sudo asks this account for no password, the wol key alone is "
-                         "enough."}.get(
-            os_name, "This version of wol does not shut down or restart a Linux node: the switch has no "
-                     "effect here yet.")
+                "macos": POSIX_POWER_MEANING, "linux": POSIX_POWER_MEANING}.get(
+            os_name, "This version of wol does not shut down or restart a %s node: the switch has no effect here."
+                     % os_name)
     if os_name == "macos":
         return "This version of wol does not restart a macOS node into another OS: the switch has no effect here."
     return ("Every node whose wol key is registered for this account can now restart this machine, at once and "
@@ -1090,225 +1083,282 @@ def boot_enabled(path=None):
     return state == "on", why
 
 
-def run_sudo(argv, env, password_line, timeout=None):
-    """Run sudo with the password on its standard input and nowhere else
-    (not in argv, not in the environment); its output is not read. Returns
-    its exit status, or None if it has not ended within timeout (it is left
-    alone then: whether it took effect is not known)."""
-    timeout = POWER_RUN_TIMEOUT if timeout is None else timeout
-    try:
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-    except OSError as exc:
-        raise RequestError("power-failed", "cannot run sudo (%s)" % type(exc).__name__, EXIT_FAIL)
-    try:
-        proc.communicate(password_line, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
-    return proc.returncode
-
-
-# ---- Password attempts (macOS shutdown and reboot) ---------------------------
+# ---- Shutdown and reboot on macOS and Linux: a sudoers file of this account ----
 #
-# A holder of a node's wol key could otherwise try the administrator's
-# password of a macOS node once per request, as fast as requests go. So every
-# attempt is written down BEFORE sudo is called and the record is removed
-# only when sudo ended with 0: requests that arrive together, a sudo that
-# never ends and a serve that dies in between are all counted. After the n-th
-# attempt in a row the node refuses for min(30 * 2**(n-1), 3600) seconds
-# (30 s, 1 min, 2 min, ... one hour from the 8th), the right password
-# included, and after the 100th until the record is removed by hand on that
-# node. (The shortest wait has to stay longer than POWER_RUN_TIMEOUT: then no
-# second attempt can be written down while the first one's sudo may still end
-# with 0 and remove the record.) (Borrowed from NIST SP 800-63B-4 sec. 3.2.2: no more than 100
-# consecutive failures, a wait that grows "e.g., 30 seconds up to an hour",
-# earlier failures disregarded after a success. The doubling, the use of 100
-# and of the two ends as values, and counting before the attempt are this
-# program's.) It limits the wol key only: whoever has a shell as that account
-# can remove the record, and can call sudo directly anyway.
+# `wol setup power on` puts one file into /etc/sudoers.d (through sudo, which
+# asks for the password itself: wol never sees it) that lets this account, and
+# no other, run exactly the two commands of posix_power_argv without a
+# password; `wol setup power off` takes it away again. serve runs them with
+# sudo -n: no password is read, sent or kept anywhere. sudoers cannot tell
+# what started a command, so whoever has a shell as this account can run the
+# same two commands; the wol key reaches them only through serve.
 
-LOCK_BASE, LOCK_CAP, LOCK_TRIES = 30, 3600, 100
-LOCK_RECORD_MAX = 4096
-LOCK_RECORD_HINT = "remove ~/.config/wol/power-lock.json on that node"      # (no absolute path: no account name)
+POSIX_POWER = {"macos": "/sbin/shutdown", "linux": "/usr/sbin/shutdown"}
+POSIX_POWER_DELAY = 1        # minutes (shutdown +1): `now` could end the session before the answer is out
+SUDO = "/usr/bin/sudo"
+VISUDO = "/usr/sbin/visudo"
+SUDOERS_DIR = "/etc/sudoers.d"
+SUDOERS_MAX = 4096
+POWER_BODY_MAX = 1024        # an older wol sent a Mac its password as the request body: read only to be refused
+POWER_BODY_TIMEOUT = 10.0
 
 
-def power_lock_path():
-    home = account_home()
-    return os.path.join(home, ".config", "wol", "power-lock.json") if home else ""
+def posix_power_argv(os_name, op):
+    """The command a macOS or Linux node runs (after sudo -n) for op."""
+    return [POSIX_POWER[os_name], "-h" if op == "shutdown" else "-r", "+%d" % POSIX_POWER_DELAY]
 
 
-def lock_wait(tries):
-    """Seconds this node refuses after the tries-th attempt in a row."""
-    return min(LOCK_BASE * 2 ** (tries - 1), LOCK_CAP)
+def sudoers_user(user):
+    """user if it can go into a sudoers line and into the name of a file in
+    /etc/sudoers.d as it is, else None (sudo skips files whose name has a dot)."""
+    return user if USER_RE.fullmatch(user) and "." not in user else None
 
 
-def read_power_lock(path):
-    """(tries, time of the last attempt) or None if there is no record.
-    A record that cannot be read as exactly that is an error until someone
-    removes it: it is never taken as "no attempts"."""
-    def unusable(why):
-        return RequestError("lock-record", "the record of password attempts %s; %s" % (why, LOCK_RECORD_HINT), EXIT_FAIL)
-    if not path:
-        raise unusable("has no place (the home folder of this account could not be found)")
-    try:
-        info = _stat_or_none(path, os.lstat)
-        if info is None:
-            return None
-        if not stat.S_ISREG(info.st_mode):
-            raise unusable("is not a plain file")
-        if info.st_size > LOCK_RECORD_MAX:
-            raise unusable("is too large")
-        with open(path, "rb") as fh:
-            raw = fh.read(LOCK_RECORD_MAX + 1)
-    except OSError as exc:
-        raise unusable("cannot be read (%s)" % type(exc).__name__)
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise unusable("is not in the form wol writes")
-    tries, at = (data.get("tries"), data.get("at")) if isinstance(data, dict) and set(data) == {"tries", "at"} else (None, None)
-    try:
-        at = float(at) if type(at) in (int, float) else None          # (an integer too large for a float: OverflowError)
-    except OverflowError:
-        at = None
-    if type(tries) is not int or not 1 <= tries <= LOCK_TRIES or at is None or at != at or \
-            at in (float("inf"), float("-inf")) or len(raw) > LOCK_RECORD_MAX:
-        raise unusable("is not in the form wol writes")
-    return tries, at
+def power_sudoers_path(user):
+    return "%s/wol-power-%s" % (SUDOERS_DIR, user)
 
 
-def write_power_lock(path, tries, at):
-    """Replace the record in one step. Raises RequestError if it cannot be written."""
-    try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".power-lock-", dir=os.path.dirname(path))
+def power_sudoers_rule(os_name):
+    """What `sudo -l` lists for the line of power_sudoers_text."""
+    return "(root) NOPASSWD: " + ", ".join(" ".join(posix_power_argv(os_name, op)) for op in POWER_OPS)
+
+
+def power_sudoers_text(os_name, user):
+    """The whole file, as bytes: what is put there and what has to be there to be taken away again."""
+    return ("# wol: lets %s shut this machine down or restart it without a password. Put here by wol setup power on;\n"
+            "# wol setup power off removes it (only while it is exactly this).\n"
+            "%s ALL=%s\n" % (user, user, power_sudoers_rule(os_name))).encode("ascii")
+
+
+def run_sudo_power(argv, env, timeout=None):
+    """Run sudo -n with the command that shuts this machine down. Nothing is
+    on its standard input; what it writes to standard error goes to a file
+    (not a pipe: a process the command leaves behind cannot keep this call
+    waiting) and is returned, cut short. (exit status or None if it has not
+    ended within timeout - it is left alone then -, what it wrote)."""
+    timeout = POWER_RUN_TIMEOUT if timeout is None else timeout
+    with tempfile.TemporaryFile() as errfile:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"tries": tries, "at": at}, fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-    except OSError as exc:
-        raise RequestError("lock-record", "the record of password attempts cannot be written (%s); nothing was tried"
-                           % type(exc).__name__, EXIT_FAIL)
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errfile, env=env)
+        except OSError as exc:
+            raise RequestError("power-failed", "cannot run sudo (%s)" % type(exc).__name__, EXIT_FAIL)
+        try:
+            status = proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            status = None
+        errfile.seek(0)
+        return status, errfile.read(4096)
 
 
-@contextlib.contextmanager
-def record_lock(path, timeout):
-    """One request at a time for the record of password attempts: an flock
-    on <path>.lock, which the system lets go of when the process that holds
-    it ends or dies. The file stays and is never taken over, so one left
-    behind is not a lock that anyone holds. (A lock file older than a minute
-    used to be removed and taken over, and requests that arrived together
-    could then each take it over from the other: two of them got to sudo for
-    one attempt written down.) Raises LockBusy. Where there is no fcntl - not
-    a Mac, and only tests get here - it is inventory_lock (msvcrt there)."""
+def posix_power(op, os_name, stdin, sudo=None, programs=None):
+    """Shut this Mac or Linux machine down or restart it in a minute. Returns
+    the text of the answer; raises RequestError."""
     try:
-        import fcntl
-    except ImportError:
-        with inventory_lock(path, timeout=timeout):
-            yield
-        return
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise LockBusy("the record of password attempts is locked by another wol")
-                time.sleep(0.05)
-        yield
-    finally:
-        os.close(fd)                              # (lets go of it)
-
-
-def check_power_lock(path, now, rewrite=False):
-    """Raise RequestError if this node refuses password attempts now.
-    Returns the number of attempts in a row so far (0 if there is no record).
-    A record whose time is later than now (the clock was set back, or the
-    record was changed: the two cannot be told apart) refuses too, and with
-    rewrite=True its time becomes now, so that the wait starts again."""
-    record = read_power_lock(path)
-    if record is None:
-        return 0
-    tries, at = record
-    if tries >= LOCK_TRIES:
-        raise RequestError("locked-out", "%d password attempts in a row were not accepted; %s to reset"
-                           % (tries, LOCK_RECORD_HINT), EXIT_FAIL)
-    if at > now:
-        if rewrite:
-            write_power_lock(path, tries, now)
-        at = now
-    left = at + lock_wait(tries) - now
-    if left > 0:
-        raise RequestError("locked", "%d seconds until the next attempt" % max(1, int(left + 0.999)), EXIT_FAIL)
-    return tries
-
-
-def read_password_line(stdin):
-    """The request body of a macOS shutdown or reboot: exactly one line (a
-    final newline is allowed and is added if missing). Several lines would
-    let sudo try several passwords in one request (it reads up to three)."""
-    try:
-        body = _read_limited(stdin, POWER_BODY_MAX, POWER_BODY_TIMEOUT)
-    except RequestError as exc:
-        raise RequestError("bad-body", "the request body is the password on one line of at most %d bytes (%s)"
-                           % (POWER_BODY_MAX - 1, exc.code), exc.status)
-    if re.fullmatch(rb"[^\r\n\x00]+\n?", body) is None:
-        raise RequestError("bad-body", "the request body is the password on exactly one line")
-    line = body if body.endswith(b"\n") else body + b"\n"
-    if len(line) > POWER_BODY_MAX:                # sudo takes 1023 bytes of password (man sudo_plugin, SUDO_CONV_REPL_MAX):
-        raise RequestError("bad-body", "the password is longer than %d bytes" % (POWER_BODY_MAX - 1))    # the rest would be
-    return line                                   # read as a second one
-
-
-def mac_power(op, stdin, sudo=None, programs=None, clock=None):
-    """Shut this Mac down or restart it with the password from the request
-    body. Returns the text of the answer; raises RequestError."""
-    clock = clock or time.time
-    path = power_lock_path()
-    try:
-        check_power_lock(path, clock())           # refused before anything is read
-    except RequestError as exc:
-        if exc.code == "locked":                  # if it is the clock that is behind the record: start the wait now
-            with contextlib.suppress(RequestError, LockBusy, OSError):
-                with record_lock(path, SERVE_LOCK_WAIT):
-                    check_power_lock(path, clock(), rewrite=True)
-        raise
-    line = read_password_line(stdin)              # a body that is not one line is not an attempt
-    try:
-        with record_lock(path, SERVE_LOCK_WAIT):                  # one request at a time looks and writes
-            tries = check_power_lock(path, clock(), rewrite=True) + 1
-            write_power_lock(path, tries, clock())                # counted before it is tried
-    except LockBusy:
-        raise RequestError("lock-record", "the record of password attempts is in use by another request; nothing was "
-                           "tried", EXIT_FAIL)
-    except OSError as exc:                        # (the folder of the lock file)
-        raise RequestError("lock-record", "the record of password attempts cannot be written (%s); nothing was tried"
-                           % type(exc).__name__, EXIT_FAIL)
-    paths, env = (programs or system_programs)("macos")
-    argv = [paths["sudo"], "-k", "-S", "-p", "", paths["power"], "-h" if op == "shutdown" else "-r", "+%d" % MAC_POWER_DELAY]
-    after = ("next attempt in %d seconds" % lock_wait(tries) if tries < LOCK_TRIES
-             else "that was attempt %d in a row, no more are taken; %s to reset" % (tries, LOCK_RECORD_HINT))
-    try:
-        status = (sudo or run_sudo)(argv, env, line)
-    except RequestError as exc:                   # sudo could not be started: no password was tried, but it is counted
-        raise RequestError(exc.code, "%s; %s" % (exc, after), exc.status)
+        body = _read_limited(stdin, POWER_BODY_MAX, POWER_BODY_TIMEOUT) if stdin is not None else b""
+    except RequestError:
+        body = None
+    if body != b"":                               # an older wol sending a password, or something else: nothing is run
+        raise RequestError("password-not-taken", "this version of wol takes no password and ran nothing; update wol on "
+                           "the node that asked", EXIT_FAIL)
+    paths, env = (programs or system_programs)(os_name)
+    status, errtext = (sudo or run_sudo_power)([paths["sudo"], "-n"] + posix_power_argv(os_name, op), env)
     if status is None:
         raise RequestError("power-unknown", "sudo had not ended after %.0fs; whether the %s is going to happen is not "
-                           "known; %s" % (POWER_RUN_TIMEOUT, op, after), EXIT_FAIL)
-    if status != 0:                               # the password, or sudo could not run the command: it says 1 for both
-        raise RequestError("power-denied", "sudo exited %d; %s" % (status, after), EXIT_FAIL)
-    with contextlib.suppress(OSError, LockBusy):  # accepted: earlier attempts are forgotten
-        with record_lock(path, SERVE_LOCK_WAIT):
+                           "known" % (POWER_RUN_TIMEOUT, op), EXIT_FAIL)
+    if status != 0:
+        if b"a password is required" in errtext:
+            raise RequestError("no-sudo-rule", "sudo would need a password for it here, so nothing happened (on that "
+                               "node, as the account wol logs in as: wol setup power on)", EXIT_FAIL)
+        raise RequestError("power-failed", "sudo exited %d; it did not report that the %s was scheduled" % (status, op),
+                           EXIT_FAIL)
+    return "%s in %d minute" % (op, POSIX_POWER_DELAY)
+
+
+def run_on_terminal(argv):
+    """Run a program on this terminal - sudo asks for its password there - and
+    return (exit status, what it wrote to standard output); (None, "") if it
+    cannot be started. Only for commands a person runs, never for serve."""
+    try:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE)
+    except OSError:
+        return None, ""
+    return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+
+def sudo_rules():
+    """What `sudo -k -n -l` lists for this account (sudo asks for no password
+    and uses no earlier one), or None if it does not list anything that way."""
+    try:
+        status, out, _ = run_query([SUDO, "-k", "-n", "-l"], dict(POSIX_PROGRAM_ENV))
+    except RequestError:
+        return None
+    return out.decode("utf-8", "replace") if status == 0 else None
+
+
+def power_rule_applies(os_name, rules):
+    """True if sudo lists the rule of power_sudoers_text for this account, False if not, None if it cannot be told."""
+    if rules is None:
+        return None
+    return power_sudoers_rule(os_name) in [line.strip() for line in rules.splitlines()]
+
+
+def _sudoers_file_look(path):
+    """"absent", "present" or "unknown" (it cannot be looked at as this account)."""
+    try:
+        return "present" if _stat_or_none(path, os.lstat) is not None else "absent"
+    except OSError:
+        return "unknown"
+
+
+def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=None):
+    """`wol setup power-sudoers on|off`, run as root through sudo by wol setup
+    power on|off: puts the file of the account that ran sudo (SUDO_UID) in
+    place, or takes it away. Never touches a file that is not exactly what
+    wol writes for that account. Writes one word: placed, already, different,
+    removed, absent or invalid. (The two commands that check it are run here,
+    as root; nothing else is.)"""
+    os_name, environ = os_name or this_os(), os.environ if environ is None else environ
+    check = check or (lambda a: run_query(a, dict(POSIX_PROGRAM_ENV), timeout=30)[0])
+    _need(argv in (["on"], ["off"]), "usage: wol setup power-sudoers on|off  (run by wol setup power, through sudo)")
+    _need((os.getuid() if uid is None else uid) == 0 and os_name in POSIX_POWER and environ.get("SUDO_UID", "").isdigit(),
+          "wol setup power-sudoers is run by wol setup power on|off through sudo, as root")
+    import pwd
+    try:
+        user = sudoers_user(pwd.getpwuid(int(environ["SUDO_UID"])).pw_name)
+    except KeyError:
+        user = None
+    _need(user is not None, "the account that ran sudo has no name that can go into a sudoers file")
+    path, want = power_sudoers_path(user), power_sudoers_text(os_name, user)
+    info = _stat_or_none(path, os.lstat)
+    have = None
+    if info is not None and stat.S_ISREG(info.st_mode) and info.st_size <= SUDOERS_MAX:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            have = fh.read(SUDOERS_MAX + 1)
+    if argv == ["off"]:
+        if info is None:
+            result = "absent"
+        elif have == want:
             os.unlink(path)
-    return "%s in %d minute" % (op, MAC_POWER_DELAY)
+            result = "removed"
+        else:
+            result = "different"
+        out.write(result + "\n")
+        return EXIT_OK
+    if info is not None:
+        out.write("already\n" if have == want else "different\n")
+        return EXIT_OK
+    # Written under a name with a dot (sudo reads no such file), checked, then linked to its name: a file that is not
+    # complete or not valid is never where sudo reads it, and link does not replace a file that came there meanwhile.
+    tmp = os.path.join(SUDOERS_DIR, ".wol-power-new-%s" % os.urandom(6).hex())
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o440)
+    try:
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o440)
+            os.write(fd, want)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if check([VISUDO, "-c", "-q", "-f", tmp]) != 0:
+            out.write("invalid\n")
+            return EXIT_OK
+        os.link(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+    if check([VISUDO, "-c", "-q"]) != 0:          # the whole configuration as sudo reads it now
+        os.unlink(path)
+        out.write("invalid\n")
+        return EXIT_OK
+    out.write("placed\n")
+    return EXIT_OK
+
+
+def _power_sudoers_step(action, terminal=None):
+    """Run power_sudoers_root through sudo; its word, or None if sudo did not run it to the end."""
+    status, text = (terminal or run_on_terminal)(
+        [SUDO, sys.executable, "-I", os.path.abspath(__file__), "setup", "power-sudoers", action])
+    word = text.strip()
+    return word if status == 0 and word in ("placed", "already", "different", "removed", "absent", "invalid") else None
+
+
+def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
+    """The sudo rule for wol setup power on (macOS, Linux). Raises
+    LocalConfigError - and then the switch stays off - unless sudo, after
+    it, lets this account run the two commands without a password."""
+    user = sudoers_user(account_user())
+    if user is None:
+        raise LocalConfigError("the name of this account (%r) cannot go into a sudoers file (letters, digits, _ and -, "
+                               "no dot); shutdown and reboot stay off" % account_user())
+    for program in (SUDO, VISUDO, POSIX_POWER[os_name]):
+        if not (exists or os.path.exists)(program):
+            raise LocalConfigError("%s is not there; shutdown and reboot stay off" % program)
+    path = power_sudoers_path(user)
+    out.write("This account also needs a sudo rule for exactly the two commands. wol puts it in %s through sudo, which "
+              "asks for this account's password (wol does not see it):\n  %s ALL=%s\n"
+              % (path, user, power_sudoers_rule(os_name)))
+    out.flush()
+    word = _power_sudoers_step("on", terminal)
+    if word not in ("placed", "already"):
+        raise LocalConfigError({
+            None: "sudo did not put %s in place (refused, or no password was given); nothing was changed" % path,
+            "different": "%s is there with something else in it; wol leaves it alone. Look at it (sudo cat %s) and "
+                         "remove it by hand if it is not needed" % (path, path),
+            "invalid": "visudo did not accept the rule; nothing was left in %s" % SUDOERS_DIR}[word]
+            + "; shutdown and reboot stay off")
+    applies = power_rule_applies(os_name, (rules or sudo_rules)())
+    if not applies:
+        if word == "placed":
+            _power_sudoers_step("off", terminal)
+        raise LocalConfigError("sudo does not apply %s (does /etc/sudoers read %s, with an includedir line?)%s; "
+                               "shutdown and reboot stay off" % (path, SUDOERS_DIR,
+                                                                 "; it was taken away again" if word == "placed" else ""))
+    out.write("sudo rule: %s (%s)\n" % ("in place" if word == "placed" else "already in place", path))
+
+
+def power_sudoers_off(out, err, terminal=None):
+    """Take the sudo rule away for wol setup power off. Returns False if it may still be there."""
+    user = sudoers_user(account_user())
+    if user is None:
+        return True
+    path = power_sudoers_path(user)
+    if _sudoers_file_look(path) == "absent":
+        out.write("sudo rule: not there (%s)\n" % path)
+        return True
+    out.write("wol takes away %s through sudo, which asks for this account's password:\n" % path)
+    out.flush()
+    word = _power_sudoers_step("off", terminal)
+    if word in ("removed", "absent"):
+        out.write("sudo rule: %s (%s)\n" % ("removed" if word == "removed" else "not there", path))
+        return True
+    err.write("wol: %s was not removed (%s); it still lets this account run the two commands without a password. "
+              "Remove it by hand: sudo rm %s\n" % (path, "it has something else in it" if word == "different" else
+                                                   "sudo did not run to the end", path))
+    return False
+
+
+def power_sudoers_status(out, os_name, rules=None):
+    """The lines `wol setup power` adds on macOS and Linux."""
+    user = sudoers_user(account_user())
+    if user is None:
+        out.write("sudo rule: this account's name cannot go into a sudoers file\n")
+        return
+    path, listed = power_sudoers_path(user), (rules or sudo_rules)()
+    look = {"present": "there", "absent": "not there", "unknown": "cannot be looked at as this account"}
+    applies = power_rule_applies(os_name, listed)
+    out.write("sudo rule: %s is %s; sudo %s\n" % (
+        path, look[_sudoers_file_look(path)],
+        "lets this account run the two commands without a password" if applies else
+        "does not let this account run them without a password" if applies is False else
+        "cannot be asked without a password whether it lets this account run them"))
+    if os_name == "linux":
+        restart = " ".join(linux_boot_argvs("")[2])
+        seen = None if listed is None else any(l.strip().endswith("NOPASSWD: " + restart) for l in listed.splitlines())
+        out.write("note: the sudo lines of wol setup boot (%s) let this account run %s without a password whatever "
+                  "this switch says%s\n" % (SUDOERS_FILE, restart, {True: "; sudo lists that line now",
+                                                                    False: "; sudo does not list that line now",
+                                                                    None: ""}[seen]))
 
 
 def _login_name(text):
@@ -1358,10 +1408,14 @@ def parse_quser(text):
     return users, unparsed
 
 
-def who_here(os_name=None, query=None, programs=None):
+def who_here(os_name=None, query=None, programs=None, asking=None, me=None):
     """Who is logged in on this machine: ([(name, kind)], unreadable sessions).
     "Nobody" is said only when the program said so in the form that is known;
-    anything else that cannot be read is an error, never "nobody"."""
+    anything else that cannot be read is an error, never "nobody". On Linux,
+    `who` also lists the ssh session without a terminal that a request comes
+    in on (measured on Fedora 45: "<account> sshd <time> (<address>)"): one
+    such line of this account from the address in asking (SSH_CONNECTION) is
+    left out - when there are more, the others count."""
     os_name = os_name or this_os()
     paths, env = (programs or system_programs)(os_name)
     status, out, err = (query or run_query)([paths["who"]], env)
@@ -1378,18 +1432,31 @@ def who_here(os_name=None, query=None, programs=None):
         return users, unparsed
     if status != 0:
         raise RequestError("query-failed", "who exited %d" % status, EXIT_FAIL)
+    if os_name == "linux" and asking:
+        text = _without_own_session(text, asking.split(" ")[0], account_user() if me is None else me)
     return parse_who(text)
 
 
-def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=None, clock=None):
+def _without_own_session(text, address, me):
+    """The who text without the first line of the request's own session."""
+    rows = text.split("\n")
+    for i, row in enumerate(rows):
+        parts = row.split()
+        if not row[:1].isspace() and len(parts) >= 3 and parts[0] == me and parts[1] == "sshd" and \
+                parts[-1] == "(%s)" % address:
+            return "\n".join(rows[:i] + rows[i + 1:])
+    return text
+
+
+def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=None):
     """Shut this machine down or restart it. Returns the text of the answer."""
     os_name = os_name or this_os()
     if not power_enabled()[0]:                    # before anything else: nothing is run, nothing is read
         raise RequestError("power-off", "shutdown and reboot are turned off on this node (on that node: wol setup "
                            "power on)", EXIT_FAIL)
-    if os_name == "macos":
-        return mac_power(op, stdin, sudo, programs, clock)
-    if os_name != "windows":                      # no Linux node was there to measure with: not in this version
+    if os_name in POSIX_POWER:
+        return posix_power(op, os_name, stdin, sudo, programs)
+    if os_name != "windows":
         raise RequestError("unsupported", "%s of a %s node is not in this version of wol" % (op, os_name), EXIT_FAIL)
     paths, env = (programs or system_programs)(os_name)
     status = (power or run_power)(windows_power_argv(paths["power"], op), env)
@@ -1757,7 +1824,7 @@ def _windows_boot_next_locked(boot, encoding):
 
 
 def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None,
-          os_name=None, query=None, power=None, programs=None, sudo=None, clock=None, boot_switch=None):
+          os_name=None, query=None, power=None, programs=None, sudo=None, boot_switch=None):
     """Entry point for the restricted key. Returns the exit status."""
     inv_path = inv_path or inventory_path()
 
@@ -1771,11 +1838,11 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
         elif op == "pull":
             reply("OK inventory", dump_inventory(load_inventory_file(inv_path, now)))
         elif op == "who":
-            users, unparsed = who_here(os_name, query, programs)
+            users, unparsed = who_here(os_name, query, programs, asking=env.get("SSH_CONNECTION"))
             reply("OK who users %d unparsed %d power %s" % (len(users), unparsed, "on" if power_enabled()[0] else "off"),
                   "".join("user %s %s\n" % user for user in users).encode("utf-8"))
         elif op in POWER_OPS:
-            reply("OK " + power_here(op, os_name, power, programs, stdin, sudo, clock))
+            reply("OK " + power_here(op, os_name, power, programs, stdin, sudo))
         elif op == "boot":
             reply("OK " + boot_here(arg, lambda: load_inventory_file(inv_path, now), None, os_name, boot_switch))
         else:  # push
@@ -4137,8 +4204,7 @@ class NodeSetup:
 #   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
 #   wol remove <kind> <name>   sync, show the entry, ask y/N, mark deleted, sync again
 #   wol shutdown|reboot <name> sync, say who is logged in there, ask Y/n and, when anyone is
-#                              logged in there, for the name as well (a Mac: then for its password,
-#                              not shown), ask the node to shut itself down /
+#                              logged in there, for the name as well, ask the node to shut itself down /
 #                              restart, wait until it is down (and up again)
 #   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
 #   wol help | -h | --help | --version
@@ -4149,7 +4215,7 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
@@ -4162,8 +4228,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol add router|node|device    add an entry by answering questions (node: also sets that machine up;
                                      router: also how it is woken from outside, relay or its port forwarding)
        wol remove router|node|device <name>
-       wol shutdown <name>           turn off a Windows or macOS node that is also a device (asks first;
-                                     a Mac also asks for its password)
+       wol shutdown <name>           turn off a node that is also a device (asks first)
        wol reboot <name>             restart it and wait until it is back
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
@@ -4404,7 +4469,8 @@ def format_device_list(inv, me=None):
     return text + "".join("%-*s  %-17s  %-10s  %s\n" % (width, n, mac, net, last) for n, mac, net, last in rows)
 
 
-SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name", "power", "boot")
+SETUP_STEPS = ("install", "keygen", "authorize", "trust", "path", "confirm", "probe", "name", "power", "boot",
+               "power-sudoers")
 
 
 def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
@@ -4446,6 +4512,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             _need(len(argv) == 1, "usage: wol setup probe")
             stdout.write(json.dumps(probe_this_node(), sort_keys=True) + "\n")
             return EXIT_OK
+        if argv[0] == "power-sudoers":
+            return power_sudoers_root(argv[1:], stdout)
         if argv[0] in SWITCHES:
             # The switch belongs to the account that runs this, not to the machine: the path is always shown, so that
             # running it as another account (sudo, another administrator) cannot pass for the account that serves.
@@ -4459,9 +4527,12 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             if os.name == "posix" and os.getuid() == 0:
                 stderr.write("wol: note: this is the switch of root. Requests are answered by the account whose "
                              "authorized_keys has the wol key lines; run this as that account, without sudo\n")
+            sudoers = which == "power" and this_os() in POSIX_POWER and not (os.name == "posix" and os.getuid() == 0)
             if not argv[1:]:
                 stdout.write("%s: %s (%s%s)\n" % (
                     what, "on" if state == "on" else "off", where, "; %s" % why if why and path else ""))
+                if sudoers:
+                    power_sudoers_status(stdout, this_os())
                 return EXIT_OK
             if state == "unknown":                # cannot tell what is there: neither "turned on" nor "turned off"
                 raise LocalConfigError("%s. wol cannot tell whether %s are on for this account; while that lasts, "
@@ -4469,6 +4540,8 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             if argv[1] == "on":
                 if state == "in the way":         # not overwritten, not called "on"
                     raise LocalConfigError("%s stay off: %s" % (what, why))
+                if sudoers:                       # the rule first: the switch is turned on only once sudo applies it
+                    power_sudoers_on(stdout, this_os())
                 if state == "off":
                     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
                     with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as fh:
@@ -4480,10 +4553,12 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                     stdout.write(linux_boot_setup_text())
                 return EXIT_OK
             if state == "on":
-                os.unlink(path)
+                os.unlink(path)                   # first: serve looks at the switch before anything else
             stdout.write("%s: %s (%s%s)\n" % (
                 what, "off" if state != "in the way" else "off as far as wol goes", where,
                 "; %s: clear that away by hand" % why if state == "in the way" else "" if state == "on" else "; already"))
+            if sudoers and not power_sudoers_off(stdout, stderr):
+                return EXIT_FAIL
             return EXIT_OK
         if argv[0] == "name":
             _need(len(argv) == 2, "usage: wol setup name NODE-NAME")
@@ -4655,64 +4730,13 @@ def _why_not(name, status, first, errtext):
     return "%s cannot be reached with the wol key (ssh exit %s)%s" % (name, status, ": " + last if last else "")
 
 
-class NoHiddenInput(Exception):
-    """A password cannot be taken here; the text says why."""
-
-
-def ask_secret(prompt):
-    """A line typed without being shown. Where the terminal cannot be told
-    not to show it (no terminal at all, input from a pipe), getpass would
-    read it anyway and only warn: that warning is an error here."""
-    import getpass
-    import warnings
-    if this_os() == "windows":
-        # There getpass reads the console keyboard (msvcrt.getwch) whatever standard input is, and warns only when
-        # sys.stdin was replaced. In an ssh session without a terminal it waited for that keyboard forever
-        # (measured on a Windows node); in one with a terminal standard input is a terminal and it works.
-        try:
-            terminal = sys.stdin is not None and sys.stdin.isatty()
-        except (ValueError, OSError):
-            terminal = False
-        if not terminal:
-            raise NoHiddenInput("the password cannot be typed here without being shown (no terminal)")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        try:
-            return getpass.getpass(prompt)
-        except getpass.GetPassWarning:
-            raise NoHiddenInput("the password cannot be typed here without being shown (no terminal)")
-        except UnicodeError:                      # (the error's own text names a byte of what was typed)
-            raise NoHiddenInput("what was typed cannot be read in this terminal's character encoding") from None
-
-
-def secret_line(secret):
-    """What was typed as the one line of a request body, or None if it
-    cannot be one. Bytes the terminal could not decode go out as they came
-    in; a character that arrived as two halves (the Windows console gives
-    them one by one) is put together; a half on its own cannot be encoded.
-    (Python marks an undecodable byte with a lone low half, U+DC80..U+DCFF:
-    such a half on its own cannot be told from that and goes out as the one
-    byte. The receiving side takes it as it comes.)"""
-    try:
-        data = secret.encode("utf-8", "surrogateescape")
-    except UnicodeEncodeError:
-        try:
-            data = secret.encode("utf-16-le", "surrogatepass").decode("utf-16-le").encode("utf-8")
-        except UnicodeError:
-            return None
-    if len(data) + 1 > POWER_BODY_MAX or re.search(rb"[\r\n\x00]", data):
-        return None
-    return data + b"\n"
-
-
 def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=None, sleep_fn=None, clock=None,
-                  wait_seconds=None, sync_fn=None, secret_fn=None):
+                  wait_seconds=None, sync_fn=None):
     """wol shutdown|reboot <name>. Returns the exit status: 0 done or
     cancelled, 1 waited without seeing it go down (or come back), 2 not a
     thing this can be asked of, 3 it could not be asked or did not do it."""
     transport, check_fn = transport or ssh_transport, check_fn or check_up
     sleep_fn, clock = sleep_fn or time.sleep, clock or time.monotonic
-    secret_fn = secret_fn or ask_secret
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
     nodes, devs = live(inv, "node"), live(inv, "dev")
     if name not in nodes or name not in devs:     # it has to run wol (to be asked) and be a device (to be woken again)
@@ -4723,12 +4747,12 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
         err.write("wol: %s is this node; wol does not %s the machine it runs on\n" % (name, op))
         return EXIT_USAGE
     node = nodes[name]
-    if node["os"] not in ("windows", "macos"):    # nothing at all is sent, not even the question who is logged in
+    if node["os"] not in ("windows",) + tuple(POSIX_POWER):    # nothing at all is sent, not even who is logged in
         err.write("wol: %s of a %s node is not in this version of wol; %s was not asked anything about it\n"
                   % (op, node["os"], name))
         return EXIT_FAIL
-    mac = node["os"] == "macos"
-    delay = MAC_POWER_DELAY * 60 if mac else POWER_DELAY      # seconds the node waits before it goes down
+    posix = node["os"] in POSIX_POWER
+    delay = POSIX_POWER_DELAY * 60 if posix else POWER_DELAY      # seconds the node waits before it goes down
     if not node["accept"]:
         err.write("wol: %s does not accept requests; it was not asked\n" % name)
         return EXIT_FAIL
@@ -4767,58 +4791,27 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     if not go:
         out.write("cancelled; nothing was sent\n")
         return EXIT_OK
-    body = b""
-    if mac:
-        # A Mac does it only with the password of the account the wol key logs in as there. It is asked for last,
-        # typed without being shown, and leaves this function only as the body of the one request below.
-        account = node["ssh"].rpartition("@")[0]
-        out.write("%s needs the password of %s there (an administrator). It is sent to %s only. One that is not "
-                  "accepted is counted there: after it %s takes no further attempt for a while (30 seconds at first, "
-                  "twice as long each time).\n" % (name, account or "the account wol logs in as", name, name))
-        out.flush()
-        try:
-            secret = secret_fn("Password of %s on %s (not shown; nothing to cancel): " % (account or "that account", name))
-        except EOFError:
-            secret = ""
-        except NoHiddenInput as exc:
-            err.write("wol: %s; nothing was sent\n" % (str(exc) or "the password cannot be typed here without being shown"))
-            return EXIT_FAIL
-        if not secret:
-            out.write("cancelled; nothing was sent\n")
-            return EXIT_OK
-        body = secret_line(secret)
-        if body is None:
-            err.write("wol: a password of more than %d bytes, with a line break in it or with characters that cannot be "
-                      "encoded cannot be sent; nothing was sent\n" % (POWER_BODY_MAX - 1))
-            return EXIT_FAIL
-
     # Going down can only be seen from here if the machine answers its check now, before it is asked.
     check = devs[name].get("check", "")
     watched = bool(check) and bool(check_fn(check))
-    status, first, _, errtext = transport(node["ssh"], format_request(op), body)
+    status, first, _, errtext = transport(node["ssh"], format_request(op))
     if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
         code = first[4:].split(" ", 1)[0] if first.startswith("ERR ") else ""
-        counted = "next attempt in " in first or "no more are taken" in first     # (what a Mac says once it has counted)
         err.write({
-            "locked": "     the password was not tried: %s counts the attempts made before and takes the next one only "
-                      "after that time\n" % name,
-            "locked-out": "     the password was not tried\n",
-            "lock-record": "     the password was not tried\n",
-            # sudo says 1 for a wrong password and for a command it could not run: this side cannot tell which.
-            "power-denied": "     %s did not %s: the password was not the right one, or sudo there could not run the "
-                            "command (is the account an administrator?). The attempt is counted.\n" % (name, op),
             "power-off": "     %s did nothing; shutdown and reboot have to be turned on there first\n" % name,
-            "power-failed": "     %s did not %s. No password was tried there, but the attempt is counted.\n" % (name, op)
-                            if mac and counted else "",
-            "bad-body": "     %s did nothing. A Mac answers this way when no password is sent: if the list has the wrong "
-                        "OS for %s, correct it (wol edit)\n" % (name, name) if not mac else
-                        "     %s did nothing and the attempt is not counted\n" % name,
+            "no-sudo-rule": "     %s did nothing: sudo there has no rule from wol setup power on for the account wol "
+                            "logs in as (removed, changed, or put in place by an older wol). Run there: wol setup "
+                            "power on\n" % name,
+            # A wol from before 0.5 on a Mac wants the password as the body; on Linux it did not do this at all.
+            "bad-body": "     %s did nothing: its wol is older and wants a password. Install this version of wol there, "
+                        "then run there: wol setup power on\n" % name,
+            "unsupported": "     %s did nothing: its wol is older. Install this version of wol there, then run there: "
+                           "wol setup power on\n" % name,
+            "password-not-taken": "",
         }.get(code, "     %s was not asked to go down\n" % name if first == OLD_VERSION_ANSWER else
               "     it is not known whether %s is going down; look at it (wol status %s)\n" % (name, name)
               if code == "power-unknown" or not first.startswith("ERR ") else ""))
-        if mac and not first.startswith("ERR "):  # the password went out and no answer that can be read came back
-            err.write("     if the request got to %s, the password attempt may be counted there\n" % name)
         return EXIT_FAIL
     out.write("%s: %s\n" % (name, _clean(first[3:])))
     if not check:
@@ -4844,7 +4837,7 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
             sleep_fn(WAIT_INTERVAL)
         out.write("\n")
         return None
-    if mac:
+    if posix:
         out.write("(%s starts going down %d seconds from now)\n" % (name, delay))
         out.flush()
     sleep_fn(delay)                               # it does not go down before that; a check that fails earlier is not it
@@ -4988,7 +4981,7 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
 
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, secret_fn=None, transport_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, transport_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -5208,7 +5201,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
             return EXIT_FAIL
         return power_command(action, name, inv, me, ask_fn, stdout, stderr, None, check_fn, sleep_fn, clock,
-                             wait_seconds, sync_fn, secret_fn)
+                             wait_seconds, sync_fn)
 
     devs = live(inv, "dev")
     if name not in devs:

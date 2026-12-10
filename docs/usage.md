@@ -124,5 +124,6 @@ device from an older node can replace the newer entry without those fields.
 
 - `wol add node` setting up a new node from the start in one run (its steps have been used one by one, see
   [Adding nodes](nodes.md)).
-- Shutting down or restarting a real Mac (run with a stand-in for `sudo` only).
+- Shutting down or restarting a real Mac or Linux node through the sudo rule of `wol setup power on` (run with
+  stand-ins for `sudo` and `visudo` only).
 - Sending through a real router's port forwarding (run against a UDP socket on the same machine).

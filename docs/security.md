@@ -24,12 +24,13 @@ into another OS) is one `ssh` connection with that node's wol key. wol has no ne
 What SSH does not settle, and what you should know before adding nodes:
 
 - **All nodes are trusted alike.** Any node with a registered wol key can send a list that the others merge. One node
-  that someone has taken over can change every entry on every node, including the address a Mac's password is sent
-  to (see [Shutdown and restart](power.md)).
+  that someone has taken over can change every entry on every node.
 - **The wol key has no passphrase**, because nodes sync without a person present. Whoever can read a node's
   `~/.config/wol/id_ed25519` can make every request listed in
   [What a node's wol key can do](nodes.md#what-a-nodes-wol-key-can-do), and nothing else.
-- **A Windows node that has `wol setup power on` shuts down for anyone holding a wol key**: no password is asked there.
+- **A node that has `wol setup power on` shuts down for anyone holding a wol key**: no password is asked, on any OS.
+  On macOS and Linux it also lets that account run the two shutdown commands without a password from any shell
+  (see [Shutdown and restart](power.md)).
 - **A node that has `wol setup boot on` restarts into the other OS of the same PC for anyone holding a wol key**,
   without asking anyone at the machine (see [Wake into a specific OS](usage.md#wake-into-a-specific-os)).
 - **To reach a node on another network, its sshd has to be reachable from where you are.**
@@ -52,9 +53,10 @@ What SSH does not settle, and what you should know before adding nodes:
 - **Make only machines you control nodes.** Any node can change the shared list, so a node is trusted as much as
   all of them together. A machine that other people use, or that is rarely updated, should be a device, not a node.
 - **Leave `wol setup power` and `wol setup boot` off where you do not need them.** Both start off. On Windows,
-  turning power on lets any wol key shut the machine down. On Windows and Linux, turning boot on lets any wol key
-  restart the PC into its other OS without asking, so unsaved work there can be lost. On a Mac, weigh the password route described in
-  [Shutdown and restart](power.md) first, and do not give the account that the wol key logs in as `NOPASSWD` in `sudo`.
+  turning power on lets any wol key shut the machine down, on every OS. On Windows and Linux, turning boot on lets any wol key
+  restart the PC into its other OS without asking, so unsaved work there can be lost. Apart from the two lines wol
+  puts in place for `wol setup power on` and prints for `wol setup boot on`, do not give the account that the wol
+  key logs in as `NOPASSWD` in `sudo`.
 - **Read every `authorized_keys` line before you answer `y`.** You can answer no and add the line yourself:
   `wol setup authorize <public key>` on the receiving node prints it.
 - **Keep the key file to its account.** Keep the node's home folder, and any backup of it, readable only by that

@@ -1,5 +1,5 @@
-"""QA-9 and QA-10, with the password of a macOS node (a Linux node is not in
-this version).
+"""QA-9 and QA-10. (What macOS and Linux do with the sudo rule of wol setup
+power on, on both sides: tests/test_sudoers_power.py.)
 
 QA-13: shutdown and reboot are answered only by a node on which they were
 turned on by a command run as that node's own account (`wol setup power on`).
@@ -10,19 +10,15 @@ with an environment made by serve (nothing from the session; wake's lookup
 of the gateway with arp or ip is older and not part of this); who answers with names
 and kinds of session (and whether the node takes shutdown and reboot); "nobody is logged in" is said only when the
 program said so in the known form; Windows shuts down or restarts without a
-password; a macOS node takes the password of its account as the body of the
-request, hands it to sudo and to nothing else, and counts the attempts; a
-Linux node refuses shutdown and reboot in this version without running
-anything or reading its standard input.
+password.
 
 QA-10: `wol shutdown|reboot <name>` on the node that asks. Only a machine
 that is both a node and a device, never this node; who is logged in is shown
 first and nothing goes on without that answer; then Y/n (an empty answer
-is yes); with anyone listed there the name has to be typed as well; for a Mac
-its password is asked for last, without being shown, and goes into the body
-of the one request and nowhere else; a Linux node is not asked anything about
-it (the sync of the list at the start of every command is not part of this);
-then it waits until the machine is down (and, for reboot, up again)."""
+is yes); with anyone listed there the name has to be typed as well; no
+request has a body (the sync of the list at the start of every command is
+not part of this); then it waits until the machine is down (and, for reboot,
+up again)."""
 
 import contextlib
 import io
@@ -61,16 +57,10 @@ WIN_VALUES = ("C:\\Windows\\System32", "C:\\Windows", "PC1")
 # The switch for shutdown and reboot (`wol setup power on`) is a file in the account's real home. No test may read,
 # make or remove that one: for this whole module the home is a temporary folder, with the switch turned on.
 _HOME = {}
-REAL_RUN_SUDO = wol.run_sudo                        # (only given stand-in programs, never sudo itself)
-REAL_ASK_SECRET = wol.ask_secret                    # (only with getpass replaced, or in a process without a terminal)
 
 
-def _no_real_prompt(prompt):
-    raise AssertionError("a test reached the real password prompt: %r" % (prompt,))
-
-
-def _no_real_sudo(argv, env, password_line, timeout=None):
-    raise AssertionError("a test reached the real sudo: %r" % (argv[:1],))
+def _no_real_sudo(*a, **kw):
+    raise AssertionError("a test reached the real sudo: %r" % (a[:1],))
 
 
 
@@ -83,16 +73,16 @@ def setUpModule():
                                                 "USERPROFILE": os.path.join(_HOME["folder"], "env-profile")})
     _HOME["env"].start()
     _HOME["patch"].start()
-    _HOME["sudo"] = mock.patch.object(wol, "run_sudo", _no_real_sudo)        # no test may reach the real sudo
-    _HOME["sudo"].start()
-    _HOME["prompt"] = mock.patch.object(wol, "ask_secret", _no_real_prompt)  # nor wait for someone to type a password
-    _HOME["prompt"].start()
+    _HOME["sudo"] = [mock.patch.object(wol, name, _no_real_sudo)              # no test may reach the real sudo
+                     for name in ("run_sudo_power", "run_on_terminal", "sudo_rules")]
+    for p in _HOME["sudo"]:
+        p.start()
     set_switch(True)
 
 
 def tearDownModule():
-    _HOME["prompt"].stop()
-    _HOME["sudo"].stop()
+    for p in _HOME["sudo"]:
+        p.stop()
     _HOME["patch"].stop()
     _HOME["env"].stop()
     shutil.rmtree(_HOME["folder"], True)
@@ -296,16 +286,6 @@ class PowerTest(_Base):
         self.assertTrue(first.startswith("ERR power-unknown"), first)
         self.assertIn("not known", first)
 
-    def test_linux_refuses_without_running_anything_or_reading_standard_input(self):
-        for os_name in ("linux",):                                              # (macOS: MacPowerTest)
-            for request in ("wol/1 shutdown", "wol/1 reboot"):
-                status, first, body = self.serve(request, os_name)              # (NoReadStdin fails the test if it is read)
-                self.assertEqual((status, body), (wol.EXIT_FAIL, ""))
-                self.assertTrue(first.startswith("ERR unsupported"), first)
-                self.assertNotEqual(first, "ERR bad-request not a wol request")  # not what an older wol answers
-        self.assertEqual(self.calls, [])
-
-
 class RunnersTest(unittest.TestCase):
     """The two ways serve starts a program for who, shutdown and reboot, with real processes."""
 
@@ -477,7 +457,6 @@ class CommandTest(unittest.TestCase):
             entry("dev", "deafmac", dev(0x18)), entry("node", "deafmac", dict(NODE_MINI, ssh="user@192.0.2.24", accept=False)),
             entry("dev", "gone", dev(0x17)), entry("node", "gone", dict(win, ssh="User@192.0.2.23"), deleted=True)), NOW))
         self.sent, self.prompts, self.events, self.shown_when_asked = [], [], [], []
-        self.secret_prompts, self.shown_when_secret, self.secret_prompts_before = [], [], 0
         self.environments = []
         self.who = (0, "OK who users 0 unparsed 0 power on", b"", "")
         self.answer = None                        # what the node says to shutdown / reboot (default: OK)
@@ -504,25 +483,11 @@ class CommandTest(unittest.TestCase):
         self.events.append("sync")
         return []
 
-    def run_cli(self, argv, answers=(), wait_seconds=30, secrets=None):
+    def run_cli(self, argv, answers=(), wait_seconds=30):
         answers = list(answers)
-        given = [secret for secret in secrets or () if isinstance(secret, str) and secret]
-        sent_before = len(self.sent)
         out, err = io.StringIO(), io.StringIO()
         t = {"now": 0.0}
         self.sleeps = []
-
-        def secret(prompt):                       # (secrets=None: asking for a password at all fails the test)
-            self.assertIsNotNone(secrets, "a password was asked for: %r" % prompt)
-            self.secret_prompts.append(prompt)
-            self.shown_when_secret.append(out.getvalue())
-            self.events.append("secret")
-            if not secrets:
-                raise EOFError
-            answer = secrets.pop(0)
-            if isinstance(answer, BaseException):
-                raise answer
-            return answer
 
         def sleep(seconds):
             self.sleeps.append(seconds)
@@ -538,25 +503,11 @@ class CommandTest(unittest.TestCase):
         real_out, real_err = io.StringIO(), io.StringIO()                       # (nothing may go around out and err)
         with contextlib.redirect_stdout(real_out), contextlib.redirect_stderr(real_err):
             status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=ask, check_fn=self.check_fn,
-                              sleep_fn=sleep, clock=lambda: t["now"], secret_fn=secret,
+                              sleep_fn=sleep, clock=lambda: t["now"],
                               wait_seconds=wait_seconds, wake_fn=lambda *a: self.fail("woke something"))
         self.left = answers
-        # Whatever happened, a password that was typed is in at most one request body and nowhere else: not on the
-        # screen, in a question, in a request line, in the environment or in a file of the configuration folder.
-        with_body = [body for dest, request, body in self.sent[sent_before:] if body]
-        self.assertLessEqual(len(with_body), 1, "a body was sent more than once")
-        self.assertLessEqual(len(self.secret_prompts) - self.secret_prompts_before, 1, "asked for a password twice")
-        self.secret_prompts_before = len(self.secret_prompts)
-        for secret in given + [secret[:9] for secret in given if secret.startswith("MARK-")]:    # (and in no other spelling)
-            for where, text in (("standard output", out.getvalue()), ("standard error", err.getvalue()),
-                                ("this process's own standard output", real_out.getvalue()),
-                                ("this process's own standard error", real_err.getvalue()),
-                                ("a question", "\n".join(self.prompts + self.secret_prompts)),
-                                ("a request line", "\n".join(self.requests())),
-                                ("the environment when a request went out", "\n".join(self.environments)),
-                                ("the environment", "\n".join(list(os.environ) + list(os.environ.values())))):
-                self.assertNotIn(secret, text, where)
-            self.assertNotIn(secret.encode("utf-8", "surrogatepass"), self.files_under_config(), "a file")
+        self.assertEqual([body for dest, request, body in self.sent if body], [])      # no request carries a body
+        self.assertNotIn("password", "".join(self.prompts).lower())                    # nobody is asked for one
         return status, out.getvalue(), err.getvalue()
 
     def requests(self):
@@ -572,20 +523,92 @@ class CommandTest(unittest.TestCase):
                 self.assertIn(why, err)
         self.assertEqual((self.sent, self.prompts), ([], []))                   # nothing was sent, nothing was asked
 
-    def test_a_linux_node_is_not_asked_anything_in_this_version(self):
-        for op in ("shutdown", "reboot"):                                       # (a Mac: the tests further down)
-            status, out, err = self.run_cli([op, "tux"], ["y", "tux"], secrets=[MAC_PASSWORD])
+    def test_a_mac_or_linux_node_is_asked_like_any_other_and_goes_down_a_minute_later(self):
+        for name in ("mini", "tux"):
+            for op in ("shutdown", "reboot"):
+                self.sent.clear()
+                self.answer = (0, "OK %s in 1 minute" % op, b"", "")
+                self.states = [True, False, False, True] if op == "reboot" else [True, False, False]
+                status, out, err = self.run_cli([op, name], ["y"])               # (run_cli: no body, no password)
+                self.assertEqual((status, err), (wol.EXIT_OK, ""), name)
+                self.assertEqual(self.requests(), ["wol/1 who", "wol/1 " + op])
+                self.assertEqual(self.sleeps[0], 60)                            # nothing is looked at within the minute
+                self.assertIn("(%s starts going down 60 seconds from now)" % name, out)
+                self.assertIn("%s: %s in 1 minute" % (name, op), out)
+
+    def test_a_check_that_fails_within_the_minute_is_not_the_node_going_down(self):
+        self.answer, self.states = (0, "OK reboot in 1 minute", b"", ""), [True, True]
+        status, out, err = self.run_cli(["reboot", "tux"], ["y"], wait_seconds=9)
+        self.assertEqual(status, wol.EXIT_TIMEOUT)
+        self.assertEqual(self.sleeps[0], 60)
+        self.assertEqual(self.events[self.events.index("wol/1 reboot") + 1:].count("check"), 3)      # 9 s: at 0, 3 and 6
+        self.assertIn("tux was still answering after 9s; whether it restarted is not known", err)
+
+    def test_what_a_node_without_the_sudo_rule_or_with_an_older_wol_says(self):
+        for name, answer, words in (
+                ("mini", "ERR no-sudo-rule sudo would need a password for it here, so nothing happened (on that node, "
+                         "as the account wol logs in as: wol setup power on)",
+                 "mini did nothing: sudo there has no rule from wol setup power on"),
+                ("mini", "ERR bad-body the request body is the password on exactly one line",        # a Mac with 0.4
+                 "mini did nothing: its wol is older and wants a password. Install this version of wol there"),
+                ("tux", "ERR unsupported shutdown of a linux node is not in this version of wol",    # Linux with 0.4
+                 "tux did nothing: its wol is older. Install this version of wol there"),
+                ("pc", "ERR bad-request not a wol request", "pc was not asked to go down")):
+            self.answer, self.states = (3, answer, b"", ""), [True]
+            status, out, err = self.run_cli(["shutdown", name], ["y"])
+            self.assertEqual(status, wol.EXIT_FAIL, name)
+            self.assertIn(words, err)
+            self.assertNotIn("not known", err)
+            self.assertNotIn("Waiting", out)
+
+    def test_terminal_escapes_in_an_answer_are_cleaned(self):
+        self.answer = (3, "ERR power-failed \x1b[2J\x1b]0;t\x07 sudo exited 1", b"", "")
+        self.states = [True]
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"])
+        self.assertNotIn("\x1b", out + err)
+        self.assertNotIn("\x07", out + err)
+
+    def test_what_a_receiving_mac_or_linux_really_says_is_what_the_asking_side_reads(self):
+        # The transport is the receiving side's own serve (a stand-in for sudo): no answer is written by hand.
+        ran = []
+
+        def through_serve(dest, request, stdin_bytes=b"", **kw):
+            self.sent.append((dest, request, stdin_bytes))
+            out = io.BytesIO()
+            os_name = "linux" if dest.endswith(".6") else "macos"
+            status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(stdin_bytes), out, "x", now=NOW,
+                               os_name=os_name, query=lambda argv, env: (0, b"", b""),
+                               sudo=lambda argv, env: ran.append(argv) or self.sudo_answer)
+            first, _, body = out.getvalue().partition(b"\n")
+            return status, first.decode(), body, ""
+        self.patches.append(mock.patch.object(wol, "ssh_transport", through_serve))
+        self.patches[-1].start()
+        for name, program in (("mini", "/sbin/shutdown"), ("tux", "/usr/sbin/shutdown")):
+            self.sudo_answer, self.states = (0, b""), [True, False, False]
+            status, out, err = self.run_cli(["shutdown", name], ["y"])
+            self.assertEqual((status, err), (wol.EXIT_OK, ""))
+            self.assertIn("%s: shutdown in 1 minute" % name, out)
+            self.assertIn("%s is down (63s after it was asked)." % name, out)
+            self.assertEqual(ran[-1], ["/usr/bin/sudo", "-n", program, "-h", "+1"])
+            self.sudo_answer, self.states = (1, b"sudo: a password is required\n"), [True]
+            status, out, err = self.run_cli(["shutdown", name], ["y"])
             self.assertEqual(status, wol.EXIT_FAIL)
-            self.assertIn("%s of a linux node is not in this version of wol" % op, err)
-            self.assertIn("tux was not asked anything about it", err)
-        self.assertEqual((self.sent, self.prompts, self.secret_prompts), ([], [], []))   # not even who is logged in
+            self.assertIn("%s refused: no-sudo-rule" % name, err)
+            self.assertIn("Run there: wol setup power on", err)
+        set_switch(False)                                                       # turned off there: not even asked
+        self.addCleanup(set_switch, True)
+        count = len(ran)
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("mini has shutdown and reboot turned off", err)
+        self.assertEqual(len(ran), count)
 
     def test_a_node_that_accepts_no_requests_is_not_asked(self):
         status, out, err = self.run_cli(["shutdown", "deaf"], ["y"])
         self.assertEqual((status, self.sent), (wol.EXIT_FAIL, []))
         self.assertIn("does not accept requests", err)
-        status, out, err = self.run_cli(["shutdown", "deafmac"], ["y"], secrets=[MAC_PASSWORD])     # a Mac: no password either
-        self.assertEqual((status, self.sent, self.prompts, self.secret_prompts), (wol.EXIT_FAIL, [], [], []))
+        status, out, err = self.run_cli(["shutdown", "deafmac"], ["y"])
+        self.assertEqual((status, self.sent, self.prompts), (wol.EXIT_FAIL, [], []))
         self.assertIn("does not accept requests", err)
 
     def test_shutdown_with_nobody_logged_in(self):
@@ -875,415 +898,6 @@ class CommandTest(unittest.TestCase):
             self.assertEqual("wol/1 shutdown" in self.requests(), on)
             self.assertEqual("turned off" in err, not on)
 
-    # -- a Mac: its password is asked for without being shown and goes into the body of the one request (QA-10) --
-
-    MAC_OK = (0, "OK shutdown in 1 minute", b"", "")
-
-    def files_under_config(self):
-        found = b""
-        for folder, _, names in os.walk(self.tmp):
-            for name in names:
-                with open(os.path.join(folder, name), "rb") as fh:
-                    found += fh.read()
-        return found
-
-    def test_a_mac_is_asked_for_its_password_last_and_it_goes_only_into_the_body(self):
-        self.who = (0, "OK who users 1 unparsed 0 power on", b"user alice console\n", "")
-        self.answer, self.states = self.MAC_OK, [True, False, False]            # up before it is asked, then down twice
-        status, out, err = self.run_cli(["shutdown", "mini"], ["y", "mini"], secrets=[MAC_PASSWORD])
-        self.assertEqual((status, err), (wol.EXIT_OK, ""))
-        dest = NODE_MINI["ssh"]
-        self.assertEqual(self.sent, [(dest, "wol/1 who", b""), (dest, "wol/1 shutdown", MAC_PASSWORD.encode() + b"\n")])
-        self.assertEqual(self.events[:6], ["sync", "wol/1 who", "ask", "ask", "secret", "check"])    # asked for last
-        self.assertEqual(self.events[6], "wol/1 shutdown")
-        self.assertEqual(len(self.secret_prompts), 1)
-        self.assertIn("Password of %s on mini (not shown" % dest.split("@")[0], self.secret_prompts[0])
-        self.assertIn("One that is not accepted is counted there", self.shown_when_secret[0])       # said before it is typed
-        for text in (out, err, " ".join(self.prompts + self.secret_prompts), " ".join(self.requests())):
-            self.assertNotIn("MARK-7c1e", text)
-        self.assertNotIn(b"MARK-7c1e", self.files_under_config())
-        self.assertIn("mini: shutdown in 1 minute", out)
-        self.assertEqual(self.sleeps[0], 60)                                    # not looked at before it can be down
-        self.assertIn("mini is down (63s after it was asked).", out)
-
-    def test_a_check_that_fails_within_the_minute_is_not_the_mac_going_down(self):
-        self.answer, self.states = (0, "OK reboot in 1 minute", b"", ""), [True, True]
-        status, out, err = self.run_cli(["reboot", "mini"], ["y"], secrets=[MAC_PASSWORD], wait_seconds=9)
-        self.assertEqual(status, wol.EXIT_TIMEOUT)
-        self.assertEqual(self.sleeps[0], 60)                                    # the check is not even made in that minute
-        self.assertEqual(self.events[self.events.index("wol/1 reboot") + 1:].count("check"), 3)      # 9 s: at 0, 3 and 6
-        self.assertIn("mini was still answering after 9s; whether it restarted is not known", err)
-
-    def test_no_password_is_asked_for_when_it_would_not_be_sent(self):
-        asked = []
-        for who, answers, secrets, words in (
-                ((0, "OK who users 0 unparsed 0 power off", b"", ""), ["mini"], [MAC_PASSWORD], "turned off"),
-                ((0, "OK who users 0 unparsed 0 power on", b"", ""), ["n"], [MAC_PASSWORD], "cancelled; nothing was sent"),
-                ((0, "OK who users 0 unparsed 0 power on", b"", ""), [], [MAC_PASSWORD], "cancelled; nothing was sent"),
-                ((0, "OK who users 1 unparsed 0 power on", b"user bob remote\n", ""), ["y", "minii"], [MAC_PASSWORD], "cancelled"),
-                ((0, "OK who users 0 unparsed 1 power on", b"", ""), ["y", ""], [MAC_PASSWORD], "cancelled"),
-                ((3, "ERR query-failed who exited 1", b"", ""), ["mini"], [MAC_PASSWORD], "could not find out who"),
-                ((255, "", b"", "timed out"), ["mini"], [MAC_PASSWORD], "could not find out who")):
-            self.who = who
-            self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], answers, secrets=secrets)
-            self.assertIn(words, out + err)
-            self.assertEqual(self.requests(), ["wol/1 who"], who)
-            asked.append(len(self.secret_prompts))
-        self.assertEqual(asked, [0] * 7)
-
-    def test_an_empty_password_or_no_terminal_sends_nothing(self):
-        for secrets, status_wanted, words in (([""], wol.EXIT_OK, "cancelled; nothing was sent"),
-                                              ([], wol.EXIT_OK, "cancelled; nothing was sent"),           # end of input
-                                              ([wol.NoHiddenInput("it cannot be typed unseen here")], wol.EXIT_FAIL,
-                                               "wol: it cannot be typed unseen here; nothing was sent"),
-                                              ([wol.NoHiddenInput()], wol.EXIT_FAIL, "cannot be typed here without being shown")):
-            self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=secrets)
-            self.assertEqual(status, status_wanted)
-            self.assertIn(words, out + err)
-            self.assertEqual(self.requests(), ["wol/1 who"])
-            self.assertNotIn("check", self.events)
-
-    def test_a_password_that_could_not_be_one_line_of_the_body_is_not_sent(self):
-        for secret in ("x" * 1024, "MARK\nb", "MARK\rb", "MARK\x00b", "é" * 512,
-                       "MARK" + chr(0xd83d), "MARK" + chr(0xde00) + chr(0xd83d)):   # halves of a character that do not pair
-            self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[secret])
-            self.assertEqual(status, wol.EXIT_FAIL, repr(secret[:5]))
-            self.assertEqual(err, "wol: a password of more than 1023 bytes, with a line break in it or with characters "
-                                  "that cannot be encoded cannot be sent; nothing was sent\n")   # (nothing about this one)
-            self.assertEqual(self.requests(), ["wol/1 who"])
-            self.assertNotIn("check", self.events)
-        self.answer, self.states = self.MAC_OK, [False]
-        for secret, body in (("x" * 1023, None), ("é" * 511, None), (" MARK lead and trail ", None), ("MARK pass word", None),
-                             ("MARK" + chr(0xd83d) + chr(0xde00), "MARK\U0001f600".encode("utf-8")),   # typed in two halves
-                             ("MARK" + chr(0xdce9), b"MARK\xe9")):                 # a byte the terminal could not decode
-            self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[secret])
-            self.assertEqual(status, wol.EXIT_OK, err)
-            self.assertEqual(self.sent[-1][2], (body or secret.encode("utf-8")) + b"\n")   # as typed, blanks included
-
-    def test_what_a_mac_can_answer_and_what_is_said_about_it(self):
-        hint = "remove ~/.config/wol/power-lock.json on that node"
-        cases = (
-            ("ERR locked 1920 seconds until the next attempt", ["mini refused: locked 1920 seconds until the next attempt",
-                                                                "the password was not tried: mini counts the attempts made "
-                                                                "before and takes the next one only after that time"]),
-            # (the list says the machine is a Mac, a Windows node answers: nothing is counted there)
-            ("ERR power-failed shutdown.exe exited 5; it did not report that the shutdown was scheduled",
-             ["mini refused: power-failed shutdown.exe exited 5"]),
-            ("ERR locked-out 100 password attempts in a row were not accepted; %s to reset" % hint,
-             [hint + " to reset", "the password was not tried"]),
-            ("ERR lock-record the record of password attempts is not in the form wol writes; %s" % hint,
-             [hint, "the password was not tried"]),
-            ("ERR lock-record the record of password attempts cannot be written (PermissionError); nothing was tried",
-             ["nothing was tried", "the password was not tried"]),
-            ("ERR power-denied sudo exited 1; next attempt in 60 seconds",
-             ["next attempt in 60 seconds", "the password was not the right one, or sudo there could not run the command",
-              "The attempt is counted"]),
-            ("ERR power-denied sudo exited 1; that was attempt 100 in a row, no more are taken; %s to reset" % hint,
-             ["no more are taken; " + hint, "or sudo there could not run the command"]),
-            ("ERR power-unknown sudo had not ended after 10s; whether the shutdown is going to happen is not known; "
-             "next attempt in 30 seconds", ["next attempt in 30 seconds", "it is not known whether mini is going down"]),
-            ("ERR power-failed cannot run sudo (FileNotFoundError); next attempt in 30 seconds",
-             ["mini refused: power-failed cannot run sudo (FileNotFoundError); next attempt in 30 seconds",
-              "No password was tried there, but the attempt is counted"]),
-            ("ERR power-failed cannot run sudo (FileNotFoundError); that was attempt 100 in a row, no more are taken; "
-             "%s to reset" % hint, ["No password was tried there, but the attempt is counted"]),
-            ("ERR power-unknown", ["it is not known whether mini is going down"]),                 # the code alone
-            ("ERR bad-body the request body is the password on exactly one line", ["mini did nothing and the attempt is not counted"]),
-            ("ERR power-off shutdown and reboot are turned off on this node (on that node: wol setup power on)",
-             ["mini did nothing; shutdown and reboot have to be turned on there first"]),
-            ("ERR unsupported shutdown of a linux node is not in this version of wol", ["mini refused: unsupported"]))
-        for first, wanted in cases:
-            self.answer, self.states = (2 if "bad-body" in first else 3, first, b"", ""), [True]
-            self.sent.clear()
-            del self.secret_prompts[:]
-            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[MAC_PASSWORD, MAC_PASSWORD])
-            self.assertEqual(status, wol.EXIT_FAIL, first)
-            for words in wanted:
-                self.assertIn(words, err, first)
-            self.assertEqual((self.requests(), len(self.secret_prompts)), (["wol/1 who", "wol/1 shutdown"], 1), first)
-            self.assertEqual("not known whether" in err, first.startswith("ERR power-unknown"), first)
-            self.assertEqual("was not tried" in err, first.split()[1] in ("locked", "locked-out", "lock-record"), first)
-            self.assertEqual("is counted" in err, first.split()[1] == "power-denied" or "cannot run sudo" in first, first)
-            if first == "ERR power-denied sudo exited 1; next attempt in 60 seconds":        # all of it, word for word
-                self.assertEqual(err, "wol: mini refused: power-denied sudo exited 1; next attempt in 60 seconds\n"
-                                      "     mini did not shutdown: the password was not the right one, or sudo there could "
-                                      "not run the command (is the account an administrator?). The attempt is counted.\n")
-            for never in ("wrong password", "password was wrong", "password is wrong", "MARK-7c1e", "Waiting", "is down",
-                          "were not accepted, and"):
-                self.assertNotIn(never, out + err, first)                       # sudo says 1 for more than a wrong password
-
-    def test_a_mac_that_gives_no_answer_after_the_password_went_out(self):
-        for answer in ((255, "", b"", "Connection to 192.0.2.3 closed by remote host."), (255, "", b"", "timed out after 30s"),
-                       (0, "", b"", ""), (0, "OK inventory", b"{}", ""), (3, "OK shutdown in 1 minute", b"", "")):
-            self.answer, self.states = answer, [True]
-            self.sent.clear()
-            del self.secret_prompts[:]
-            self.secret_prompts_before = 0
-            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[MAC_PASSWORD, MAC_PASSWORD])
-            self.assertEqual(status, wol.EXIT_FAIL, answer)
-            self.assertIn("it is not known whether mini is going down", err)
-            self.assertIn("if the request got to mini, the password attempt may be counted there", err)
-            self.assertNotIn("is counted", err)                                 # (a Mac in a wait does not count it)
-            self.assertEqual((self.requests(), len(self.secret_prompts)), (["wol/1 who", "wol/1 shutdown"], 1), answer)
-            self.assertNotIn("Waiting", out)
-        self.answer = (255, "", b"", "Connection closed")                       # a Windows node: there is no attempt to count
-        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
-        self.assertNotIn("counted", err)
-
-    def test_terminal_escapes_in_a_macs_answer_are_cleaned(self):
-        self.answer = (3, "ERR lock-record \x1b[2J\x1b]0;t\x07 remove ~/.config/wol/power-lock.json on that node", b"", "")
-        self.states = [True]
-        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[MAC_PASSWORD])
-        self.assertNotIn("\x1b", out + err)
-        self.assertNotIn("\x07", out + err)
-
-    def test_a_windows_node_is_never_asked_for_a_password_and_gets_no_body(self):
-        self.states = [False]
-        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])             # (secrets=None: asking fails the test)
-        self.assertEqual((status, self.sent[-1]), (wol.EXIT_OK, (NODE_WIN["ssh"], "wol/1 shutdown", b"")))
-        self.assertNotIn("password", (out + err).lower())
-        self.states = [True, False, False]                                      # watched going down: 5 seconds, no minute
-        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
-        self.assertEqual((status, self.sleeps[0]), (wol.EXIT_OK, 5))
-        self.assertIn("pc is down (8s after it was asked).", out)
-        self.assertNotIn("starts going down", out)                              # (the line about a Mac's minute)
-        self.answer = (3, "ERR power-failed shutdown.exe exited 5; it did not report that the shutdown was scheduled", b"", "")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
-        self.assertNotIn("counted", err)                                        # nothing is counted on a Windows node
-        self.answer = (2, "ERR bad-body the request body is the password on exactly one line", b"", "")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])             # the list says Windows, the machine is a Mac
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("if the list has the wrong OS for pc, correct it (wol edit)", err)
-
-    def test_the_password_goes_to_ssh_on_standard_input_and_is_in_no_argument(self):
-        for p in reversed(self.patches[1:]):                                    # the real ssh_transport, a stand-in for ssh
-            p.stop()
-        self.patches = self.patches[:1]
-        with open(wol.key_path(), "w") as fh:
-            fh.write("stand-in\n")
-        ran = []
-
-        class Proc:
-            returncode, stderr = 0, b""
-
-            def __init__(self, stdout):
-                self.stdout = stdout
-
-        def run_captured(argv, data=None, timeout=None, platform=None):
-            ran.append((argv, data))
-            return Proc(b"OK who users 0 unparsed 0 power on\n" if argv[-1] == "wol/1 who" else b"OK reboot in 1 minute\n")
-        self.states = [False]
-        with mock.patch.object(wol, "run_captured", run_captured):
-            status, out, err = self.run_cli(["reboot", "mini"], ["y"], secrets=[MAC_PASSWORD])
-        self.assertEqual(status, wol.EXIT_OK, out + err)
-        self.assertEqual([(argv[-1], data) for argv, data in ran],
-                         [("wol/1 who", b""), ("wol/1 reboot", MAC_PASSWORD.encode() + b"\n")])
-        for argv, data in ran:
-            self.assertNotIn("MARK-7c1e", " ".join(argv))
-            self.assertEqual(argv[argv.index("-i") + 1], wol.key_path())
-            self.assertEqual(argv[-3:-1], ["--", NODE_MINI["ssh"]])
-        self.assertNotIn(b"MARK-7c1e", self.files_under_config())
-
-    def test_what_a_receiving_mac_really_says_is_what_the_asking_side_reads(self):
-        # The transport is the receiving side's own serve (macOS, a stand-in for sudo): no answer is written by hand.
-        lock = wol.power_lock_path()
-        self.assertTrue(lock.startswith(_HOME["folder"] + os.sep))
-        self.addCleanup(lambda: os.path.exists(lock) and os.remove(lock))
-        now, sudo_calls = {"t": 5_000_000.0}, []
-
-        def sudo(argv, env, line, timeout=None):
-            sudo_calls.append((argv, line))
-            return 0 if line == b"MARK-right-1\n" else 1
-
-        def through_serve(dest, request, stdin_bytes=b"", **kw):
-            self.sent.append((dest, request, stdin_bytes))
-            out = io.BytesIO()
-            status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(stdin_bytes), out, "x", now=NOW, os_name="macos",
-                               query=lambda argv, env: (0, b"", b""), sudo=sudo, clock=lambda: now["t"])
-            first, _, body = out.getvalue().partition(b"\n")
-            return status, first.decode(), body, ""
-        self.patches.append(mock.patch.object(wol, "ssh_transport", through_serve))
-        self.patches[-1].start()
-        self.states = [True]
-
-        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=["MARK-guess-1"])
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("mini refused: power-denied sudo exited 1; next attempt in 30 seconds", err)
-        self.assertIn("or sudo there could not run the command", err)
-
-        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=["MARK-right-1"])     # too early
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("mini refused: locked 30 seconds until the next attempt", err)
-        self.assertIn("the password was not tried", err)
-        self.assertEqual(len(sudo_calls), 1)
-
-        now["t"] += 30
-        self.states = [True, False, False]
-        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=["MARK-right-1"])
-        self.assertEqual((status, err), (wol.EXIT_OK, ""))
-        self.assertIn("mini: shutdown in 1 minute", out)
-        self.assertIn("mini is down (63s after it was asked).", out)
-        self.assertEqual(sudo_calls[-1], (["/usr/bin/sudo", "-k", "-S", "-p", "", "/sbin/shutdown", "-h", "+1"],
-                                          b"MARK-right-1\n"))
-        self.assertFalse(os.path.exists(lock))
-
-        set_switch(False)                                                       # turned off on the Mac: no password asked
-        self.addCleanup(set_switch, True)
-        status, out, err = self.run_cli(["shutdown", "mini"], ["y"])         # (secrets=None: asking fails the test)
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertIn("mini has shutdown and reboot turned off", err)
-        self.assertEqual(len(sudo_calls), 2)
-
-    def test_without_a_stand_in_the_password_is_asked_through_ask_secret(self):
-        self.answer, self.states = self.MAC_OK, [False]
-        out, err, asked = io.StringIO(), io.StringIO(), []
-        with mock.patch.object(wol, "ask_secret", lambda prompt: asked.append(prompt) or MAC_PASSWORD):
-            status = wol.main(["shutdown", "mini"], stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=lambda p: "y",
-                              check_fn=self.check_fn, sleep_fn=lambda s: None, clock=lambda: 0.0)
-        self.assertEqual((status, len(asked)), (wol.EXIT_OK, 1))
-        self.assertEqual(self.sent[-1][2], MAC_PASSWORD.encode() + b"\n")
-
-
-class AskSecretTest(unittest.TestCase):
-    def setUp(self):
-        # The tests that put a stand-in in getpass's place are about what ask_secret does with what getpass does:
-        # standard input looks like a terminal for them, so that on Windows the stand-in is reached at all (the
-        # test run itself may have a pipe or nothing there).
-        class Terminal:
-            def isatty(self):
-                return True
-        patch = mock.patch.object(sys, "stdin", Terminal())
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def test_what_getpass_returns_is_returned(self):
-        import getpass
-        with mock.patch.object(getpass, "getpass", lambda prompt: "typed " + prompt):
-            self.assertEqual(REAL_ASK_SECRET("p: "), "typed p: ")
-
-    def test_where_the_typing_would_be_shown_nothing_is_read(self):
-        import getpass
-        import warnings
-        read = []
-
-        def would_echo(prompt):                   # what getpass does without a terminal it can control: warn, then read
-            warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
-            read.append(1)
-            return "shown while typed"
-        with mock.patch.object(getpass, "getpass", would_echo):
-            with self.assertRaises(wol.NoHiddenInput):
-                REAL_ASK_SECRET("p: ")
-        self.assertEqual(read, [])
-
-    def test_the_end_of_input_and_an_interrupt_are_not_turned_into_something_else(self):
-        import getpass                            # (the end of input cancels, see CommandTest; an interrupt interrupts)
-        for kind in (EOFError, KeyboardInterrupt):
-            def raising(prompt, kind=kind):
-                raise kind()
-            with mock.patch.object(getpass, "getpass", raising):
-                with self.assertRaises(kind):
-                    REAL_ASK_SECRET("p: ")
-
-    def test_what_cannot_be_read_as_text_is_not_shown_in_an_error(self):
-        import getpass
-
-        def undecodable(prompt):                  # what the real one raises when the terminal sends other bytes
-            raise UnicodeDecodeError("utf-8", b"MARK-typed\xe9", 10, 11, "invalid continuation byte")
-        with mock.patch.object(getpass, "getpass", undecodable):
-            with self.assertRaises(wol.NoHiddenInput) as caught:
-                REAL_ASK_SECRET("p: ")
-        self.assertEqual(str(caught.exception), "what was typed cannot be read in this terminal's character encoding")
-        self.assertIsNone(caught.exception.__cause__)
-        self.assertTrue(caught.exception.__suppress_context__)                  # (its text names a byte of what was typed)
-
-    @unittest.skipIf(os.name == "nt", "POSIX: a pseudo-terminal")
-    def test_at_a_terminal_what_is_typed_is_not_shown(self):
-        # A child process gets a pseudo-terminal as its controlling terminal and asks; this side types and reads
-        # everything the terminal shows.
-        code = ("import os, pty, select, sys, time\n"
-                "try:\n    pid, fd = pty.fork()\n"
-                "except OSError as exc:\n    print('no pty:', type(exc).__name__); sys.exit(0)\n"
-                "if pid == 0:\n"
-                "    import wol\n"
-                "    typed = wol.ask_secret('Password: ')\n"
-                "    os.write(1, ('child got it: %s\\n' % (typed == 'MARK-typed pass word')).encode())\n"
-                "    os._exit(0)\n"
-                "shown = b''\n"
-                "def read_for(seconds):\n"
-                "    global shown\n"
-                "    end = time.time() + seconds\n"
-                "    while time.time() < end:\n"
-                "        if select.select([fd], [], [], 0.1)[0]:\n"
-                "            try:\n                shown += os.read(fd, 1024)\n"
-                "            except OSError:\n                return\n"
-                "        if b'child got it' in shown and shown.endswith(b'\\n'):\n            return\n"
-                "        if seconds < 10 and b'Password: ' in shown:\n            return\n"
-                "read_for(5)\n"
-                "os.write(fd, b'MARK-typed pass word\\n')\n"
-                "read_for(15)\n"
-                "os.waitpid(pid, 0)\n"
-                "sys.stdout.write(shown.decode('utf-8', 'replace'))\n")
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
-                              cwd=os.path.dirname(os.path.abspath(wol.__file__)))
-        shown = proc.stdout.decode()
-        if shown.startswith("no pty:"):
-            self.skipTest("no pseudo-terminal can be made here (%s)" % shown.strip())
-        self.assertIn("Password: ", shown, proc.stderr.decode())
-        self.assertIn("child got it: True", shown, proc.stderr.decode())
-        self.assertNotIn("MARK-typed", shown)
-
-    def test_the_real_getpass_without_a_terminal(self):
-        # A process with a pipe as standard input: on POSIX also without a controlling terminal (a new session).
-        # On Windows getpass reads the console keyboard whatever standard input is, and in an ssh session without
-        # a terminal that waited forever (measured on a Windows node): there the prompt must not be started at all.
-        code = ("import sys, wol\n"
-                "try:\n    print('got', repr(wol.ask_secret('p: ')))\n"
-                "except wol.NoHiddenInput:\n    print('no hidden input')\n"
-                "print('left on standard input:', repr(sys.stdin.readline()))\n")
-        try:
-            proc = subprocess.run([sys.executable, "-c", code], input=b"MARK-on-stdin\n", capture_output=True, timeout=20,
-                                  cwd=os.path.dirname(os.path.abspath(wol.__file__)),
-                                  **({} if os.name == "nt" else {"start_new_session": True}))
-        except subprocess.TimeoutExpired:
-            self.fail("the prompt waited although nothing can be typed here")
-        self.assertEqual(proc.stdout.decode().splitlines(), ["no hidden input", "left on standard input: 'MARK-on-stdin\\n'"],
-                         proc.stderr.decode())
-
-    def test_on_windows_the_prompt_is_not_started_unless_standard_input_is_a_terminal(self):
-        import getpass
-        started = []
-
-        class Stdin:
-            def __init__(self, terminal):
-                self.terminal = terminal
-
-            def isatty(self):
-                if isinstance(self.terminal, Exception):
-                    raise self.terminal
-                return self.terminal
-        with mock.patch.object(getpass, "getpass", lambda prompt: started.append(prompt) or "typed"), \
-                mock.patch.object(wol, "this_os", lambda *a: "windows"):
-            for stdin in (Stdin(False), Stdin(ValueError("closed")), Stdin(OSError("bad handle")), None):
-                with mock.patch.object(sys, "stdin", stdin):
-                    with self.assertRaises(wol.NoHiddenInput) as caught:
-                        REAL_ASK_SECRET("p: ")
-                self.assertIn("no terminal", str(caught.exception))
-            with mock.patch.object(sys, "stdin", Stdin(RuntimeError("something else"))):
-                with self.assertRaises(RuntimeError):                           # (not every error means "no terminal")
-                    REAL_ASK_SECRET("p: ")
-            self.assertEqual(started, [])                                       # (it would wait for a keyboard that is not there)
-            with mock.patch.object(sys, "stdin", Stdin(True)):
-                self.assertEqual(REAL_ASK_SECRET("p: "), "typed")
-        for elsewhere in ("macos", "linux"):                                    # there getpass decides (it warns)
-            with mock.patch.object(getpass, "getpass", lambda prompt: "typed"), \
-                    mock.patch.object(sys, "stdin", Stdin(False)), mock.patch.object(wol, "this_os", lambda *a: elsewhere):
-                self.assertEqual(REAL_ASK_SECRET("p: "), "typed", elsewhere)
-
-
 class WhoAnswerTest(unittest.TestCase):
     def test_exactly_the_form(self):
         self.assertEqual(wol.parse_who_answer("OK who users 0 unparsed 0 power on", b""), ([], 0, True))
@@ -1317,347 +931,13 @@ class WhoAnswerTest(unittest.TestCase):
             self.assertTrue(takes_it)                                           # the module's switch is on
 
 
-MAC_PASSWORD = "MARK-7c1e pass $(id);'\"\\ word"          # what the asking side's tests type for a Mac
-
-PASSWORD = "MARK-9f3c-pass word $(id);'\"\\ x"            # a marker that must turn up nowhere but on sudo's standard input
-
-
-class NoStdin:
-    def read(self, *a):
-        raise AssertionError("standard input must not be read")
-
-    def fileno(self):
-        raise AssertionError("standard input must not be touched")
-
-
-class MacPowerTest(unittest.TestCase):
-    """QA-9/QA-10 (receiving side), macOS: the request body is the password on one line and goes to sudo's standard
-    input only; every attempt is written down before sudo is called; after the n-th attempt in a row the node
-    refuses for min(30 * 2**(n-1), 3600) seconds, the right password included."""
-
-    def setUp(self):
-        set_switch(True)
-        self.lock = wol.power_lock_path()
-        self.assertTrue(self.lock.startswith(_HOME["folder"] + os.sep))
-        self.clear()
-        self.addCleanup(self.clear)
-        self.now = 1_000_000.0
-        self.status = 0                           # what sudo ends with (None: it does not end)
-        self.calls = []                           # (argv, env, line, the record as it was when sudo was called)
-
-    def clear(self):
-        for path in (self.lock, self.lock + ".lock"):
-            if os.path.lexists(path):
-                shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
-
-    def record(self):
-        if not os.path.exists(self.lock):
-            return None
-        with open(self.lock) as fh:
-            data = json.load(fh)
-        return data["tries"], data["at"]
-
-    def put(self, tries, at=None, raw=None):
-        os.makedirs(os.path.dirname(self.lock), exist_ok=True)
-        with open(self.lock, "wb") as fh:
-            fh.write(raw if raw is not None else json.dumps({"tries": tries, "at": self.now if at is None else at}).encode())
-
-    def sudo(self, argv, env, line, timeout=None):
-        self.calls.append((list(argv), dict(env), line, self.record()))
-        return self.status
-
-    def serve(self, request="wol/1 shutdown", body=None, os_name="macos", session=None, stdin=None):
-        out = io.BytesIO()
-        if stdin is None:
-            stdin = io.BytesIO((PASSWORD + "\n").encode() if body is None else body)
-        status = wol.serve(dict(session or {}, SSH_ORIGINAL_COMMAND=request), stdin, out,
-                           os.path.join(os.sep, "nonexistent", "inventory.json"), now=NOW, os_name=os_name,
-                           query=lambda argv, env: (0, b"", b""), power=lambda argv, env: self.fail("the Windows runner"),
-                           sudo=self.sudo, clock=lambda: self.now)
-        first, _, rest = out.getvalue().partition(b"\n")
-        return status, first.decode(), rest.decode()
-
-    def test_the_right_password_shuts_down_or_restarts_and_leaves_no_record(self):
-        for request, flag in (("wol/1 shutdown", "-h"), ("wol/1 reboot", "-r")):
-            self.calls.clear()
-            status, first, body = self.serve(request)
-            self.assertEqual((status, first, body), (wol.EXIT_OK, "OK %s in 1 minute" % request.split()[1], ""))
-            argv, env, line, seen = self.calls[0]
-            self.assertEqual(argv, ["/usr/bin/sudo", "-k", "-S", "-p", "", "/sbin/shutdown", flag, "+1"])
-            self.assertEqual(env, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})     # nothing of the session
-            self.assertEqual(line, (PASSWORD + "\n").encode())                  # byte for byte, shell characters and all
-            self.assertEqual(seen, (1, self.now))                               # written down before sudo was called
-            self.assertEqual(len(self.calls), 1)
-            self.assertIsNone(self.record())                                    # accepted: forgotten
-
-    def test_the_password_is_on_sudos_standard_input_and_nowhere_else(self):
-        traps = {"PATH": "/trap", "HOME": "/trap-home", "SUDO_ASKPASS": "/trap/askpass", "LC_ALL": "xx"}
-        for status in (0, 1, None):
-            self.clear()
-            self.status = status
-            with mock.patch.dict(os.environ, traps):
-                code, first, body = self.serve(session=traps)
-            argv, env, line, seen = self.calls[-1]
-            self.assertNotIn("MARK-9f3c", " ".join(argv) + " ".join(env) + " ".join(env.values()) + first + body)
-            for value in traps.values():
-                self.assertNotIn(value, " ".join(argv) + " ".join(env.values()))
-            for folder, _, names in os.walk(_HOME["folder"]):                   # the record and anything else written
-                for name in names:
-                    with open(os.path.join(folder, name), "rb") as fh:
-                        self.assertNotIn(b"MARK-9f3c", fh.read(), name)
-        with open(self.lock) as fh:
-            self.assertEqual(sorted(json.load(fh)), ["at", "tries"])            # the record: a count and a time
-
-    def test_a_password_that_is_not_accepted_is_counted_and_the_node_refuses_for_a_while(self):
-        self.status = 1
-        status, first, body = self.serve()
-        self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR power-denied sudo exited 1; next attempt in 30 seconds"))
-        self.assertEqual((len(self.calls), self.record()), (1, (1, self.now)))  # that one sudo and no more
-        self.status = 0                                                         # from here on the password would be right
-        for later, left in ((0, 30), (1, 29), (29, 1), (29.5, 1)):
-            self.now = 1_000_000.0 + later
-            status, first, body = self.serve(stdin=NoStdin())                   # (fails the test if the body is read)
-            self.assertEqual((status, first), (wol.EXIT_FAIL, "ERR locked %d seconds until the next attempt" % left))
-        self.assertEqual((len(self.calls), self.record()), (1, (1, 1_000_000.0)))       # refusals are not attempts
-        self.now = 1_000_030.0                                                  # the moment the wait is over
-        self.assertEqual(self.serve()[1], "OK shutdown in 1 minute")
-        self.assertIsNone(self.record())
-        self.status = 1                                                         # after a success it starts at 30 s again
-        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; next attempt in 30 seconds")
-
-    def test_the_wait_doubles_up_to_an_hour(self):
-        self.status = 1
-        waits = {}
-        for n in range(1, 11):
-            status, first, body = self.serve()
-            self.assertTrue(first.startswith("ERR power-denied"), first)
-            waits[n] = int(first.split()[-2])
-            self.assertEqual(self.record()[0], n)
-            self.now += waits[n] - 1
-            self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR locked 1 seconds"), n)      # not a second early
-            self.now += 1
-        self.assertEqual([waits[n] for n in (1, 2, 3, 7, 8, 9, 10)], [30, 60, 120, 1920, 3600, 3600, 3600])
-        self.assertEqual(len(self.calls), 10)
-
-    def test_after_the_hundredth_it_stays_refused_until_the_record_is_removed(self):
-        self.status = 1
-        self.put(98)
-        self.now += 3600
-        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; next attempt in 3600 seconds")     # the 99th
-        self.now += 3600
-        self.assertEqual(self.record()[0], 99)
-        self.assertEqual(self.serve()[1], "ERR power-denied sudo exited 1; that was attempt 100 in a row, no more are "
-                                          "taken; remove ~/.config/wol/power-lock.json on that node to reset")
-        self.assertEqual(self.record()[0], 100)
-        for later in (3600, 86400, 10 * 365 * 86400):
-            self.now += later
-            status, first, body = self.serve(stdin=NoStdin())
-            self.assertEqual(status, wol.EXIT_FAIL)
-            self.assertEqual(first, "ERR locked-out 100 password attempts in a row were not accepted; "
-                                    "remove ~/.config/wol/power-lock.json on that node to reset")
-        self.assertEqual(len(self.calls), 2)
-        os.remove(self.lock)                                                    # by hand, on that node
-        self.status = 0
-        self.assertEqual(self.serve()[1], "OK shutdown in 1 minute")
-
-    def test_every_way_sudo_can_end_other_than_zero_leaves_the_attempt_counted(self):
-        for status, start in ((1, "ERR power-denied sudo exited 1; next attempt in 30 seconds"),
-                              (2, "ERR power-denied sudo exited 2;"), (-15, "ERR power-denied sudo exited -15;"),
-                              (None, "ERR power-unknown sudo had not ended after 10s; whether the shutdown is going to happen "
-                                     "is not known; next attempt in 30 seconds")):
-            self.clear()
-            self.status = status
-            code, first, body = self.serve()
-            self.assertEqual(code, wol.EXIT_FAIL)
-            self.assertTrue(first.startswith(start), first)
-            self.assertEqual(self.record(), (1, self.now), status)
-            self.assertTrue(self.serve(stdin=NoStdin())[1].startswith("ERR locked 30 "), status)
-
-    def test_a_body_that_is_not_one_line_is_refused_and_is_not_an_attempt(self):
-        for body in (b"", b"\n", b"wrong\nright\n", b"a\nb", b"pw\r\n", b"p\x00w\n", b"\npw\n", b"x" * 1025, b"x" * 1024 + b"\n",
-                     b"x" * 1024):                                               # sudo takes 1023 bytes (man sudo_plugin)
-            status, first, rest = self.serve(body=body)
-            self.assertEqual(status, wol.EXIT_USAGE, body[:12])
-            self.assertTrue(first.startswith("ERR bad-body"), first)
-        self.assertEqual((self.calls, self.record()), ([], None))
-        self.assertEqual(self.serve(body=b"no newline at the end")[1], "OK shutdown in 1 minute")
-        self.assertEqual(self.calls[-1][2], b"no newline at the end\n")         # sudo gets a whole line
-        self.assertEqual(self.serve(body=b"x" * 1023 + b"\n")[1], "OK shutdown in 1 minute")
-        self.assertEqual(self.serve(body=b"x" * 1023)[1], "OK shutdown in 1 minute")
-        self.assertEqual(self.calls[-1][2], b"x" * 1023 + b"\n")
-
-    def test_the_shortest_wait_is_longer_than_sudo_is_given(self):
-        # Otherwise a second attempt could be written down while the first one's sudo may still end with 0 and
-        # remove the record.
-        self.assertGreater(wol.lock_wait(1), wol.POWER_RUN_TIMEOUT)
-        self.assertEqual([wol.lock_wait(n) for n in (1, 2, 8, 100)], [30, 60, 3600, 3600])
-
-    def test_a_folder_that_cannot_hold_the_lock_file_means_sudo_is_not_called(self):
-        with mock.patch.object(wol, "record_lock", side_effect=PermissionError("no")):
-            status, first, body = self.serve()
-        self.assertEqual((status, first[:16], self.calls, self.record()), (wol.EXIT_FAIL, "ERR lock-record ", [], None))
-        self.assertIn("nothing was tried", first)
-        if os.name != "nt":                       # for real: something that is not a file where the lock file goes
-            for make in (lambda path: os.mkdir(path), lambda path: os.symlink(path + ".elsewhere", path)):
-                self.clear()
-                make(self.lock + ".lock")
-                status, first, body = self.serve()
-                self.assertEqual((status, self.calls, self.record()), (wol.EXIT_FAIL, [], None), first)
-                self.assertRegex(first, r"^ERR lock-record the record of password attempts cannot be written "
-                                        r"\([A-Za-z]+\); nothing was tried$")
-                self.assertFalse(os.path.exists(self.lock + ".lock.elsewhere"))  # the link was not followed
-
-    def test_a_record_that_cannot_be_written_means_sudo_is_not_called(self):
-        with mock.patch.object(wol.os, "replace", side_effect=PermissionError("read-only")):
-            status, first, body = self.serve()
-        self.assertEqual(status, wol.EXIT_FAIL)
-        self.assertEqual(first, "ERR lock-record the record of password attempts cannot be written (PermissionError); "
-                                "nothing was tried")
-        self.assertEqual(self.calls, [])
-        self.assertEqual([n for n in os.listdir(os.path.dirname(self.lock)) if n.startswith(".power-lock-")], [])
-
-    def test_the_switch_comes_first_whatever_the_record_says(self):
-        set_switch(False)
-        for raw in (None, json.dumps({"tries": 1, "at": self.now}).encode(), json.dumps({"tries": 100, "at": 0}).encode(),
-                    b"not json", b""):
-            self.clear()
-            if raw is not None:
-                self.put(0, raw=raw)
-            for request in ("wol/1 shutdown", "wol/1 reboot"):
-                status, first, body = self.serve(request, stdin=NoStdin())
-                self.assertEqual(status, wol.EXIT_FAIL)
-                self.assertTrue(first.startswith("ERR power-off "), first)
-            if raw is None:
-                self.assertFalse(os.path.exists(self.lock))
-            else:
-                with open(self.lock, "rb") as fh:
-                    self.assertEqual(fh.read(), raw)                            # not read into anything, not rewritten
-        self.assertEqual(self.calls, [])
-
-    def test_the_record_does_not_touch_the_other_requests_or_other_systems(self):
-        self.put(100, at=0)
-        self.assertEqual(self.serve("wol/1 who")[:2], (wol.EXIT_OK, "OK who users 0 unparsed 0 power on"))
-        folder = tempfile.mkdtemp()                                             # wake, pull and push with a real list
-        self.addCleanup(shutil.rmtree, folder, True)
-        inv_path = os.path.join(folder, "inventory.json")
-        wol.save_inventory_file(inv_path, wol.validate_inventory(inventory(entry("net", "home", NET_HOME),
-                                                                           entry("dev", "pc", DEV_PC)), NOW))
-        with open(inv_path, "rb") as fh:
-            listed = fh.read()
-        woken = []
-        for request, body, wanted in (("wol/1 pull", b"", "OK inventory"), ("wol/1 push", listed, "OK merged 2 entries"),
-                                      ("wol/1 wake pc", b"", "OK sent pc ")):
-            out = io.BytesIO()
-            status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(body), out, inv_path, now=NOW, os_name="macos",
-                               in_network_fn=lambda net: (True, "inside"), send_fn=lambda *a: woken.append(a),
-                               sudo=self.sudo, clock=lambda: self.now)
-            self.assertEqual(status, wol.EXIT_OK, out.getvalue()[:80])
-            self.assertTrue(out.getvalue().decode().startswith(wanted), out.getvalue()[:80])
-        self.assertEqual(len(woken), 1)
-        ran = []
-        out = io.BytesIO()
-        with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
-            wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 shutdown"}, NoStdin(), out, "x", now=NOW, os_name="windows",
-                      power=lambda argv, env: ran.append(argv) or 0, sudo=self.sudo, clock=lambda: self.now)
-        self.assertTrue(out.getvalue().startswith(b"OK shutdown in 5 seconds"))  # Windows: no password, no record
-        self.assertEqual(self.serve("wol/1 reboot", os_name="linux", stdin=NoStdin())[1][:15], "ERR unsupported")
-        self.assertEqual((len(ran), self.calls, self.record()), (1, [], (100, 0)))
-
-    def test_the_record_is_in_the_accounts_home_whatever_the_environment_says(self):
-        self.status = 1
-        traps = {"HOME": os.path.join(_HOME["folder"], "trap-home"), "WOL_CONFIG_DIR": os.path.join(_HOME["folder"], "trap-conf")}
-        with mock.patch.dict(os.environ, traps):
-            self.serve(session=traps)
-        self.assertEqual(self.lock, os.path.join(_HOME["folder"], ".config", "wol", "power-lock.json"))
-        self.assertEqual(self.record()[0], 1)
-        for trap in traps.values():
-            self.assertFalse(os.path.exists(trap))
-
-    def test_what_turning_the_switch_on_says_depends_on_the_system(self):
-        set_switch(False)
-        for os_name, words in (("macos", "by sending this account's password (the account has to be an administrator), and can try passwords "
-                                         "(each attempt is followed by a growing wait)"),
-                               ("windows", "Windows asks for no password"),
-                               ("linux", "does not shut down or restart a Linux node")):
-            set_switch(False)
-            out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(wol, "this_os", lambda *a: os_name):
-                status = wol.main(["setup", "power", "on"], stdout=out, stderr=err, sync_fn=lambda: self.fail("synced"))
-            self.assertEqual(status, wol.EXIT_OK, err.getvalue())
-            self.assertIn(words, out.getvalue())
-
-
-class SudoRunnerTest(unittest.TestCase):
-    """run_sudo with a stand-in program (never sudo itself): the line reaches the program's standard input, the
-    program gets only the environment passed, and a program that does not end is left alone."""
-
-    def env(self):
-        keep = ("SystemRoot", "SYSTEMROOT", "PATH") if os.name == "nt" else ()
-        return dict({k: os.environ[k] for k in keep if k in os.environ}, WOL_TEST_MARK="given")
-
-    def test_the_line_goes_in_on_standard_input_and_the_exit_status_comes_back(self):
-        folder = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, folder, True)
-        seen = os.path.join(folder, "seen")
-        code = ("import os, sys; data = sys.stdin.buffer.read(); "
-                "open(sys.argv[1], 'wb').write(data + b'|' + os.environ.get('WOL_TEST_MARK', '').encode() + b'|' + "
-                "os.environ.get('WOL_TEST_TRAP', '-').encode() + b'|' + ' '.join(sys.argv[2:]).encode()); sys.exit(7)")
-        with mock.patch.dict(os.environ, {"WOL_TEST_TRAP": "inherited"}):
-            status = REAL_RUN_SUDO([sys.executable, "-c", code, seen, "-k"], self.env(), b"the line\n")
-        self.assertEqual(status, 7)
-        with open(seen, "rb") as fh:
-            self.assertEqual(fh.read(), b"the line\n|given|-|-k")              # the line on stdin; not in argv or env
-
-    def test_what_the_program_writes_goes_nowhere(self):
-        # sudo's own words ("Sorry, try again.") and what shutdown prints must not land in serve's answer, which is
-        # this process's standard output.
-        folder = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, folder, True)
-        caught = [os.open(os.path.join(folder, name), os.O_CREAT | os.O_RDWR) for name in ("out", "err")]
-        sys.stdout.flush()
-        sys.stderr.flush()
-        saved = [os.dup(1), os.dup(2)]
-        os.dup2(caught[0], 1)
-        os.dup2(caught[1], 2)
-        try:
-            code = "import sys; sys.stdout.write('PROGRAM-OUTPUT'); sys.stderr.write('PROGRAM-ERROR')"
-            status = REAL_RUN_SUDO([sys.executable, "-c", code], self.env(), b"x\n")
-        finally:
-            os.dup2(saved[0], 1)
-            os.dup2(saved[1], 2)
-            for fd in saved + caught:
-                os.close(fd)
-        self.assertEqual(status, 0)
-        for name in ("out", "err"):                                             # (this process's own warnings may land there)
-            with open(os.path.join(folder, name), "rb") as fh:
-                self.assertNotIn(b"PROGRAM-", fh.read(), name)
-
-    def test_a_program_that_does_not_end_gives_none_and_one_that_cannot_start_is_an_error(self):
-        started = []
-        real_popen = subprocess.Popen
-
-        def popen(*args, **kwargs):
-            started.append(real_popen(*args, **kwargs))
-            return started[-1]
-        with mock.patch.object(wol.subprocess, "Popen", popen):
-            self.assertIsNone(REAL_RUN_SUDO([sys.executable, "-c", "import time; time.sleep(30)"], self.env(), b"x\n", timeout=0.3))
-        time.sleep(0.5)
-        self.assertIsNone(started[0].poll())                                    # left alone: it may already have done it
-        started[0].kill()                                                       # (the test's own tidying up)
-        started[0].wait(10)
-        with self.assertRaises(wol.RequestError) as caught:
-            REAL_RUN_SUDO([os.path.join(os.sep, "nonexistent", "sudo")], {}, b"x\n")
-        self.assertEqual(caught.exception.code, "power-failed")
-        self.assertNotIn("x", str(caught.exception).replace("exec", "").replace("nonexistent", ""))
-
-
 class SwitchTest(unittest.TestCase):
     """QA-13: shutdown and reboot are answered only by a node on which they were turned on (`wol setup power on`)."""
 
     def setUp(self):
         self.addCleanup(set_switch, True)                                       # as the rest of the module expects it
         self.path = set_switch(False)
-        self.ran = []
+        self.ran, self.sudoers = [], []
 
     def serve(self, request, os_name="windows", session=None):
         out = io.BytesIO()
@@ -1681,7 +961,11 @@ class SwitchTest(unittest.TestCase):
             safe_switch_path()
         self.assertTrue(wol.config_dir().startswith(_HOME["folder"]), wol.config_dir())
         out, err = io.StringIO(), io.StringIO()
-        status = wol.main(["setup", "power"] + list(words), stdout=out, stderr=err, sync_fn=lambda: self.fail("synced"))
+        # On macOS and Linux the sudo rule comes with the switch (tests/test_sudoers_power.py): stand-ins here.
+        with mock.patch.object(wol, "power_sudoers_on", lambda out_, os_name: self.sudoers.append("on")), \
+                mock.patch.object(wol, "power_sudoers_off", lambda out_, err_: self.sudoers.append("off") or True), \
+                mock.patch.object(wol, "power_sudoers_status", lambda out_, os_name: self.sudoers.append("status")):
+            status = wol.main(["setup", "power"] + list(words), stdout=out, stderr=err, sync_fn=lambda: self.fail("synced"))
         return status, out.getvalue(), err.getvalue()
 
     def test_off_means_nothing_is_run_and_nothing_is_read_on_any_os(self):
@@ -1701,7 +985,6 @@ class SwitchTest(unittest.TestCase):
         self.assertEqual(self.serve("wol/1 shutdown")[:2], (wol.EXIT_OK, "OK shutdown in 5 seconds"))
         self.assertEqual(len(self.ran), 1)
         self.assertEqual(self.serve("wol/1 who")[1], "OK who users 0 unparsed 0 power on")
-        self.assertTrue(self.serve("wol/1 reboot", "linux")[1].startswith("ERR unsupported"))
         self.assertEqual(len(self.ran), 1)
 
     def test_the_command_and_serve_mean_the_same_file_whatever_the_environment_says(self):

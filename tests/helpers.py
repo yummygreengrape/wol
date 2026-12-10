@@ -24,6 +24,21 @@ def _in_network_with_stand_ins_only(net, runner=None, platform=None, toucher=Non
 
 wol.in_network = _in_network_with_stand_ins_only
 
+# Nor may any test reach the real sudo: wol setup power on|off runs it on the terminal (and would ask for a password
+# there and change /etc/sudoers.d), serve runs it to shut the machine down. Tests of these three runners themselves take
+# the real ones from REAL and give them only stand-in programs.
+REAL = {name: getattr(wol, name) for name in ("run_on_terminal", "sudo_rules", "run_sudo_power")}
+
+
+def _no_real_sudo(name):
+    def refuse(*a, **kw):
+        raise AssertionError("a test reached the real %s: %r" % (name, a[:1]))
+    return refuse
+
+
+for _name in REAL:
+    setattr(wol, _name, _no_real_sudo(_name))
+
 NET_HOME = {"gateway_ip": "192.0.2.1", "gateway_mac": "00:00:5e:00:53:01", "broadcast": "192.0.2.255"}
 NET_OFFICE = {"gateway_ip": "198.51.100.1", "gateway_mac": "00:00:5e:00:53:02", "broadcast": "198.51.100.255"}
 DEV_PC = {"mac": "00:00:5e:00:53:10", "net": "home", "check": "tcp:192.0.2.10:22"}

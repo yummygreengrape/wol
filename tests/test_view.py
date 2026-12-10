@@ -427,7 +427,8 @@ class TerminalTest(_Base):
         self.assertIn(wol.SYNC_TEXT, text)
         self.assertEqual((status, self.screen(text)), (wol.EXIT_OK, "sent pc\n"))
         for argv in (["help"], ["--version"], ["setup", "power"]):              # these do not sync: no line
-            status, text, err = self.run_cli(argv, terminal=True)
+            with mock.patch.object(wol, "sudo_rules", lambda: None):            # (setup power asks sudo on macOS, Linux)
+                status, text, err = self.run_cli(argv, terminal=True)
             self.assertNotIn("\x1b", text, argv)
 
 
