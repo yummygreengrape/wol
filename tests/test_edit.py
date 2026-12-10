@@ -128,10 +128,11 @@ class EditTest(unittest.TestCase):
         seen = {}
 
         def editor(argv):
-            lock = self.path + ".lock"
-            seen["locked"] = os.path.exists(lock)
-            with wol.inventory_lock(self.path, timeout=0.2):      # another wol can still sync
-                pass
+            try:                                                  # (a lock file may be there and held by no one)
+                with wol.inventory_lock(self.path, timeout=0.2):  # another wol can still sync
+                    seen["locked"] = False
+            except wol.LockBusy:
+                seen["locked"] = True
             with open(argv[-1], "a", encoding="utf-8") as fh:
                 fh.write("")
             return 0

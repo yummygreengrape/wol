@@ -175,14 +175,67 @@ class InventoryLockTest(unittest.TestCase):
         with wol.inventory_lock(self.path, timeout=0.3):     # released after the first holder
             pass
 
-    def test_stale_lock_is_broken(self):
+    def test_leftover_lock_file_is_not_a_lock(self):
+        # A lock file left behind by a process that died (or by an older wol), old or new, holds nothing.
         lock = self.path + ".lock"
-        with open(lock, "w") as fh:
-            fh.write("stale")
-        old = time.time() - 3600
-        os.utime(lock, (old, old))
+        for age in (3600, 0):
+            with self.subTest(age=age):
+                with open(lock, "w") as fh:
+                    fh.write("12345 0\n")
+                old = time.time() - age
+                os.utime(lock, (old, old))
+                with wol.inventory_lock(self.path, timeout=0.3):
+                    pass
+
+    def test_old_looking_lock_that_is_held_is_not_taken_over(self):
+        # The age of the lock file says nothing about whether a process holds it: a holder whose lock file looks
+        # older than a minute must still keep the others out (taking it over let two writers in at once).
         with wol.inventory_lock(self.path, timeout=0.3):
-            pass
+            old = time.time() - 3600
+            os.utime(self.path + ".lock", (old, old))
+            with self.assertRaises(wol.LockBusy):
+                with wol.inventory_lock(self.path, timeout=0.3):
+                    pass
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need extra rights on Windows")
+    def test_symlink_at_the_lock_path_ends_within_the_timeout(self):
+        # A dangling link: exclusive create said "exists", the age check followed the link and failed, and the
+        # loop went round again without looking at the clock or sleeping - forever, at full CPU.
+        import threading
+        os.symlink(os.path.join(self.tmp, "nowhere"), self.path + ".lock")
+        done = []
+
+        def run():
+            try:
+                with wol.inventory_lock(self.path, timeout=0.3):
+                    done.append("held")
+            except (OSError, wol.InventoryError) as exc:
+                done.append(type(exc).__name__)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(3.0)
+        self.assertFalse(thread.is_alive(), "inventory_lock still running 3 s after a 0.3 s timeout")
+        self.assertEqual(len(done), 1)
+        self.assertNotEqual(done[0], "held")          # a link is not followed to a file elsewhere
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "nowhere")))
+
+    def test_saved_inventory_is_on_the_drive_before_it_replaces_the_old_one(self):
+        from unittest import mock
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd):
+            events.append(("fsync", os.fstat(fd).st_size))
+            real_fsync(fd)
+
+        def replace(src, dst):
+            events.append(("replace", os.path.basename(dst)))
+            real_replace(src, dst)
+        inv = wol.validate_inventory(sample_inventory(), NOW)
+        with mock.patch.object(wol.os, "fsync", fsync), mock.patch.object(wol.os, "replace", replace):
+            wol.save_inventory_file(self.path, inv)
+        size = len(wol.dump_inventory(inv))
+        self.assertEqual(events, [("fsync", size), ("replace", "inventory.json")])
 
     def test_concurrent_merges_keep_both_changes(self):
         import threading

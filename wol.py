@@ -397,7 +397,11 @@ def load_inventory_file(path, now=None):
 
 
 def save_inventory_file(path, inv):
-    """Atomic replace, so a crash never leaves a half-written inventory."""
+    """Replace the inventory in one step: the new content is written to a
+    temporary file, flushed to the drive (fsync) and then renamed over the
+    old one, so a process that dies or a power cut leaves the old or the new
+    list, not part of one. (On macOS fsync does not empty the drive's own
+    cache - that is F_FULLFSYNC - so there it is as safe as the drive.)"""
     data = dump_inventory(inv)
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -405,6 +409,8 @@ def save_inventory_file(path, inv):
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -412,41 +418,72 @@ def save_inventory_file(path, inv):
         raise
 
 
-LOCK_STALE_SECONDS = 60
+LOCK_POLL = 0.05
+
+
+def _try_lock(fd):
+    """Take the lock on an open lock file without waiting: True if taken,
+    False if another process (or another open of the file) holds it. POSIX:
+    flock. Windows: a lock on the first byte with msvcrt.locking (LK_NBLCK
+    raises OSError when the byte is locked; the byte may lie past the end of
+    the empty file)."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)              # the locked byte is counted from the file position
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _unlock(fd):
+    """Let go of the lock before the file is closed (Windows asks for that;
+    on POSIX closing alone would do)."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
 def inventory_lock(path, timeout=10.0):
     """Serialize read-merge-write on the inventory (serve, sync and edit may
-    run at the same time on one node). Portable: exclusive create of
-    <path>.lock; a lock older than LOCK_STALE_SECONDS is treated as left over
-    by a crashed process and removed."""
+    run at the same time on one node), and the same for any other file named
+    by path. A lock taken by the system on <path>.lock (see _try_lock), which
+    it lets go of when the process that holds it ends or dies: a lock file
+    left behind holds nothing and is never taken over or removed (removing
+    it would let a second process lock a new file while the first still
+    holds the old one). A link at <path>.lock is not followed where the
+    system can refuse that (O_NOFOLLOW): the OSError goes to the caller.
+    Raises LockBusy after timeout seconds."""
     lock = path + ".lock"
     os.makedirs(os.path.dirname(os.path.abspath(lock)), exist_ok=True)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(lock) > LOCK_STALE_SECONDS:
-                    os.unlink(lock)
-                    continue
-            except OSError:
-                continue
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while not _try_lock(fd):
             if time.monotonic() >= deadline:
                 raise LockBusy("inventory is locked by another wol (%s)" % lock)
-            time.sleep(0.05)
-    try:
-        os.write(fd, ("%d %d\n" % (os.getpid(), int(time.time()))).encode())
-        os.close(fd)
-        yield
-    finally:
+            time.sleep(LOCK_POLL)
         try:
-            os.unlink(lock)
-        except OSError:
-            pass
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def merge_into_file(path, incoming_raw, now=None, lock_timeout=10.0):
@@ -1155,11 +1192,11 @@ def record_lock(path, timeout):
     """One request at a time for the record of password attempts: an flock
     on <path>.lock, which the system lets go of when the process that holds
     it ends or dies. The file stays and is never taken over, so one left
-    behind is not a lock that anyone holds. (inventory_lock removes a lock
-    file older than a minute, and requests that arrive together can then each
-    take it over from the other: two of them got to sudo for one attempt
-    written down.) Raises LockBusy. Where there is no fcntl - not a Mac, and
-    only tests get here - it is inventory_lock."""
+    behind is not a lock that anyone holds. (A lock file older than a minute
+    used to be removed and taken over, and requests that arrived together
+    could then each take it over from the other: two of them got to sudo for
+    one attempt written down.) Raises LockBusy. Where there is no fcntl - not
+    a Mac, and only tests get here - it is inventory_lock (msvcrt there)."""
     try:
         import fcntl
     except ImportError:

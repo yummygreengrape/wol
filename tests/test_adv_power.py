@@ -164,9 +164,8 @@ class MacPasswordAttackTest(unittest.TestCase):
                            sudo=sudo or self.sudo, clock=lambda: self.now)
         return status, out.getvalue().partition(b"\n")[0].decode()
 
-    @unittest.skipIf(os.name == "nt", "the macOS path under contention. On Windows the exclusive create of the lock file "
-                                      "fails with PermissionError while another thread is deleting it (measured), and "
-                                      "the answer is then 'nothing was tried' instead of 'locked'")
+    @unittest.skipIf(os.name == "nt", "the macOS path under contention; on Windows record_lock is inventory_lock "
+                                      "(msvcrt), and this has not been run there")
     def test_requests_that_arrive_together_get_one_attempt_between_them(self):
         entered, release, answers = threading.Event(), threading.Event(), []
 
