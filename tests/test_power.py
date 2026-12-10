@@ -17,8 +17,8 @@ anything or reading its standard input.
 
 QA-10: `wol shutdown|reboot <name>` on the node that asks. Only a machine
 that is both a node and a device, never this node; who is logged in is shown
-first and nothing goes on without that answer; the name has to be typed
-again; with someone logged in there is one more y/N (default no); for a Mac
+first and nothing goes on without that answer; then Y/n (an empty answer
+is yes); with anyone listed there the name has to be typed as well; for a Mac
 its password is asked for last, without being shown, and goes into the body
 of the one request and nowhere else; a Linux node is not asked anything about
 it (the sync of the list at the start of every command is not part of this);
@@ -567,44 +567,44 @@ class CommandTest(unittest.TestCase):
                           ("gone", "only a device"),                             # its node entry is marked deleted
                           ("laptop", "is this node")):
             for op in ("shutdown", "reboot"):
-                status, out, err = self.run_cli([op, name], [name, "y"])
+                status, out, err = self.run_cli([op, name], ["y", name])
                 self.assertEqual(status, wol.EXIT_USAGE, name)
                 self.assertIn(why, err)
         self.assertEqual((self.sent, self.prompts), ([], []))                   # nothing was sent, nothing was asked
 
     def test_a_linux_node_is_not_asked_anything_in_this_version(self):
         for op in ("shutdown", "reboot"):                                       # (a Mac: the tests further down)
-            status, out, err = self.run_cli([op, "tux"], ["tux", "y"], secrets=[MAC_PASSWORD])
+            status, out, err = self.run_cli([op, "tux"], ["y", "tux"], secrets=[MAC_PASSWORD])
             self.assertEqual(status, wol.EXIT_FAIL)
             self.assertIn("%s of a linux node is not in this version of wol" % op, err)
             self.assertIn("tux was not asked anything about it", err)
         self.assertEqual((self.sent, self.prompts, self.secret_prompts), ([], [], []))   # not even who is logged in
 
     def test_a_node_that_accepts_no_requests_is_not_asked(self):
-        status, out, err = self.run_cli(["shutdown", "deaf"], ["deaf"])
+        status, out, err = self.run_cli(["shutdown", "deaf"], ["y"])
         self.assertEqual((status, self.sent), (wol.EXIT_FAIL, []))
         self.assertIn("does not accept requests", err)
-        status, out, err = self.run_cli(["shutdown", "deafmac"], ["deafmac"], secrets=[MAC_PASSWORD])     # a Mac: no password either
+        status, out, err = self.run_cli(["shutdown", "deafmac"], ["y"], secrets=[MAC_PASSWORD])     # a Mac: no password either
         self.assertEqual((status, self.sent, self.prompts, self.secret_prompts), (wol.EXIT_FAIL, [], [], []))
         self.assertIn("does not accept requests", err)
 
     def test_shutdown_with_nobody_logged_in(self):
         self.states = [True, True, False, False]                                # before the request; then 5 s, 8 s, 11 s after it
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertEqual((status, err, self.left), (wol.EXIT_OK, "", []))
         self.assertEqual(self.sent, [("User@192.0.2.10", "wol/1 who", b""), ("User@192.0.2.10", "wol/1 shutdown", b"")])
         self.assertEqual(self.events[:5], ["sync", "wol/1 who", "ask", "check", "wol/1 shutdown"])
         self.assertEqual(len(self.shown_when_asked), 1)                         # nobody there: no second question
-        self.assertIn("nobody is logged in on pc", self.shown_when_asked[0])    # shown before the name is asked for
+        self.assertIn("nobody is logged in on pc", self.shown_when_asked[0])    # shown before the first question
         self.assertLess(out.index("nobody is logged in on pc"), out.index("pc: shutdown in 5 seconds"))
-        self.assertIn("Type the name of the machine to shutdown (pc)", self.prompts[0])
+        self.assertIn("Shutdown pc? [Y/n]", self.prompts[0])
         self.assertIn("pc is down (11s after it was asked).", out)              # two failed checks in a row, the second at 11 s
         self.assertNotIn("up again", out)
         self.assertEqual(self.events.count("sync"), 1)
 
     def test_reboot_waits_until_it_is_down_and_up_again_then_syncs(self):
         self.states = [True, False, False, False, True]
-        status, out, err = self.run_cli(["reboot", "pc"], ["pc"])
+        status, out, err = self.run_cli(["reboot", "pc"], ["y"])
         self.assertEqual((status, err), (wol.EXIT_OK, ""))
         self.assertEqual(self.requests(), ["wol/1 who", "wol/1 reboot"])
         self.assertLess(out.index("pc is down (8s after it was asked)."), out.index("pc is up again (3s after it was down)."))
@@ -614,7 +614,7 @@ class CommandTest(unittest.TestCase):
     def test_one_failed_check_is_not_down(self):
         self.states = [True, False, True, False, True]                          # blips, never twice in a row
         for op in ("shutdown", "reboot"):
-            status, out, err = self.run_cli([op, "pc"], ["pc"], wait_seconds=12)
+            status, out, err = self.run_cli([op, "pc"], ["y"], wait_seconds=12)
             self.assertEqual(status, wol.EXIT_TIMEOUT, op)
             self.assertIn("pc was still answering after 12s", err)
             self.assertNotIn("is down", out)
@@ -632,7 +632,7 @@ class CommandTest(unittest.TestCase):
         def sleep(seconds):
             slept.append(seconds)
             t["now"] += seconds
-        status = wol.main(["shutdown", "pc"], stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=lambda p: "pc",
+        status = wol.main(["shutdown", "pc"], stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=lambda p: "y",
                           check_fn=self.check_fn, sleep_fn=sleep, clock=lambda: t["now"], wait_seconds=30)
         self.assertEqual(status, wol.EXIT_OK)
         self.assertEqual(slept[0], wol.POWER_DELAY)                             # first the 5 seconds, then the first look
@@ -643,7 +643,7 @@ class CommandTest(unittest.TestCase):
         self.states = [False]
         for op in ("shutdown", "reboot"):
             self.events.clear()
-            status, out, err = self.run_cli([op, "pc"], ["pc"])
+            status, out, err = self.run_cli([op, "pc"], ["y"])
             self.assertEqual((status, err), (wol.EXIT_OK, ""))
             self.assertIn("pc: %s in 5 seconds" % op, out)                      # it was asked ...
             self.assertIn("cannot be watched going down; not waiting", out)     # ... and that is all that is known
@@ -654,47 +654,55 @@ class CommandTest(unittest.TestCase):
 
     def test_the_wait_ends_at_its_limit(self):
         self.states = [True]
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"], wait_seconds=9)
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"], wait_seconds=9)
         self.assertEqual(status, wol.EXIT_TIMEOUT)
         self.assertEqual(self.events.count("check"), 1 + 3)                     # before the request, then at 5, 8 and 11 s
         self.states = [True, False, False]                                      # reboot: each of the two waits has its own limit
         self.events.clear()
-        status, out, err = self.run_cli(["reboot", "pc"], ["pc"], wait_seconds=9)
+        status, out, err = self.run_cli(["reboot", "pc"], ["y"], wait_seconds=9)
         self.assertEqual(status, wol.EXIT_TIMEOUT)
         self.assertEqual(self.events.count("check"), 1 + 2 + 3)
 
-    def test_the_name_has_to_be_typed_again(self):
-        for typed in ([], [""], ["y"], ["yes"], ["PC"], ["pc2"], ["mini"], ["  "], ["p"], ["pc pc"]):
-            self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "pc"], typed + ["y"] if typed else [])
-            self.assertEqual(status, wol.EXIT_OK, typed)                        # cancelled is not an error
-            self.assertIn("cancelled; nothing was sent", out)
-            self.assertEqual(self.requests(), ["wol/1 who"], typed)             # only the question was sent
-        self.states = [False]
-        status, out, err = self.run_cli(["shutdown", "pc"], [" pc "])           # blanks around it are not part of a name
-        self.assertIn("wol/1 shutdown", self.requests())
-
-    def test_someone_logged_in_means_one_more_question_with_no_as_the_default(self):
-        self.who = (0, "OK who users 2 unparsed 0 power on", b"user alice console\nuser bob remote\n", "")
-        self.states = [False]
-        for answers, goes_on in ((["pc"], False), (["pc", ""], False), (["pc", "n"], False), (["pc", "pc"], False),
-                                 (["pc", "y"], True), (["pc", "YES"], True)):
+    def test_the_first_question_is_yes_or_no_with_yes_as_the_default(self):
+        for answers, goes_on in (([""], True), (["y"], True), (["Y"], True), (["yes"], True), (["  y "], True),
+                                 ([], False), (["n"], False), (["no"], False), (["pc"], False), (["x"], False)):
             self.sent.clear()
             self.prompts.clear()
+            self.states = [False]
+            status, out, err = self.run_cli(["shutdown", "pc"], answers)
+            self.assertEqual(status, wol.EXIT_OK, answers)                      # cancelled is not an error either
+            self.assertEqual("wol/1 shutdown" in self.requests(), goes_on, answers)
+            self.assertEqual(len(self.prompts), 1, answers)                     # nobody there: no name to type
+            self.assertIn("Shutdown pc? [Y/n]", self.prompts[0])
+            if not goes_on:
+                self.assertIn("cancelled; nothing was sent", out)
+                self.assertEqual(self.requests(), ["wol/1 who"], answers)       # only the question was sent
+
+    def test_someone_logged_in_means_the_name_has_to_be_typed_as_well(self):
+        self.who = (0, "OK who users 2 unparsed 0 power on", b"user alice console\nuser bob disconnected\n", "")
+        for answers, goes_on, asked in ((["y", "pc"], True, 2), (["", "pc"], True, 2), (["y", " pc "], True, 2),
+                                        (["n"], False, 1), (["y"], False, 2), (["y", ""], False, 2), (["y", "y"], False, 2),
+                                        (["y", "yes"], False, 2), (["y", "PC"], False, 2), (["y", "pc2"], False, 2),
+                                        (["y", "p"], False, 2), (["y", "pc pc"], False, 2)):
+            self.sent.clear()
+            self.prompts.clear()
+            self.states = [False]
             status, out, err = self.run_cli(["reboot", "pc"], answers, wait_seconds=3)
-            self.assertIn("logged in on pc: alice (console), bob (remote)", out)
-            self.assertIn("logged in on pc: alice (console), bob (remote)", self.shown_when_asked[-2])    # before the name
+            self.assertIn("logged in on pc: alice (console), bob (disconnected)", out)
+            self.assertIn("logged in on pc: alice (console), bob (disconnected)", self.shown_when_asked[0])
             self.assertEqual("wol/1 reboot" in self.requests(), goes_on, answers)
-            self.assertEqual(len(self.prompts), 2)
-            self.assertIn("unsaved work is lost", self.prompts[1])              # what going on means for whoever is there
-            self.assertIn("[y/N]", self.prompts[1])
+            self.assertEqual(len(self.prompts), asked, answers)
+            self.assertIn("[Y/n]", self.prompts[0])
+            if asked == 2:
+                self.assertIn("unsaved work is lost", self.prompts[1])          # what going on means for whoever is there
+                self.assertIn("Type the name of the machine to reboot (pc)", self.prompts[1])
             if not goes_on:
                 self.assertEqual(status, wol.EXIT_OK)
                 self.assertIn("cancelled; nothing was sent", out)
 
     def test_sessions_that_could_not_be_read_count_as_someone_being_there(self):
         self.who = (0, "OK who users 0 unparsed 2 power on", b"", "")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertIn("logged in on pc: 2 session(s) wol could not read", out)
         self.assertEqual((len(self.prompts), self.requests()), (2, ["wol/1 who"]))
 
@@ -716,7 +724,7 @@ class CommandTest(unittest.TestCase):
             self.sent.clear()
             self.prompts.clear()
             self.who = who
-            status, out, err = self.run_cli(["shutdown", "pc"], ["pc", "y"])
+            status, out, err = self.run_cli(["shutdown", "pc"], ["y", "pc"])
             self.assertEqual(status, wol.EXIT_FAIL, who)
             self.assertEqual((self.requests(), self.prompts), (["wol/1 who"], []), who)     # no question, no second request
             self.assertIn("could not find out who is logged in on pc", err)
@@ -727,17 +735,17 @@ class CommandTest(unittest.TestCase):
 
     def test_what_the_node_answers_is_cleaned_before_it_is_shown(self):
         self.who = (3, "ERR query-failed \x1b[2Jboo\x07", b"", "")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertNotIn("\x1b", out + err)
         self.assertNotIn("\x07", out + err)
         self.who = (255, "", b"", "warning\n\x1b]0;title\x07 Permission denied (publickey).")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertNotIn("\x1b", out + err)
         self.assertIn("Permission denied", err)
         self.who = (0, "OK who users 0 unparsed 0 power on", b"", "")
         self.answer = (0, "OK shutdown \x1b[31min 5 seconds", b"", "")
         self.states = [False]
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertNotIn("\x1b", out + err)
 
     def test_a_node_that_did_not_do_it_or_does_not_know(self):
@@ -755,7 +763,7 @@ class CommandTest(unittest.TestCase):
                                       ((2, old, b"", ""), "older version", False)):
             self.answer, self.states = answer, [True]
             self.events.clear()
-            status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+            status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
             self.assertEqual(status, wol.EXIT_FAIL, answer)
             self.assertIn(text, err)
             self.assertEqual("it is not known whether pc is going down" in err, unknown, answer)
@@ -767,7 +775,7 @@ class CommandTest(unittest.TestCase):
 
     def test_a_machine_without_a_check_is_asked_and_not_waited_for(self):
         self.states = [True]
-        status, out, err = self.run_cli(["reboot", "quiet"], ["quiet"])
+        status, out, err = self.run_cli(["reboot", "quiet"], ["y"])
         self.assertEqual(status, wol.EXIT_OK)
         self.assertEqual(self.requests(), ["wol/1 who", "wol/1 reboot"])
         self.assertIn("quiet: reboot in 5 seconds", out)
@@ -777,14 +785,14 @@ class CommandTest(unittest.TestCase):
     def test_a_machine_that_never_goes_down_or_never_comes_back(self):
         self.states = [True]                                                    # still answering after the whole wait
         for op, word in (("shutdown", "went down"), ("reboot", "restarted")):
-            status, out, err = self.run_cli([op, "pc"], ["pc"], wait_seconds=9)
+            status, out, err = self.run_cli([op, "pc"], ["y"], wait_seconds=9)
             self.assertEqual(status, wol.EXIT_TIMEOUT)
             self.assertIn("pc was still answering after 9s; whether it %s is not known" % word, err)
             self.assertNotIn("is down", out)
             self.assertNotIn("up again", out + err)                             # never seen down: no word about a restart
         self.states = [True, False]                                             # down, and stays down
         self.events.clear()
-        status, out, err = self.run_cli(["reboot", "pc"], ["pc"], wait_seconds=9)
+        status, out, err = self.run_cli(["reboot", "pc"], ["y"], wait_seconds=9)
         self.assertEqual(status, wol.EXIT_TIMEOUT)
         self.assertIn("pc is down (8s after it was asked).", out)
         self.assertIn("pc went down and did not come back within 9s", err)
@@ -793,7 +801,7 @@ class CommandTest(unittest.TestCase):
 
     def test_this_node_without_a_name_does_not_ask_anyone(self):
         os.remove(os.path.join(self.tmp, "node"))
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertEqual((status, self.sent), (wol.EXIT_FAIL, []))
         self.assertIn("this node has no name yet", err)
 
@@ -816,7 +824,7 @@ class CommandTest(unittest.TestCase):
             return Proc(b"OK who users 0 unparsed 0 power on\n" if argv[-1] == "wol/1 who" else b"OK shutdown in 5 seconds\n")
         self.states = [False]
         with mock.patch.object(wol, "run_captured", run_captured):
-            status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+            status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertEqual(status, wol.EXIT_OK, out + err)
         self.assertEqual([argv[-1] for argv, data in ran], ["wol/1 who", "wol/1 shutdown"])
         for argv, data in ran:
@@ -832,7 +840,7 @@ class CommandTest(unittest.TestCase):
         self.who = (0, "OK who users 1 unparsed 0 power off", b"user alice console\n", "")
         for op in ("shutdown", "reboot"):
             self.sent.clear()
-            status, out, err = self.run_cli([op, "pc"], ["pc", "y"])
+            status, out, err = self.run_cli([op, "pc"], ["y", "pc"])
             self.assertEqual(status, wol.EXIT_FAIL)
             self.assertIn("logged in on pc: alice (console)", out)              # who is there is still shown
             self.assertIn("pc has shutdown and reboot turned off", err)
@@ -843,7 +851,7 @@ class CommandTest(unittest.TestCase):
     def test_turned_off_between_the_question_and_the_request(self):
         self.answer = (3, "ERR power-off shutdown and reboot are turned off on this node (on that node: wol setup power on)", b"", "")
         self.states = [True]
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("pc refused: power-off", err)
         self.assertIn("pc did nothing; shutdown and reboot have to be turned on there first", err)
@@ -863,7 +871,7 @@ class CommandTest(unittest.TestCase):
             self.who = (0, first.decode(), body, "")
             self.sent.clear()
             self.states = [False]
-            status, out_text, err = self.run_cli(["shutdown", "pc"], ["pc"])
+            status, out_text, err = self.run_cli(["shutdown", "pc"], ["y"])
             self.assertEqual("wol/1 shutdown" in self.requests(), on)
             self.assertEqual("turned off" in err, not on)
 
@@ -882,7 +890,7 @@ class CommandTest(unittest.TestCase):
     def test_a_mac_is_asked_for_its_password_last_and_it_goes_only_into_the_body(self):
         self.who = (0, "OK who users 1 unparsed 0 power on", b"user alice console\n", "")
         self.answer, self.states = self.MAC_OK, [True, False, False]            # up before it is asked, then down twice
-        status, out, err = self.run_cli(["shutdown", "mini"], ["mini", "y"], secrets=[MAC_PASSWORD])
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y", "mini"], secrets=[MAC_PASSWORD])
         self.assertEqual((status, err), (wol.EXIT_OK, ""))
         dest = NODE_MINI["ssh"]
         self.assertEqual(self.sent, [(dest, "wol/1 who", b""), (dest, "wol/1 shutdown", MAC_PASSWORD.encode() + b"\n")])
@@ -900,7 +908,7 @@ class CommandTest(unittest.TestCase):
 
     def test_a_check_that_fails_within_the_minute_is_not_the_mac_going_down(self):
         self.answer, self.states = (0, "OK reboot in 1 minute", b"", ""), [True, True]
-        status, out, err = self.run_cli(["reboot", "mini"], ["mini"], secrets=[MAC_PASSWORD], wait_seconds=9)
+        status, out, err = self.run_cli(["reboot", "mini"], ["y"], secrets=[MAC_PASSWORD], wait_seconds=9)
         self.assertEqual(status, wol.EXIT_TIMEOUT)
         self.assertEqual(self.sleeps[0], 60)                                    # the check is not even made in that minute
         self.assertEqual(self.events[self.events.index("wol/1 reboot") + 1:].count("check"), 3)      # 9 s: at 0, 3 and 6
@@ -910,10 +918,10 @@ class CommandTest(unittest.TestCase):
         asked = []
         for who, answers, secrets, words in (
                 ((0, "OK who users 0 unparsed 0 power off", b"", ""), ["mini"], [MAC_PASSWORD], "turned off"),
-                ((0, "OK who users 0 unparsed 0 power on", b"", ""), ["minii"], [MAC_PASSWORD], "cancelled; nothing was sent"),
+                ((0, "OK who users 0 unparsed 0 power on", b"", ""), ["n"], [MAC_PASSWORD], "cancelled; nothing was sent"),
                 ((0, "OK who users 0 unparsed 0 power on", b"", ""), [], [MAC_PASSWORD], "cancelled; nothing was sent"),
-                ((0, "OK who users 1 unparsed 0 power on", b"user bob remote\n", ""), ["mini", "n"], [MAC_PASSWORD], "cancelled"),
-                ((0, "OK who users 0 unparsed 1 power on", b"", ""), ["mini", ""], [MAC_PASSWORD], "cancelled"),
+                ((0, "OK who users 1 unparsed 0 power on", b"user bob remote\n", ""), ["y", "minii"], [MAC_PASSWORD], "cancelled"),
+                ((0, "OK who users 0 unparsed 1 power on", b"", ""), ["y", ""], [MAC_PASSWORD], "cancelled"),
                 ((3, "ERR query-failed who exited 1", b"", ""), ["mini"], [MAC_PASSWORD], "could not find out who"),
                 ((255, "", b"", "timed out"), ["mini"], [MAC_PASSWORD], "could not find out who")):
             self.who = who
@@ -931,7 +939,7 @@ class CommandTest(unittest.TestCase):
                                                "wol: it cannot be typed unseen here; nothing was sent"),
                                               ([wol.NoHiddenInput()], wol.EXIT_FAIL, "cannot be typed here without being shown")):
             self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=secrets)
+            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=secrets)
             self.assertEqual(status, status_wanted)
             self.assertIn(words, out + err)
             self.assertEqual(self.requests(), ["wol/1 who"])
@@ -941,7 +949,7 @@ class CommandTest(unittest.TestCase):
         for secret in ("x" * 1024, "MARK\nb", "MARK\rb", "MARK\x00b", "é" * 512,
                        "MARK" + chr(0xd83d), "MARK" + chr(0xde00) + chr(0xd83d)):   # halves of a character that do not pair
             self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=[secret])
+            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[secret])
             self.assertEqual(status, wol.EXIT_FAIL, repr(secret[:5]))
             self.assertEqual(err, "wol: a password of more than 1023 bytes, with a line break in it or with characters "
                                   "that cannot be encoded cannot be sent; nothing was sent\n")   # (nothing about this one)
@@ -952,7 +960,7 @@ class CommandTest(unittest.TestCase):
                              ("MARK" + chr(0xd83d) + chr(0xde00), "MARK\U0001f600".encode("utf-8")),   # typed in two halves
                              ("MARK" + chr(0xdce9), b"MARK\xe9")):                 # a byte the terminal could not decode
             self.sent.clear()
-            status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=[secret])
+            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[secret])
             self.assertEqual(status, wol.EXIT_OK, err)
             self.assertEqual(self.sent[-1][2], (body or secret.encode("utf-8")) + b"\n")   # as typed, blanks included
 
@@ -992,7 +1000,7 @@ class CommandTest(unittest.TestCase):
             self.answer, self.states = (2 if "bad-body" in first else 3, first, b"", ""), [True]
             self.sent.clear()
             del self.secret_prompts[:]
-            status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=[MAC_PASSWORD, MAC_PASSWORD])
+            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[MAC_PASSWORD, MAC_PASSWORD])
             self.assertEqual(status, wol.EXIT_FAIL, first)
             for words in wanted:
                 self.assertIn(words, err, first)
@@ -1015,7 +1023,7 @@ class CommandTest(unittest.TestCase):
             self.sent.clear()
             del self.secret_prompts[:]
             self.secret_prompts_before = 0
-            status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=[MAC_PASSWORD, MAC_PASSWORD])
+            status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[MAC_PASSWORD, MAC_PASSWORD])
             self.assertEqual(status, wol.EXIT_FAIL, answer)
             self.assertIn("it is not known whether mini is going down", err)
             self.assertIn("if the request got to mini, the password attempt may be counted there", err)
@@ -1023,31 +1031,31 @@ class CommandTest(unittest.TestCase):
             self.assertEqual((self.requests(), len(self.secret_prompts)), (["wol/1 who", "wol/1 shutdown"], 1), answer)
             self.assertNotIn("Waiting", out)
         self.answer = (255, "", b"", "Connection closed")                       # a Windows node: there is no attempt to count
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertNotIn("counted", err)
 
     def test_terminal_escapes_in_a_macs_answer_are_cleaned(self):
         self.answer = (3, "ERR lock-record \x1b[2J\x1b]0;t\x07 remove ~/.config/wol/power-lock.json on that node", b"", "")
         self.states = [True]
-        status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=[MAC_PASSWORD])
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=[MAC_PASSWORD])
         self.assertNotIn("\x1b", out + err)
         self.assertNotIn("\x07", out + err)
 
     def test_a_windows_node_is_never_asked_for_a_password_and_gets_no_body(self):
         self.states = [False]
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])             # (secrets=None: asking fails the test)
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])             # (secrets=None: asking fails the test)
         self.assertEqual((status, self.sent[-1]), (wol.EXIT_OK, (NODE_WIN["ssh"], "wol/1 shutdown", b"")))
         self.assertNotIn("password", (out + err).lower())
         self.states = [True, False, False]                                      # watched going down: 5 seconds, no minute
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertEqual((status, self.sleeps[0]), (wol.EXIT_OK, 5))
         self.assertIn("pc is down (8s after it was asked).", out)
         self.assertNotIn("starts going down", out)                              # (the line about a Mac's minute)
         self.answer = (3, "ERR power-failed shutdown.exe exited 5; it did not report that the shutdown was scheduled", b"", "")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])
         self.assertNotIn("counted", err)                                        # nothing is counted on a Windows node
         self.answer = (2, "ERR bad-body the request body is the password on exactly one line", b"", "")
-        status, out, err = self.run_cli(["shutdown", "pc"], ["pc"])             # the list says Windows, the machine is a Mac
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"])             # the list says Windows, the machine is a Mac
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("if the list has the wrong OS for pc, correct it (wol edit)", err)
 
@@ -1070,7 +1078,7 @@ class CommandTest(unittest.TestCase):
             return Proc(b"OK who users 0 unparsed 0 power on\n" if argv[-1] == "wol/1 who" else b"OK reboot in 1 minute\n")
         self.states = [False]
         with mock.patch.object(wol, "run_captured", run_captured):
-            status, out, err = self.run_cli(["reboot", "mini"], ["mini"], secrets=[MAC_PASSWORD])
+            status, out, err = self.run_cli(["reboot", "mini"], ["y"], secrets=[MAC_PASSWORD])
         self.assertEqual(status, wol.EXIT_OK, out + err)
         self.assertEqual([(argv[-1], data) for argv, data in ran],
                          [("wol/1 who", b""), ("wol/1 reboot", MAC_PASSWORD.encode() + b"\n")])
@@ -1102,12 +1110,12 @@ class CommandTest(unittest.TestCase):
         self.patches[-1].start()
         self.states = [True]
 
-        status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=["MARK-guess-1"])
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=["MARK-guess-1"])
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("mini refused: power-denied sudo exited 1; next attempt in 30 seconds", err)
         self.assertIn("or sudo there could not run the command", err)
 
-        status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=["MARK-right-1"])     # too early
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=["MARK-right-1"])     # too early
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("mini refused: locked 30 seconds until the next attempt", err)
         self.assertIn("the password was not tried", err)
@@ -1115,7 +1123,7 @@ class CommandTest(unittest.TestCase):
 
         now["t"] += 30
         self.states = [True, False, False]
-        status, out, err = self.run_cli(["shutdown", "mini"], ["mini"], secrets=["MARK-right-1"])
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"], secrets=["MARK-right-1"])
         self.assertEqual((status, err), (wol.EXIT_OK, ""))
         self.assertIn("mini: shutdown in 1 minute", out)
         self.assertIn("mini is down (63s after it was asked).", out)
@@ -1125,7 +1133,7 @@ class CommandTest(unittest.TestCase):
 
         set_switch(False)                                                       # turned off on the Mac: no password asked
         self.addCleanup(set_switch, True)
-        status, out, err = self.run_cli(["shutdown", "mini"], ["mini"])         # (secrets=None: asking fails the test)
+        status, out, err = self.run_cli(["shutdown", "mini"], ["y"])         # (secrets=None: asking fails the test)
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("mini has shutdown and reboot turned off", err)
         self.assertEqual(len(sudo_calls), 2)
@@ -1134,7 +1142,7 @@ class CommandTest(unittest.TestCase):
         self.answer, self.states = self.MAC_OK, [False]
         out, err, asked = io.StringIO(), io.StringIO(), []
         with mock.patch.object(wol, "ask_secret", lambda prompt: asked.append(prompt) or MAC_PASSWORD):
-            status = wol.main(["shutdown", "mini"], stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=lambda p: "mini",
+            status = wol.main(["shutdown", "mini"], stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=lambda p: "y",
                               check_fn=self.check_fn, sleep_fn=lambda s: None, clock=lambda: 0.0)
         self.assertEqual((status, len(asked)), (wol.EXIT_OK, 1))
         self.assertEqual(self.sent[-1][2], MAC_PASSWORD.encode() + b"\n")

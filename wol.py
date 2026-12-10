@@ -4133,8 +4133,9 @@ class NodeSetup:
 #   wol add router|device      sync, ask for the values, save, sync again
 #   wol add node               sync, ask, then set the other machine up as a node (see NodeSetup)
 #   wol remove <kind> <name>   sync, show the entry, ask y/N, mark deleted, sync again
-#   wol shutdown|reboot <name> sync, say who is logged in there, ask for the name again (a Mac: and
-#                              for its password, not shown), ask the node to shut itself down /
+#   wol shutdown|reboot <name> sync, say who is logged in there, ask Y/n and, when anyone is
+#                              logged in there, for the name as well (a Mac: then for its password,
+#                              not shown), ask the node to shut itself down /
 #                              restart, wait until it is down (and up again)
 #   wol setup install|keygen|authorize|trust ...   setup steps (no sync)
 #   wol help | -h | --help | --version
@@ -4747,15 +4748,20 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
         err.write("wol: %s has shutdown and reboot turned off. To turn them on, run on %s: wol setup power on\n"
                   "     %s was not asked to %s\n" % (name, name, name, op))
         return EXIT_FAIL
+    # First Y/n (an empty answer is yes); then, when anyone at all is listed there - a locked or switched-away session
+    # included, and sessions that could not be read - the name has to be typed as well.
     try:
-        typed = ask("Type the name of the machine to %s (%s), or nothing to cancel: " % (op, name)).strip()
+        go = ask("%s %s? [Y/n]: " % (op.capitalize(), name)).strip().lower() in ("", "y", "yes")
     except EOFError:
-        typed = ""
-    if typed != name:
-        out.write("cancelled; nothing was sent\n")
-        return EXIT_OK
-    if shown and not _ask_yes(ask, "Someone is logged in on %s. Programs there are closed without asking and unsaved "
-                              "work is lost. %s it anyway?" % (name, op.capitalize())):
+        go = False
+    if go and shown:
+        try:
+            typed = ask("Someone is logged in on %s. Programs there are closed without asking and unsaved work is lost. "
+                        "Type the name of the machine to %s (%s), or nothing to cancel: " % (name, op, name)).strip()
+        except EOFError:
+            typed = ""
+        go = typed == name
+    if not go:
         out.write("cancelled; nothing was sent\n")
         return EXIT_OK
     body = b""

@@ -5,9 +5,13 @@ Back to the [README](../README.md).
 `wol shutdown` and `wol reboot` work on a machine on which they were turned on: on that machine, once,
 `wol setup power on` (off until then; `wol setup power off` turns it off again, `wol setup power` says which it
 is). They first ask the machine who is logged in there and show it; without that answer nothing goes on, and a
-machine that has them turned off is not asked anything further. Then the machine's name has to be typed again (anything else cancels), and if someone is logged in
-there is one more `y/N`, default no: Windows closes programs without asking after the 5 seconds it waits, so
-unsaved work is lost (this is what Microsoft documents for `shutdown /t`; a Windows node with someone logged in
+machine that has them turned off is not asked anything further. Then `Shutdown <name>? [Y/n]` (`Reboot` for a restart; an empty answer
+is yes, anything but `y`/`yes` cancels). If anyone at all is listed there, the machine's name has to be typed as
+well (anything else cancels): every session the machine lists counts, and sessions wol could not read count too.
+Locking the screen does not end a session, so a locked session still counts: on Windows `quser` lists the screen
+and Remote Desktop sessions, and a session it lists without a session name counts as disconnected; on macOS `who` lists the user logged in at the screen as `console` until
+they log out. A locked screen and a switched-away user have not been watched on either. Windows closes programs without asking after the 5
+seconds it waits, so unsaved work is lost (this is what Microsoft documents for `shutdown /t`; a Windows node with someone logged in
 at the screen has been shut down this way, with no unsaved work open). The request goes to the machine itself with the wol key. Afterwards wol waits until the
 machine's check has stopped answering (twice in a row, not before the 5 seconds are over; a Mac is asked to go
 down a minute later, `shutdown +1`, and wol starts looking only then; by `man shutdown` new logins are refused
@@ -20,7 +24,7 @@ Desktop. It never does this to the node it runs on, and a Linux node is not aske
 or to restart in this version (the usual sync of the list at the start of every command still runs).
 
 A Mac does it only with the password of the account the wol key logs in as there, which has to be an
-administrator. wol asks for it last, after the name and the `y/N`, without showing what is typed, and sends it,
+administrator. wol asks for it last, after `[Y/n]` and the name, without showing what is typed, and sends it,
 as the body of the one request, to the address the list has for that Mac; an empty answer cancels. That address
 comes from the shared list, and every node that has a registered wol key can change the list. Someone who has
 taken over one of the nodes could therefore point a Mac's entry at that node and receive the password typed for
