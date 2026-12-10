@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,10 @@ class LeakCheckTest(unittest.TestCase):
             fh.write(PLANTED + "\n")
 
     def tearDown(self):
+        # git writes its objects read-only; Windows does not delete a read-only file
+        for top, dirs, files in os.walk(self.tmp):
+            for name in files:
+                os.chmod(os.path.join(top, name), stat.S_IWRITE | stat.S_IREAD)
         shutil.rmtree(self.tmp)
 
     def _git(self, *args, name="Tester", email=NOREPLY):

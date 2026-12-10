@@ -2877,7 +2877,10 @@ def _sddl_key(sddl):
     group, whether the ACL is protected from inheritance, and the ACL
     entries. Not compared: the auto-inherited flag, which appears on a file
     with inherited entries when it is replaced while the entries stay the
-    same (measured, POC-2)."""
+    same (measured, POC-2). When the old file was not marked auto-inherited
+    (seen in the temporary folder of GitHub's Windows runners), the
+    replacement gets a copy of each inherited entry as an entry of its own:
+    the entries differ, so that counts as changed (docs/nodes.md)."""
     m = re.match(r"O:(?P<owner>.*?)(?:G:(?P<group>.*?))?D:(?P<flags>[A-Z]*)(?P<entries>(?:\([^)]*\))*)\Z", sddl)
     if not m:
         return ("unreadable", sddl)

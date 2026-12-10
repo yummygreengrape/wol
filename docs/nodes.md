@@ -26,7 +26,10 @@ turned into `user@host`, which is what the other nodes use), the OS and the rout
 - (d) registers the keys both ways. Every `restrict,command=...` line is shown first and added only after `y`; the
   node whose file it is makes the line and changes its own `authorized_keys` (a backup goes to
   `~/.config/wol/backup/`; owner, group and mode stay, on Windows owner, group and ACL; on macOS and Linux ACL
-  entries, extended attributes and hard links of that file are not carried over to the new file). That connection stays open
+  entries, extended attributes and hard links of that file are not carried over to the new file). On Windows, if the
+  file's ACL is not marked as automatically inherited (seen in the temporary folder of GitHub's Windows runners),
+  the replacement comes out with a copy of each inherited entry as an entry of its own; wol counts that as a changed
+  ACL, puts the old file back and says so, and the line is left to add by hand. That connection stays open
   while wol waits until the node says the file was replaced and then opens a new login, which has to succeed: sshd
   reads the file when a login starts, so only a login begun after the change shows that the changed file still lets
   you in. If none does within 30 seconds, the node undoes the change by itself. wol goes by what the node says about

@@ -21,22 +21,38 @@ jobs:
           - { os: ubuntu-latest, python: "3.x" }
           - { os: ubuntu-24.04, python: "3.9" }       # setup-python has no 3.9 build for newer Ubuntu
           - { os: windows-latest, python: "3.x" }
-          - { os: macos-latest, python: "3.x" }
-          - { os: macos-latest, python: system }      # /usr/bin/python3, the Python a Mac node runs wol with
+          - { os: macos-latest, python: "3.x" }       # and /usr/bin/python3 too, in the same job (see below)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        if: matrix.python != 'system'
         with:
           python-version: ${{ matrix.python }}
+      - name: Temporary folder whose ACL is marked as inherited (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # The runner's own temporary folder is not marked as automatically inherited; there wol refuses to replace
+        # authorized_keys (docs/nodes.md), so the tests that replace one run in a folder like an ordinary profile.
+        run: |
+          $t = Join-Path $env:RUNNER_TEMP 'wol-tmp'
+          New-Item -ItemType Directory -Path $t | Out-Null
+          icacls $t /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F" | Out-Null
+          "TMP=$t" >> $env:GITHUB_ENV
+          "TEMP=$t" >> $env:GITHUB_ENV
       - name: Run the tests
         shell: bash
         run: |
-          if [ "${{ matrix.python }}" = system ]; then PY=/usr/bin/python3; else PY=python; fi
-          "$PY" --version
-          "$PY" -m unittest discover -s tests -v
+          python --version
+          python -m unittest discover -s tests -v
+      # The Python a Mac node runs wol with. In the same job: a second macOS job waited for a runner until it was
+      # cancelled.
+      - name: Run the tests with the Mac's own Python
+        if: runner.os == 'macOS' && !cancelled()          # also when the run above failed
+        shell: bash
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest discover -s tests -v
 
   leak-check:
     runs-on: ubuntu-latest

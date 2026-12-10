@@ -1161,6 +1161,13 @@ class WindowsBranchTest(_Base):
         self.assertEqual(wol._sddl_owner("D:P"), "")
 
 
+def powershell(command):
+    """Windows PowerShell, with PSModulePath left out: started from PowerShell 7 it would inherit that one's module
+    path, and Get-Acl then cannot be loaded."""
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    return subprocess.run(["powershell", "-NoProfile", "-Command", command], stdout=subprocess.PIPE, check=True, env=env)
+
+
 @unittest.skipUnless(sys.platform.startswith("win"), "the real ACL needs Windows")
 class RealWindowsAclTest(unittest.TestCase):
     """On Windows only, on a file in a temporary folder: the ACL and the owner
@@ -1185,9 +1192,7 @@ class RealWindowsAclTest(unittest.TestCase):
             return fh.read()
 
     def sddl(self):
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-Acl -LiteralPath '%s').Sddl" % self.path],
-                           stdout=subprocess.PIPE, check=True)
-        return r.stdout.decode().strip()
+        return powershell("(Get-Acl -LiteralPath '%s').Sddl" % self.path).stdout.decode().strip()
 
     def apply(self, action, token=None, **kw):
         return wol.apply_authorized_keys(action, KEY_A, io.StringIO(), token, path=self.path,
@@ -1202,7 +1207,10 @@ class RealWindowsAclTest(unittest.TestCase):
             return before, dacl.split("(")[0], sorted(dacl.split("(")[1:])
         api = wol._win_security(self.path)
         self.assertEqual(parts(api), parts(self.sddl()))
-        self.assertEqual(wol._sddl_owner(api), "BA")
+        probe = os.path.join(self.tmp, "probe")                                 # the owner a file of this account gets
+        open(probe, "wb").close()                                               # (Administrators, or the account itself)
+        self.assertEqual(wol._sddl_owner(api), wol._sddl_owner(wol._win_security(probe)))
+        os.unlink(probe)
         self.assertEqual(len(parts(api)[2]), 2)                                 # SYSTEM and Administrators, nothing inherited
 
     def test_a_file_of_another_owner_is_left_alone(self):
@@ -1249,9 +1257,8 @@ class RealWindowsAclTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.tmp)), ["administrators_authorized_keys", "conf"])
 
     def test_a_group_other_than_the_default_is_kept(self):
-        subprocess.run(["powershell", "-NoProfile", "-Command",
-                        "$acl = Get-Acl -LiteralPath '%s'; $acl.SetGroup([System.Security.Principal.SecurityIdentifier]'S-1-5-32-545');"
-                        " Set-Acl -LiteralPath '%s' -AclObject $acl" % (self.path, self.path)], check=True, stdout=subprocess.PIPE)
+        powershell("$acl = Get-Acl -LiteralPath '%s'; $acl.SetGroup([System.Security.Principal.SecurityIdentifier]'S-1-5-32-545');"
+                   " Set-Acl -LiteralPath '%s' -AclObject $acl" % (self.path, self.path))
         before, old = wol._win_security(self.path), self.content()
         self.assertIn("G:BU", before)                                           # not the group a new file here gets
         self.assertEqual(self.apply("add"), wol.EXIT_OK)

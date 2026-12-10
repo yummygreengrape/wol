@@ -97,7 +97,7 @@ class Fleet:
         if argv[0] == "scp":
             dest = argv[-1].split(":")[0]
             m = self.by_dest[dest]
-            self.calls.append({"step": "install copy", "node": m.name, "argv": argv, "data": data, "t": time.time()})
+            self.calls.append({"step": "install copy", "node": m.name, "argv": argv, "data": data, "t": time.perf_counter()})
             if not m.reachable:
                 return Proc(255, err="ssh: connect to host: timed out")
             m.sha = "same"
@@ -105,7 +105,7 @@ class Fleet:
         dest, command = argv[argv.index("--") + 1], argv[-1]
         if "-i" in argv:                                        # the wol key: a request to a node
             host = dest.rsplit("@", 1)[-1]
-            self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.time()})
+            self.calls.append({"step": "wol-key " + command, "node": dest, "argv": argv, "data": data, "t": time.perf_counter()})
             target = self.by_dest.get(dest)
             registered = target is None or key_of("laptop").split()[1] in target.lines
             if dest in self.odd_denial:
@@ -120,14 +120,14 @@ class Fleet:
             return Proc(0, "OK inventory\n{}\n")
         m = self.by_dest[dest]
         step = command.split(" setup ", 1)[1] if " setup " in command else "install " + command
-        call = {"step": step, "node": m.name, "argv": argv, "data": data, "t": time.time(), "end": None}
+        call = {"step": step, "node": m.name, "argv": argv, "data": data, "t": time.perf_counter(), "end": None}
         self.calls.append(call)
         try:
             proc = self.answer(m, step, data, command)
             call["out"], call["rc"] = proc.stdout.decode(), proc.returncode
             return proc
         finally:
-            call["end"] = time.time()
+            call["end"] = time.perf_counter()
 
     def answer(self, m, step, data, command):
         if not m.reachable:
