@@ -138,8 +138,10 @@ device from an older node can replace the newer entry without those fields.
 - Putting the sudo rule of `wol setup power on` in place on a real Mac (on Fedora 45 the rules of 0.5 and 0.6 were
   put in place and a restart a minute later went through; macOS with stand-ins for `sudo` and `visudo` only), and
   shutting down or restarting a real Mac through it.
-- Cancelling and "at once" on the held connection (0.6) on a real node, and the restart a minute after a switch into
-  another OS. (On Fedora 45 `/run/systemd/shutdown/scheduled` was seen while a restart was scheduled: mode 0644,
+- Cancelling and "at once" on the held connection (0.6) on a real Mac node, and Ctrl-C when the node that asks runs
+  Windows. (Run from a Mac against Fedora 45 and Windows: Ctrl-C cancelled, Enter restarted at once, a switch into
+  the other OS went at once in both directions, and on Windows `wol cancel` from another terminal cancelled within the
+  minute. On Fedora 45 `/run/systemd/shutdown/scheduled` was seen while a restart was scheduled: mode 0644,
   `MODE=reboot`.)
 - Sending through a real router's port forwarding (run against a UDP socket on the same machine).
 
@@ -155,4 +157,5 @@ device from an older node can replace the newer entry without those fields.
   지워요. Linux 는 `wol setup boot on` 이 보여 주는 sudo 줄을 다시 넣어야 해요(0.4·0.5 줄에는 `shutdown` 두 줄이 없음).
 - **포트포워딩(`forward`)은 인터넷의 누구나 그 포트로 보낼 수 있습니다.** 장비 MAC 이 암호화 없이 지나가요.
 - **실제 기기에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번에 새 노드 설정, 실제 Mac 의 sudo 규칙과 실제
-  Mac 의 종료·재시작, 0.6 의 연결 유지로 보내는 취소·"바로"와 1분 뒤 OS 전환, 실제 공유기를 거친 포트포워딩이에요.
+  Mac 의 종료·재시작, Mac 노드에서 연결 유지로 보내는 취소·"바로", Windows 에서 보낼 때의 Ctrl-C, 실제 공유기를 거친
+  포트포워딩이에요. Linux·Windows 노드의 취소·"바로"·OS 전환은 맥에서 보내 확인했어요.

@@ -5546,6 +5546,7 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     held = _held_request(hold, transport, node["ssh"], op)
     status, first, _, errtext = held.answer
     if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
+        held.close()
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
         code = first[4:].split(" ", 1)[0] if first.startswith("ERR ") else ""
         err.write({
