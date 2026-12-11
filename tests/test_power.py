@@ -378,6 +378,16 @@ class HeldProcessTest(unittest.TestCase):
             self.assertEqual(held.transport("user@192.0.2.6", "wol/1 cancel")[:2], (0, "OK x"))
         self.assertEqual(sent, ["wol/1 cancel"])
 
+    @unittest.skipUnless(os.name == "posix", "process groups and SIGINT")
+    def test_ctrl_c_at_the_terminal_does_not_end_the_held_connection(self):
+        # Ctrl-C at a terminal goes to its whole foreground process group: ssh must not be in it, or the held
+        # connection ends before "cancel" can go on it.
+        # (Not sent here: a SIGINT to this group would reach whatever ran the tests too.)
+        held = self.held("OK reboot in 1 minute\n", {"cancel": "OK cancelled it"})
+        self.assertNotEqual(os.getpgid(held.proc.pid), os.getpgid(0))           # outside the group Ctrl-C goes to
+        with mock.patch.object(wol, "ssh_transport", lambda *a: self.fail("a new connection")):
+            self.assertEqual(held.transport("user@192.0.2.6", "wol/1 cancel")[:2], (wol.EXIT_OK, "OK cancelled it"))
+
     def test_without_the_key_nothing_is_started(self):
         held = wol.SshHold("user@192.0.2.6", "wol/1 reboot hold", key=os.path.join(self.tmp, "none"),
                            spawn=lambda argv: self.fail("started"))

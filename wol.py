@@ -2541,16 +2541,20 @@ class SshHold:
 
 def _spawn_piped(argv):
     """Start argv with three pipes: (process, its stdin as a writable file, our stdout fd, our stderr fd).
-    On Windows the child's ends are overlapped named pipes (see run_captured)."""
+    On Windows the child's ends are overlapped named pipes (see run_captured). The child is kept out of
+    this terminal's Ctrl-C (a session or process group of its own): Ctrl-C there goes to the whole
+    foreground group, and it would end the held connection before "cancel" could go on it."""
     if not sys.platform.startswith("win"):
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
         return proc, proc.stdin, os.dup(proc.stdout.fileno()), os.dup(proc.stderr.fileno())
     fds = []
     try:
         for child_reads in (True, False, False):
             fds.append(overlapped_pipe(child_reads))
         (w_in, c_in), (r_out, c_out), (r_err, c_err) = fds
-        proc = subprocess.Popen(argv, stdin=c_in, stdout=c_out, stderr=c_err)
+        proc = subprocess.Popen(argv, stdin=c_in, stdout=c_out, stderr=c_err,
+                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)     # Ctrl-C is off in a new group
     except BaseException:
         for pair in fds:
             for fd in pair:
