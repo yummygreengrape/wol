@@ -120,7 +120,8 @@ OS has to be typed as well. Without an answer (no terminal) nothing is sent. It 
 other OS came up first. The request sets the firmware entry for the next boot only, and the other OS restarts a
 minute later (before 0.6: Windows after 5 seconds, Linux at once). Within that minute, at a terminal, Enter has it
 restart at once and Ctrl-C cancels the restart and clears the next boot entry again (see [Shutdown and
-restart](power.md#within-the-minute-at-once-or-cancel)); `wol cancel <running OS>` does the same later. A cancelled
+restart](power.md#within-the-minute-at-once-or-cancel)), on the connection that asked; `wol cancel <running OS>` does the
+same from another terminal on a Windows OS (a Linux OS takes no new login within that minute). A cancelled
 switch ends with exit status 3, since the asked-for OS did not come up. If the PC is off, wol sends a magic packet
 and checks which OS comes up first. With `-n`, it sends just the magic packet when both OSes are down, or asks and
 then sends the restart request without waiting if the other OS is already up. macOS nodes can send these requests
@@ -134,12 +135,12 @@ device from an older node can replace the newer entry without those fields.
 
 - `wol add node` setting up a new node from the start in one run (its steps have been used one by one, see
   [Adding nodes](nodes.md)).
-- Putting the sudo rule of `wol setup power on` in place on a real Mac (the two-command rule of 0.5 was run on
-  Fedora 45; the five-command rule of 0.6 and macOS with stand-ins for `sudo` and `visudo` only), and shutting down
-  or restarting a real Mac or Linux node through it.
-- Cancelling and "at once" (0.6) on a real node, the restart a minute after a switch into another OS, and the file
-  `/run/systemd/shutdown/scheduled` that a Linux node reads to tell whether a shutdown is scheduled (read from the
-  systemd source, not yet seen on a real machine).
+- Putting the sudo rule of `wol setup power on` in place on a real Mac (on Fedora 45 the rules of 0.5 and 0.6 were
+  put in place and a restart a minute later went through; macOS with stand-ins for `sudo` and `visudo` only), and
+  shutting down or restarting a real Mac through it.
+- Cancelling and "at once" on the held connection (0.6) on a real node, and the restart a minute after a switch into
+  another OS. (On Fedora 45 `/run/systemd/shutdown/scheduled` was seen while a restart was scheduled: mode 0644,
+  `MODE=reboot`.)
 - Sending through a real router's port forwarding (run against a UDP socket on the same machine).
 
 ## 한국어 요약
@@ -154,4 +155,4 @@ device from an older node can replace the newer entry without those fields.
   지워요. Linux 는 `wol setup boot on` 이 보여 주는 sudo 줄을 다시 넣어야 해요(0.4·0.5 줄에는 `shutdown` 두 줄이 없음).
 - **포트포워딩(`forward`)은 인터넷의 누구나 그 포트로 보낼 수 있습니다.** 장비 MAC 이 암호화 없이 지나가요.
 - **실제 기기에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번에 새 노드 설정, 실제 Mac 의 sudo 규칙과 실제
-  Mac·Linux 종료·재시작, 0.6 의 취소·"바로"·1분 뒤 OS 전환, 실제 공유기를 거친 포트포워딩이에요.
+  Mac 의 종료·재시작, 0.6 의 연결 유지로 보내는 취소·"바로"와 1분 뒤 OS 전환, 실제 공유기를 거친 포트포워딩이에요.

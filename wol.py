@@ -788,6 +788,11 @@ _REQ_VERSION_RE = re.compile(r"wol/([0-9]{1,3})(?: |\Z)")
 _REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot|boot|cancel|shutdown-now|reboot-now|boot-now)"
                      r"(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
 NAMED_OPS = ("wake", "boot", "boot-now")     # the requests that name a device
+# A shutdown, reboot or boot request that ends with " hold" (0.6) keeps its connection for the minute it schedules:
+# the node then reads one line on it, "now" or "cancel". A Mac or Linux node refuses new logins as soon as a
+# shutdown is scheduled (nologin, `man shutdown`), so within that minute no new connection gets through.
+HOLD_OPS = ("shutdown", "reboot", "boot")
+HOLD_WORDS = {b"now": "now", b"cancel": "cancel"}
 
 
 class RequestError(Exception):
@@ -797,6 +802,11 @@ class RequestError(Exception):
 
 
 def parse_request(text):
+    """(op, arg) from SSH_ORIGINAL_COMMAND, or raise RequestError."""
+    return parse_request_full(text)[:2]
+
+
+def parse_request_full(text):
     """(op, arg) from SSH_ORIGINAL_COMMAND, or raise RequestError. No shell, no splitting tricks."""
     if text is None:
         raise RequestError("bad-request", "no request (this key only serves wol requests)")
@@ -806,19 +816,55 @@ def parse_request(text):
     if v and int(v.group(1)) != PROTOCOL_VERSION:
         raise RequestError("version", "request protocol %d, this wol speaks %d; update wol on the older node"
                            % (int(v.group(1)), PROTOCOL_VERSION), EXIT_VERSION)
+    hold = False
     m = _REQ_RE.fullmatch(text)
+    if text.endswith(" hold") and not (m and (m.group(1) in NAMED_OPS) == (m.group(2) is not None)):
+        held = _REQ_RE.fullmatch(text[:-len(" hold")])      # "wol/1 boot hold" is the device hold, not held
+        if held and held.group(1) in HOLD_OPS:
+            m, hold = held, True
     if not m:
         raise RequestError("bad-request", "not a wol request")
     op, arg = m.group(1), m.group(2)
     if (op in NAMED_OPS) != (arg is not None):
         raise RequestError("bad-request", "wake, boot and boot-now need exactly one device name; the other requests take none")
-    return op, arg
+    return op, arg, hold
 
 
-def format_request(op, arg=None):
-    text = "wol/%d %s" % (PROTOCOL_VERSION, op) + (" %s" % check_name(arg, "device") if arg is not None else "")
-    parse_request(text)                                     # never send what we would not accept
+def format_request(op, arg=None, hold=False):
+    text = ("wol/%d %s" % (PROTOCOL_VERSION, op) + (" %s" % check_name(arg, "device") if arg is not None else "")
+            + (" hold" if hold else ""))
+    if parse_request_full(text) != (op, arg, hold):         # never send what we would not accept as meant
+        raise RequestError("bad-request", "not a wol request")
     return text
+
+
+def _read_line(stream, limit, timeout):
+    """One line (without its end) read within timeout: b"" at end of input,
+    None if none came in time or it is longer than limit."""
+    import threading
+    box = {}
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+
+    def reader():
+        try:
+            got = b""
+            while b"\n" not in got and len(got) <= limit:
+                chunk = os.read(fd, 1) if fd is not None else stream.read(1)
+                if not chunk:
+                    break
+                got += chunk
+            box["line"] = got
+        except Exception:                         # a broken connection: as its end
+            box["line"] = b""
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive() or len(box["line"]) > limit:
+        return None
+    return box["line"].rstrip(b"\r\n") if box["line"].endswith(b"\n") else (b"" if not box["line"] else None)
 
 
 def _read_limited(stream, limit, timeout):
@@ -898,6 +944,7 @@ def wake_here(name, inv, in_network_fn=None, send_fn=None):
 QUERY_TIMEOUT = 5.0          # who / quser / boot entry queries
 QUERY_OUTPUT_LIMIT = 65536
 POWER_RUN_TIMEOUT = 10.0     # how long the program that schedules the shutdown may take to return
+HOLD_TIMEOUT = 90.0          # how long a held request waits for its line: the minute, and the node is down by then
 POWER_DELAY = 60             # seconds every OS waits before it goes down: the answer gets back first, and people
                              # at the machine have a minute (Windows: shutdown /t 60, macOS and Linux: shutdown +1)
 POWER_OPS = ("shutdown", "reboot")
@@ -2207,8 +2254,22 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
     def reply(line, body=b""):
         stdout.write(line.encode("utf-8") + b"\n" + body)
         stdout.flush()
+    load_inv = lambda: load_inventory_file(inv_path, now)
     try:
-        op, arg = parse_request(env.get("SSH_ORIGINAL_COMMAND"))
+        op, arg, hold = parse_request_full(env.get("SSH_ORIGINAL_COMMAND"))
+        if hold:                                  # the answer, then the minute on this connection (HOLD_OPS)
+            if op == "boot":
+                reply("OK " + boot_here(arg, load_inv, None, os_name, boot_switch))
+                now_fn = lambda: boot_now_here(arg, load_inv, None, os_name, query, power, programs)
+            else:                                 # no body is read: one line comes, after the answer
+                reply("OK " + power_here(op, os_name, power, programs, None, sudo))
+                now_fn = lambda: now_here(op + "-now", os_name, power, programs, sudo, query)
+            word = HOLD_WORDS.get(_read_line(stdin, 16, HOLD_TIMEOUT))
+            if word is None:                      # the end of the connection, nothing in time, or another line:
+                return EXIT_OK                    # what was scheduled goes on
+            reply("OK " + (now_fn() if word == "now" else
+                           cancel_here(load_inv, None, os_name, power, programs, sudo, query, clear_next)))
+            return EXIT_OK
         if op == "wake":
             reply("OK " + wake_here(arg, load_inventory_file(inv_path, now), in_network_fn, send_fn))
         elif op == "pull":
@@ -2364,6 +2425,155 @@ def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout
     out = proc.stdout or b""
     first, _, body = out.partition(b"\n")
     return proc.returncode, first.decode("utf-8", "replace").strip(), body, (proc.stderr or b"").decode("utf-8", "replace").strip()
+
+
+HOLD_REPLY_TIMEOUT = 30.0    # for the answer to "now" or "cancel" on a held connection (sudo, then the next start)
+
+
+class PlainHold:
+    """A held request where nothing is held (an injected transport, or a node
+    with an older wol): the answer comes from one request, and what is chosen
+    within the minute goes as a request of its own on a new connection."""
+
+    def __init__(self, transport, dest, request):
+        self.transport = transport
+        self.answer = transport(dest, request)
+
+    def close(self):
+        pass
+
+
+class SshHold:
+    """`wol/1 <op> ... hold` over ssh, with the connection kept open: answer
+    is (status, first line, b"", stderr) as from ssh_transport; transport
+    sends a later wol/1 cancel or *-now as the line "cancel" or "now" on
+    that connection (a node that has scheduled a shutdown takes no new
+    logins), and only if that connection is gone, as a new request."""
+
+    def __init__(self, dest, request, key=None, timeout=None, spawn=None):
+        import queue
+        import threading
+        self.dest, self.lines, self.errparts, self.proc, self.stdin = dest, queue.Queue(), [], None, None
+        timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
+        key = key or key_path()
+        preconnect_failure = SSH_NOT_SENT if " boot " in request else 255
+        if not os.path.isfile(key):
+            self.answer = (preconnect_failure, "", b"", "wol key %s not found (create it with the key setup step)" % key)
+            return
+        try:
+            self.proc, self.stdin, out_fd, err_fd = (spawn or _spawn_piped)(ssh_argv(dest, request, key))
+        except OSError as exc:
+            self.answer = (preconnect_failure, "", b"", "cannot run ssh: %s" % exc)
+            return
+
+        def read_lines(fd):
+            with open(fd, "rb", buffering=0) as fh:
+                got = b""
+                for chunk in iter(lambda: fh.read(4096), b""):
+                    got += chunk
+                    while b"\n" in got:
+                        line, got = got.split(b"\n", 1)
+                        self.lines.put(line.decode("utf-8", "replace").strip())
+            self.lines.put(None)                  # the end of the connection
+
+        def read_err(fd):
+            with open(fd, "rb", buffering=0) as fh:
+                for chunk in iter(lambda: fh.read(4096), b""):
+                    if sum(len(part) for part in self.errparts) < 65536:
+                        self.errparts.append(chunk)
+        for target, fd in ((read_lines, out_fd), (read_err, err_fd)):
+            threading.Thread(target=target, args=(fd,), daemon=True).start()
+        first = self._line(timeout)
+        if first is None or not first.startswith("OK "):          # the node is done with this request
+            status = self._end(5)
+            self.answer = (255 if status is None else status, first or "", b"", self._errtext())
+        else:
+            self.answer = (EXIT_OK, first, b"", "")
+
+    def _line(self, timeout):
+        import queue
+        try:
+            return self.lines.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _errtext(self):
+        return b"".join(self.errparts).decode("utf-8", "replace").strip()
+
+    def _end(self, timeout):
+        """Close this side's input and wait for ssh to end: its exit status, or None (then it is ended)."""
+        if self.proc is None:
+            return None
+        try:
+            self.stdin.close()
+        except OSError:
+            pass
+        try:
+            return self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            return None
+
+    def transport(self, dest, request):
+        word = "now" if request.endswith("-now") or " boot-now " in request else "cancel"
+        alive = self.proc is not None and self.proc.poll() is None
+        if alive:
+            try:
+                self.stdin.write(("%s\n" % word).encode("ascii"))
+                self.stdin.flush()
+            except OSError:
+                alive = False
+        if alive:
+            line = self._line(HOLD_REPLY_TIMEOUT)
+            if line is not None:
+                self._end(5)
+                return (EXIT_OK if line.startswith("OK ") else EXIT_FAIL), line, b"", ""
+            if word == "now":                     # it may have gone down before it could answer
+                self._end(5)
+                return 255, "", b"", "no answer on the held connection"
+        self._end(5)                              # gone: a cancel still goes as a request of its own (Windows takes it)
+        return ssh_transport(dest, request)
+
+    def close(self):
+        self._end(10)
+
+
+def _spawn_piped(argv):
+    """Start argv with three pipes: (process, its stdin as a writable file, our stdout fd, our stderr fd).
+    On Windows the child's ends are overlapped named pipes (see run_captured)."""
+    if not sys.platform.startswith("win"):
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc, proc.stdin, os.dup(proc.stdout.fileno()), os.dup(proc.stderr.fileno())
+    fds = []
+    try:
+        for child_reads in (True, False, False):
+            fds.append(overlapped_pipe(child_reads))
+        (w_in, c_in), (r_out, c_out), (r_err, c_err) = fds
+        proc = subprocess.Popen(argv, stdin=c_in, stdout=c_out, stderr=c_err)
+    except BaseException:
+        for pair in fds:
+            for fd in pair:
+                os.close(fd)
+        raise
+    for fd in (c_in, c_out, c_err):
+        os.close(fd)
+    return proc, open(w_in, "wb", buffering=0), r_out, r_err
+
+
+def ssh_hold(dest, request):
+    return SshHold(dest, request)
+
+
+def _held_request(hold, transport, dest, op, arg=None):
+    """Send op (shutdown, reboot, boot <arg>) held open when hold is given, else as one plain request."""
+    if hold is None:
+        return PlainHold(transport, dest, format_request(op, arg))
+    held = hold(dest, format_request(op, arg, hold=True))
+    if held.answer[1].startswith("ERR bad-request "):     # a wol there from before 0.6: the plain request
+        held.close()
+        return PlainHold(transport, dest, format_request(op, arg))
+    return held
 
 
 def _clean(text, limit=300):
@@ -5288,7 +5498,7 @@ def cancel_command(name, inv, me, out, err, transport=None):
 
 
 def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=None, sleep_fn=None, clock=None,
-                  wait_seconds=None, sync_fn=None, window=None):
+                  wait_seconds=None, sync_fn=None, window=None, hold=None):
     """wol shutdown|reboot <name>. Returns the exit status: 0 done or
     cancelled, 1 waited without seeing it go down (or come back), 2 not a
     thing this can be asked of, 3 it could not be asked or did not do it."""
@@ -5329,7 +5539,8 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     # Going down can only be seen from here if the machine answers its check now, before it is asked.
     check = devs[name].get("check", "")
     watched = bool(check) and bool(check_fn(check))
-    status, first, _, errtext = transport(node["ssh"], format_request(op))
+    held = _held_request(hold, transport, node["ssh"], op)
+    status, first, _, errtext = held.answer
     if status != EXIT_OK or not first.startswith("OK %s " % op):      # only the answer to this very request counts
         err.write("wol: %s\n" % _why_not(name, status, first, errtext))
         code = first[4:].split(" ", 1)[0] if first.startswith("ERR ") else ""
@@ -5355,6 +5566,7 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
                  "(%s did not answer its check from here before it was asked, so it cannot be watched going down; "
                  "not waiting)\n" % name if not watched else "")
     if unwatched and not window.interactive:      # nothing to see and nobody to press a key: as before
+        held.close()
         out.write(unwatched)
         return EXIT_OK
 
@@ -5380,9 +5592,10 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
     # at once and Ctrl-C cancels it.
     choice = window(delay, "%s of %s" % (op.capitalize(), name))
     if choice == "cancel":
-        return send_cancel(name, node, transport, out, err)
-    if choice == "now" and not send_now(name, node, transport, out, err, format_request(op + "-now")):
+        return send_cancel(name, node, held.transport, out, err)
+    if choice == "now" and not send_now(name, node, held.transport, out, err, format_request(op + "-now")):
         return EXIT_FAIL
+    held.close()
     if unwatched:
         out.write(unwatched)
         return EXIT_OK
@@ -5441,7 +5654,7 @@ def other_oses(name, inv):
 
 
 def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, clock, wait_seconds, sync_fn, out, err,
-              ask=None, window=None):
+              ask=None, window=None, hold=None):
     """wol <name> for a device that is one OS of a machine with others.
     Exit status as for any wake: 0 up (or sent, with -n), 1 not up in
     time, 3 could not be woken or the other OS was not restarted."""
@@ -5490,7 +5703,8 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
             return EXIT_FAIL
         out.write("asking %s to restart into %s\n" % (other, name))
         out.flush()
-        status, first, _, errtext = transport(node["ssh"], format_request("boot", name))
+        held = _held_request(hold, transport, node["ssh"], "boot", name)
+        status, first, _, errtext = held.answer
         if status == SSH_NOT_SENT or (status == 255 and not first and any(
                 line.lower().startswith(("ssh: connect to host ", "ssh: could not resolve hostname ",
                                          "host key verification failed.", "kex_exchange_identification:"))
@@ -5501,14 +5715,17 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
         if status == EXIT_OK and first.startswith("OK "):
             out.write("%s: %s\n" % (other, _clean(first[3:], BOOT_ANSWER_MAX)))
             if not wait:
+                held.close()
                 return EXIT_OK
             # The restart is a minute away: Enter has it done at once, Ctrl-C cancels it (and the next start).
             choice = (window or Window(False, out, sleep_fn, clock))(POWER_DELAY, "Restart of %s into %s" % (other, name))
             if choice == "cancel":
-                send_cancel(other, node, transport, out, err)
+                send_cancel(other, node, held.transport, out, err)
                 return EXIT_FAIL                  # <name> is not up, whatever the cancel did
-            if choice == "now" and not send_now(other, node, transport, out, err, format_request("boot-now", name)):
+            if choice == "now" and not send_now(other, node, held.transport, out, err,
+                                                format_request("boot-now", name)):
                 return EXIT_FAIL
+            held.close()
         elif first.startswith("ERR "):
             err.write("wol: %s refused: %s\n" % (other, _clean(first[4:], BOOT_ANSWER_MAX)))
             if first == OLD_VERSION_ANSWER:
@@ -5776,7 +5993,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
             stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
             return EXIT_FAIL
         return power_command(action, name, inv, me, ask_fn, stdout, stderr, transport_fn, check_fn, sleep_fn, clock,
-                             wait_seconds, sync_fn, window_fn)
+                             wait_seconds, sync_fn, window_fn, None if transport_fn else ssh_hold)
     if action == "cancel":
         return cancel_command(name, inv, me, stdout, stderr, transport_fn)
 
@@ -5791,7 +6008,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     others = other_oses(name, inv)
     if others:                                    # one machine, more than one OS: it may have to be restarted into it
         return boot_wake(name, inv, others, wait, wake_fn, transport_fn or ssh_transport, check_fn, sleep_fn, clock,
-                         wait_seconds, sync_fn, stdout, stderr, ask_fn, window_fn)
+                         wait_seconds, sync_fn, stdout, stderr, ask_fn, window_fn, None if transport_fn else ssh_hold)
 
     status, log = wake_fn(name, inv)
     for line in log:

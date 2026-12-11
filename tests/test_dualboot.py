@@ -723,6 +723,34 @@ class LinuxCancelAndNowTest(unittest.TestCase):
                     self.assertEqual(restarted, [])
 
 
+class HeldBootTest(_Switches):
+    """wol/1 boot <device> hold: the answer, then one line on the same connection (0.6)."""
+
+    def serve_held(self, body, clear=None):
+        out, ran = io.BytesIO(), []
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 boot %s hold" % "win"}, io.BytesIO(body), out, self.inv_path,
+                           now=NOW, os_name="linux", boot_switch=self.switch,
+                           sudo=lambda argv, env: ran.append(argv) or (0, b""),
+                           clear_next=clear or (lambda os_name, load_inv, me: ""))
+        return status, out.getvalue().decode().splitlines(), ran
+
+    def test_the_end_of_the_connection_leaves_the_restart_as_it_is(self):
+        self.turn("boot", True)
+        status, lines, ran = self.serve_held(b"")
+        self.assertEqual((status, lines, ran), (wol.EXIT_OK, ["OK next start: %s; restarting" % DEV_WIN["boot"]], []))
+        self.assertEqual(self.switched, [DEV_WIN["boot"]])
+
+    def test_cancel_on_the_held_connection(self):
+        self.turn("boot", True)
+        with mock.patch.object(wol, "SYSTEMD_SCHEDULED", os.path.join(self.tmp, "scheduled")):
+            with open(os.path.join(self.tmp, "scheduled"), "w") as fh:
+                fh.write("MODE=reboot\n")
+            status, lines, ran = self.serve_held(b"cancel\n", lambda os_name, load_inv, me: "; the next start was cleared")
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(lines[1], "OK cancelled the scheduled shutdown or restart; the next start was cleared")
+        self.assertEqual(ran, [["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-c"]])
+
+
 class CancelThroughServeTest(_Switches):
     """wol/1 cancel on a Linux node: the switch for either is enough, the next start is looked at with boot on."""
 

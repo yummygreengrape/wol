@@ -5,7 +5,7 @@
 A Wake-on-LAN command for machines spread over more than one network. `wol <name>` wakes a powered-off device from
 wherever you are, and the machines that run it share one list of devices, networks and nodes. A Windows, macOS or
 Linux node that is also a device can be shut down or restarted from the other nodes once that has been turned on
-there (on macOS and Linux this has not been run on a real machine yet).
+there (on Linux this has been run on Fedora 45; on macOS not on a real machine yet).
 
 - On the device's LAN, `wol <name>` broadcasts the magic packet directly.
 - Elsewhere, it asks a node on that LAN to broadcast it, over SSH with a key restricted to wol requests only.
@@ -87,13 +87,13 @@ wol 은 **여러 네트워크에 흩어진 장비를 어디서든 켜는 Wake-on
   사람을 보여 주고 확인받은 뒤 재시작을 요청해요. 재시작은 1분 뒤이고 그 안에 Enter 면 바로, Ctrl-C 면 취소예요.
 - **종료·재시작은 그 노드에서 `wol setup power on` 으로 켠 경우에만 받습니다.** 어느 OS 든 암호를 보내지 않아서, 켜
   두면 wol 키를 가진 사람도 끌 수 있어요. 어느 OS 든 요청 1분 뒤에 꺼지고, 그 1분 안에는 Enter 로 바로 실행하거나
-  Ctrl-C 로 취소해요. 나중에는 어느 노드에서든 `wol cancel <이름>` 으로 취소하는데, 사람이 직접 건 종료 예약도 함께
-  취소돼요. Mac·Linux 에서는 이 명령이 `/etc/sudoers.d` 에 1분 뒤·바로 종료와 재시작, 취소 다섯 명령만 암호 없이 허용하는
+  Ctrl-C 로 취소해요. Mac·Linux 는 예약 순간부터 새 로그인을 막아서, 이 선택은 요청한 연결로 보내요. 다른 터미널의
+  `wol cancel <이름>` 은 1분 안에 Windows 노드만 받아요. 취소하면 사람이 직접 건 종료 예약도 함께 취소돼요. Mac·Linux 에서는 이 명령이 `/etc/sudoers.d` 에 1분 뒤·바로 종료와 재시작, 취소 다섯 명령만 암호 없이 허용하는
   파일을 넣고, 끄면 지워요(`docs/power.md`).
 - **모든 노드는 똑같이 믿는 대상입니다.** 노드 하나를 장악당하면 모든 노드의 목록 항목이 바뀔 수 있어요. 노드는 직접
   관리하는 기기만 두고, wol 때문에 SSH 포트를 인터넷에 열지 말고 VPN 으로 닿게 해 주세요(`docs/security.md`).
 - **실제 장비에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번으로 새 노드를 처음부터 설정하는 과정, 실제
-  Mac·Linux 의 종료·재시작, 0.6 의 취소와 "바로", 실제 공유기를 거친 포트포워딩이에요.
+  Mac 의 종료·재시작, 0.6 의 연결 유지로 보내는 취소와 "바로", 실제 공유기를 거친 포트포워딩이에요.
 
 ## License / 라이선스
 

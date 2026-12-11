@@ -17,9 +17,9 @@ from). A locked screen and a switched-away user have not been watched on any of 
 request (Windows `shutdown /t 60`, macOS and Linux `shutdown +1`). Windows closes programs without asking when that minute
 is over, so unsaved work is lost (this is what Microsoft documents for `shutdown /t`; a Windows node with someone logged in
 at the screen has been shut down this way, after 5 seconds in wol 0.4, with no unsaved work open). The request goes to the machine itself with the wol key. Afterwards wol waits until the
-machine's check has stopped answering (twice in a row; wol starts looking only when the minute is over; by
-`man shutdown` new logins are refused on a Mac or a Linux node during that minute; neither has been watched on a
-real Mac or Linux node) and, for `reboot`, answers again; up to
+machine's check has stopped answering (twice in a row; wol starts looking only when the minute is over; a Mac or a
+Linux node refuses new logins as soon as the shutdown is scheduled, seen on Fedora 45 as `System is going down.
+Unprivileged users are not permitted to log in anymore`) and, for `reboot`, answers again; up to
 3 minutes each. A machine whose check did not answer from here before it was asked cannot be
 watched, and wol says so instead of waiting. A restart that keeps the machine away for less than two checks in a
 row can be missed; wol then says that it does not know whether it restarted. On Windows a person who is only
@@ -34,9 +34,17 @@ or Ctrl-C to cancel it. It does this even for a machine it cannot watch going do
 one-line ssh command) nothing is shown and only a machine that can be watched is waited for, as before; a Ctrl-C
 (SIGINT) within that wait still cancels. Once the minute is over, Ctrl-C only stops the waiting.
 
-`wol cancel <name>`, from any node, cancels what is scheduled on that node later on, without asking anything (a
-device named `cancel` is woken with `wol wake cancel`). It ends with 0 when it cancelled or nothing was scheduled, 3
-when the node refused or could not be reached.
+Enter and Ctrl-C go to the node on the ssh connection that asked for the shutdown, which stays open for that minute
+(the request ends with ` hold`; the node reads one line, `now` or `cancel`, after its answer). A new connection would
+not get through to a Mac or a Linux node: by `man shutdown` both create a nologin file at once for a shutdown less
+than five minutes away, and their sshd refuses every account but root while it is there (`pam_nologin`). If that
+connection is lost, the shutdown goes on as scheduled; a cancel is then tried on a new connection, which only a
+Windows node takes. A node with a wol from before 0.6 gets the request without ` hold`.
+
+`wol cancel <name>` cancels what is scheduled on a node, on a new connection, without asking anything (a device
+named `cancel` is woken with `wol wake cancel`). Within that minute only a Windows node takes it; on a Mac or a Linux
+node it is refused at the login, so cancel there with Ctrl-C in the terminal that asked. It ends with 0 when it
+cancelled or nothing was scheduled, 3 when the node refused or could not be reached.
 
 What the node runs: Enter asks it for the same thing at once, which it does only while a shutdown or restart is
 scheduled there (Windows `shutdown /a`, then `shutdown /s` or `/r` with `/t 0`; macOS and Linux `shutdown -h now` or
@@ -97,8 +105,9 @@ of that account, including shutting the machine down at once (wol itself does th
 Linux, `wol setup boot on` prints sudo lines of its own (in `/etc/sudoers.d/wol-boot`) that let the account restart
 with `systemctl reboot` and `shutdown -r +1`, and cancel with `shutdown -c`, without a password whatever
 `wol setup power` says; `wol setup power` there reminds of it. The rule of wol 0.5 has been put in place on a real
-Linux machine (Fedora 45, where `sudo -k -n -l` then listed the two commands of that rule); the five-command rule
-has not been put in place on a real machine yet, and none on a real Mac, where it has been put in place with stand-ins for `sudo` and
+Linux machine (Fedora 45, where `sudo -k -n -l` then listed the two commands of that rule), and there `wol setup
+power on` of 0.6 replaced it with the five-command rule (listed by `sudo -k -n -l` as well); neither on a real Mac,
+where it has been put in place with stand-ins for `sudo` and
 `visudo` in the tests only (see [Using wol](usage.md#what-has-not-been-run-on-real-machines)). An account whose name sudoers would
 read as more than that one account (`ALL`, a name of capital letters, digits and `_` only, which sudoers takes as an
 alias, or a name with a dot) gets no rule, and the switch stays off.
@@ -120,13 +129,15 @@ as "cannot tell".
 
 - **확인은 `[Y/n]` 다음, 누가 로그인해 있으면 기기 이름 입력입니다.** 잠긴 화면도 로그인으로 세고, 읽지 못한 세션도 세요.
   Windows 는 1분이 지나면 프로그램을 묻지 않고 닫아서 저장하지 않은 작업이 사라져요.
-- **1분 안에는 Enter 로 바로 실행하고 Ctrl-C 로 취소합니다.** 터미널에서 실행했을 때만 남은 초를 보여 줘요. 나중에는
-  어느 노드에서든 `wol cancel <이름>` 으로 취소해요. 노드는 예약이 걸려 있을 때만 "바로" 를 받아서, Enter 로 1분 없이
-  끄는 길은 없어요.
+- **1분 안에는 Enter 로 바로 실행하고 Ctrl-C 로 취소합니다.** 터미널에서 실행했을 때만 남은 초를 보여 줘요. 노드는
+  예약이 걸려 있을 때만 "바로" 를 받아서, Enter 로 1분 없이 끄는 길은 없어요.
+- **Enter·Ctrl-C 는 요청한 ssh 연결로 보냅니다.** Mac·Linux 는 종료가 예약되는 순간 새 로그인을 막아서(nologin), 요청한
+  연결을 1분 동안 열어 두고 그 연결로 `now`·`cancel` 을 보내요. 그래서 `wol cancel <이름>` 은 1분 안에 Windows 노드만
+  받고, Mac·Linux 는 요청한 터미널의 Ctrl-C 로만 취소돼요.
 - **취소는 누가 건 예약인지 가리지 못합니다.** Windows `shutdown /a`, macOS `pkill -x shutdown`, Linux `shutdown -c` 라서
   사람이 직접 건 종료 예약도 함께 취소돼요.
 - **Mac·Linux 는 `/etc/sudoers.d/wol-power-<계정>` 의 규칙으로 암호 없이 실행합니다.** 1분 뒤 종료·재시작, 바로 종료·재시작,
   취소 다섯 명령만 허용해요. 그 계정의 셸에서도 이 명령을 암호 없이 쓸 수 있어요. 0.5 의 두 명령 규칙은 그 노드에서
   `wol setup power on` 을 다시 실행하면 바뀌고, 그 전에는 취소와 "바로" 가 거절돼요.
-- **실제 기기에서 확인하지 않은 부분이 있습니다.** 다섯 명령 규칙, 취소와 "바로" 는 대역 시험으로만 확인했고, 실제 Mac 의
-  규칙과 실제 Mac·Linux 의 종료·재시작도 아직이에요.
+- **실제 기기에서 확인하지 않은 부분이 있습니다.** 실제 Mac 의 규칙과 Mac 의 종료·재시작, 연결 유지로 보내는 취소와
+  "바로" 의 실제 기기 확인은 아직이에요.

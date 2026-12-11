@@ -22,6 +22,7 @@ up again)."""
 
 import contextlib
 import io
+import threading
 import json
 import os
 import shutil
@@ -327,6 +328,103 @@ class PowerTest(_Base):
             set_switch(True)
 
 
+class HeldProcessTest(unittest.TestCase):
+    """SshHold with a real process standing in for ssh and the node: the pipes stay open for the minute."""
+
+    NODE = ("import sys\n"
+            "sys.stdout.write(%r); sys.stdout.flush()\n"
+            "line = sys.stdin.readline().strip()\n"
+            "answer = %r.get(line)\n"
+            "if answer: sys.stdout.write(answer + '\\n'); sys.stdout.flush()\n"
+            "sys.exit(%d)\n")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.key = os.path.join(self.tmp, "key")
+        open(self.key, "w").close()
+
+    def held(self, first, answers=None, code=0):
+        script = self.NODE % (first, answers or {}, code)
+        return wol.SshHold("user@192.0.2.6", "wol/1 reboot hold", key=self.key,
+                           spawn=lambda argv: wol._spawn_piped([sys.executable, "-c", script]))
+
+    def test_the_answer_then_the_choice_on_the_same_connection(self):
+        held = self.held("OK reboot in 1 minute\n", {"now": "OK reboot now", "cancel": "OK cancelled it"})
+        self.assertEqual(held.answer, (wol.EXIT_OK, "OK reboot in 1 minute", b"", ""))
+        self.assertEqual(held.transport("user@192.0.2.6", "wol/1 reboot-now")[:2], (wol.EXIT_OK, "OK reboot now"))
+        held.close()
+        held = self.held("OK reboot in 1 minute\n", {"cancel": "OK cancelled it"})
+        self.assertEqual(held.transport("user@192.0.2.6", "wol/1 cancel")[:2], (wol.EXIT_OK, "OK cancelled it"))
+        held = self.held("OK reboot in 1 minute\n", {"cancel": "ERR no-sudo-rule x"})
+        self.assertEqual(held.transport("user@192.0.2.6", "wol/1 cancel")[:2], (wol.EXIT_FAIL, "ERR no-sudo-rule x"))
+
+    def test_a_refusal_ends_it_with_the_exit_status(self):
+        held = self.held("ERR power-off shutdown and reboot are turned off\n", code=3)
+        self.assertEqual(held.answer[:2], (3, "ERR power-off shutdown and reboot are turned off"))
+
+    def test_no_answer_to_now_is_not_a_new_connection(self):
+        held = self.held("OK reboot in 1 minute\n")                             # it reads the line and ends: gone down
+        with mock.patch.object(wol, "ssh_transport", lambda *a: self.fail("a new connection")):
+            self.assertEqual(held.transport("user@192.0.2.6", "wol/1 reboot-now")[0], 255)
+
+    def test_a_cancel_after_the_connection_ended_goes_as_a_request_of_its_own(self):
+        held = self.held("OK reboot in 1 minute\n", code=0)
+        held.stdin.write(b"x\n")                                                # the stand-in ends after one line
+        held.stdin.flush()
+        held.proc.wait(10)
+        sent = []
+        with mock.patch.object(wol, "ssh_transport", lambda dest, request: sent.append(request) or (0, "OK x", b"", "")):
+            self.assertEqual(held.transport("user@192.0.2.6", "wol/1 cancel")[:2], (0, "OK x"))
+        self.assertEqual(sent, ["wol/1 cancel"])
+
+    def test_without_the_key_nothing_is_started(self):
+        held = wol.SshHold("user@192.0.2.6", "wol/1 reboot hold", key=os.path.join(self.tmp, "none"),
+                           spawn=lambda argv: self.fail("started"))
+        self.assertEqual(held.answer[0], 255)
+        held.close()
+
+
+class HeldRequestFormTest(unittest.TestCase):
+    def test_hold_only_on_shutdown_reboot_and_boot(self):
+        self.assertEqual(wol.parse_request_full("wol/1 reboot hold"), ("reboot", None, True))
+        self.assertEqual(wol.parse_request_full("wol/1 boot pc hold"), ("boot", "pc", True))
+        self.assertEqual(wol.parse_request_full("wol/1 boot hold"), ("boot", "hold", False))     # the device hold
+        self.assertEqual(wol.parse_request_full("wol/1 boot hold hold"), ("boot", "hold", True))
+        self.assertEqual(wol.format_request("boot", "hold", hold=True), "wol/1 boot hold hold")
+        self.assertEqual(wol.parse_request("wol/1 shutdown hold"), ("shutdown", None))
+        for text in ("wol/1 who hold", "wol/1 wake pc hold", "wol/1 cancel hold", "wol/1 reboot-now hold",
+                     "wol/1 reboot hold hold", "wol/1 reboot  hold"):
+            with self.assertRaises(wol.RequestError, msg=text):
+                wol.parse_request_full(text)
+
+    def test_the_node_reads_one_line_after_its_answer(self):
+        set_switch(True)
+        for body, lines in ((b"", 1), (b"other\n", 1), (b"now", 1), (b"cancel\n", 2), (b"now\n", 2)):
+            out, ran = io.BytesIO(), []
+            with mock.patch.object(wol, "_win_values", lambda: WIN_VALUES):
+                status = wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 shutdown hold"}, io.BytesIO(body), out, "x", now=NOW,
+                                   os_name="windows", power=lambda argv, env: ran.append(argv[1:4]) or 0)
+            self.assertEqual(status, wol.EXIT_OK, body)
+            got = out.getvalue().decode().splitlines()
+            self.assertEqual(len(got), lines, (body, got))
+            self.assertEqual(got[0], "OK shutdown in 1 minute")
+            self.assertEqual(ran[0], ["/s", "/t", "60"])
+            if body == b"cancel\n":
+                self.assertEqual(ran[1:], [["/a"]])
+            if body == b"now\n":
+                self.assertEqual(ran[1:], [["/a"], ["/s", "/t", "0"]])
+
+    def test_a_held_request_reads_no_password_first(self):
+        # The old check (a body means an older wol sending a password) is for the plain request; a held one reads
+        # nothing before its answer.
+        out = io.BytesIO()
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 reboot hold"}, io.BytesIO(b"MARK-password\n"), out, "x",
+                           now=NOW, os_name="macos", sudo=lambda argv, env: (0, b""), query=lambda argv, env: (1, b"", b""))
+        self.assertEqual(out.getvalue().decode().splitlines(), ["OK reboot in 1 minute"])     # MARK... is not a word
+        self.assertEqual(status, wol.EXIT_OK)
+
+
 class RunnersTest(unittest.TestCase):
     """The two ways serve starts a program for who, shutdown and reboot, with real processes."""
 
@@ -538,6 +636,9 @@ class CommandTest(unittest.TestCase):
                         mock.patch.object(wol, "ssh_transport", self.transport)]
         for p in self.patches:
             p.start()
+        plain = mock.patch.object(wol, "ssh_hold", None)                       # one request each (HeldTest: held)
+        plain.start()
+        self.addCleanup(plain.stop)
         with open(os.path.join(self.tmp, "node"), "w") as fh:
             fh.write("laptop\n")
         win = dict(NODE_WIN)
@@ -719,6 +820,96 @@ class CommandTest(unittest.TestCase):
         status, _, err = self.run_cli(["cancel", "pc"])
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("older version", err)
+
+    def held_through_serve(self, os_name, scheduled_text="MODE=reboot\n"):
+        """ssh_hold that runs the receiving node's own serve in a thread, with pipes for the held connection."""
+        ran = []
+        key = os.path.join(self.tmp, "key")
+        open(key, "w").close()
+        sched = os.path.join(self.tmp, "scheduled")
+        with open(sched, "w") as fh:
+            fh.write(scheduled_text)
+        patch = mock.patch.object(wol, "SYSTEMD_SCHEDULED", sched)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        class ThreadProc:
+            def __init__(self, thread):
+                self.thread = thread
+
+            def poll(self):
+                return None if self.thread.is_alive() else 0
+
+            def wait(self, timeout=None):
+                self.thread.join(timeout)
+                if self.thread.is_alive():
+                    raise subprocess.TimeoutExpired("serve", timeout)
+                return 0
+
+            def kill(self):
+                pass
+
+        def hold(dest, request):
+            self.sent.append((dest, request, b""))
+
+            def spawn(argv):
+                r_in, w_in = os.pipe()
+                r_out, w_out = os.pipe()
+                r_err, w_err = os.pipe()
+
+                def run():
+                    with os.fdopen(r_in, "rb") as stdin, os.fdopen(w_out, "wb") as stdout:
+                        wol.serve({"SSH_ORIGINAL_COMMAND": request}, stdin, stdout, "x", now=NOW, os_name=os_name,
+                                  query=lambda argv, env: (0, b"", b""),
+                                  sudo=lambda argv, env: ran.append(argv) or (0, b""),
+                                  power=lambda argv, env: ran.append(argv) or 0)
+                    os.close(w_err)
+                t = threading.Thread(target=run, daemon=True)
+                t.start()
+                return ThreadProc(t), os.fdopen(w_in, "wb", buffering=0), r_out, r_err
+            return wol.SshHold(dest, request, key=key, spawn=spawn)
+        patch = mock.patch.object(wol, "ssh_hold", hold)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return ran
+
+    def test_held_the_choice_goes_on_the_connection_that_scheduled_it(self):
+        # A Mac or Linux node takes no new logins once a shutdown is scheduled: Enter and Ctrl-C use the same connection.
+        for choice, last, said in (("now", ["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-r", "now"], "tux: reboot now"),
+                                   ("cancel", ["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-c"],
+                                    "tux: cancelled the scheduled shutdown or restart")):
+            self.sent.clear()
+            ran = self.held_through_serve("linux")
+            self.states = [True, False, False, True]
+            status, out, err = self.run_cli(["reboot", "tux"], ["y"], window=FakeWindow(choice))
+            self.assertEqual((status, err), (wol.EXIT_OK, ""), choice)
+            self.assertEqual(self.requests(), ["wol/1 who", "wol/1 reboot hold"])        # nothing on a new connection
+            self.assertEqual(ran, [["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-r", "+1"], last])
+            self.assertIn(said, out)
+
+    def test_held_on_windows_and_when_the_minute_runs_out(self):
+        ran = self.held_through_serve("windows")
+        with mock.patch.object(wol, "_win_values", lambda: ("C:\\Windows\\System32", "C:\\Windows", "PC1")):
+            self.states = [True, False, False]
+            status, out, err = self.run_cli(["shutdown", "pc"], ["y"], window=FakeWindow("now"))
+            self.assertEqual((status, err), (wol.EXIT_OK, ""))
+            self.assertEqual([argv[1:4] for argv in ran], [["/s", "/t", "60"], ["/a"], ["/s", "/t", "0"]])
+            ran.clear()
+            self.states = [True, False, False]
+            status, out, err = self.run_cli(["shutdown", "pc"], ["y"], window=FakeWindow("elapsed"))
+            self.assertEqual((status, err), (wol.EXIT_OK, ""))
+            self.assertEqual([argv[1:4] for argv in ran], [["/s", "/t", "60"]])          # the end of the connection: as asked
+
+    def test_a_node_with_an_older_wol_gets_the_plain_request(self):
+        def hold(dest, request):
+            self.sent.append((dest, request, b""))
+            return wol.PlainHold(lambda d, r: (3, "ERR bad-request wake and boot need exactly one device name; the "
+                                                  "other requests take none", b"", ""), dest, request)
+        with mock.patch.object(wol, "ssh_hold", hold):
+            self.states = [True, False, False]
+            status, out, err = self.run_cli(["shutdown", "pc"], ["y"], window=FakeWindow("elapsed"))
+        self.assertEqual((status, err), (wol.EXIT_OK, ""))
+        self.assertEqual(self.requests(), ["wol/1 who", "wol/1 shutdown hold", "wol/1 shutdown"])
 
     def test_a_check_that_fails_within_the_minute_is_not_the_node_going_down(self):
         self.answer, self.states = (0, "OK reboot in 1 minute", b"", ""), [True, True]
