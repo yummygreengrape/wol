@@ -10,7 +10,8 @@ is yes, anything but `y`/`yes` cancels). If anyone at all is listed there, the m
 well (anything else cancels): every session the machine lists counts, and sessions wol could not read count too.
 Locking the screen does not end a session, so a locked session still counts: on Windows `quser` lists the screen
 and Remote Desktop sessions, and a session it lists without a session name counts as disconnected; on macOS `who` lists the user logged in at the screen as `console` until
-they log out; on Linux `who` lists the sessions at the screen and in terminals, and the ssh session the request
+they log out; on Linux `who` lists the sessions at the screen (a graphical one as `seat0`; on Fedora 45 a login at
+the screen was listed as `seat0` and `tty2`) and in terminals, and the ssh session the request
 itself comes in on is left out (one line of the account wol logs in as, from the address the request comes
 from). A locked screen and a switched-away user have not been watched on any of them. Every OS goes down one minute after the
 request (Windows `shutdown /t 60`, macOS and Linux `shutdown +1`). Windows closes programs without asking when that minute
@@ -69,8 +70,9 @@ keeps nothing. If `sudo` would need a password (the file was removed, changed, o
 What this means: the account can also run those two commands without a password outside wol, from any shell
 of that account. On Linux, `wol setup boot on` prints sudo lines of its own (in `/etc/sudoers.d/wol-boot`) that let
 the account restart with `systemctl reboot` without a password whatever `wol setup power` says; `wol setup power`
-there reminds of it. The rule has been put in place only with stand-ins for `sudo` and `visudo` in the tests, not yet on a
-real machine (see [Using wol](usage.md#what-has-not-been-run-on-real-machines)). An account whose name sudoers would
+there reminds of it. The rule has been put in place on a real Linux machine (Fedora 45, where `sudo -k -n -l` then listed the
+two commands of that rule), but not yet on a real Mac, where it has been put in place with stand-ins for `sudo` and
+`visudo` in the tests only (see [Using wol](usage.md#what-has-not-been-run-on-real-machines)). An account whose name sudoers would
 read as more than that one account (`ALL`, a name of capital letters, digits and `_` only, which sudoers takes as an
 alias, or a name with a dot) gets no rule, and the switch stays off.
 

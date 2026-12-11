@@ -172,6 +172,13 @@ class OwnSessionTest(unittest.TestCase):
         self.assertEqual(self.who(own), ([], 0))
         self.assertEqual(self.who(own + "bob      tty2         Dec 11 03:00 (tty2)\n"), ([("bob", "console")], 0))
 
+    def test_the_graphical_seat_is_the_screen(self):
+        # Fedora 45, someone logged in at the screen (2026-12-11, names replaced): listed as seat0 and tty2.
+        rows = ("alice    sshd         Dec 11 11:32 (198.51.100.7)\n"
+                "alice    seat0        Dec 11 11:31\n"
+                "alice    tty2         Dec 11 11:31\n")
+        self.assertEqual(self.who(rows), ([("alice", "console"), ("alice", "console")], 0))
+
     def test_only_one_line_and_only_that_one(self):
         own = "alice    sshd         Dec 11 04:12 (198.51.100.7)\n"
         self.assertEqual(self.who(own * 2), ([("alice", "remote")], 0))        # one of them is another session
@@ -459,9 +466,15 @@ class AccountStepTest(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(wol, "_sudoers_file_look", lambda path: "unknown"):
                 wol.power_sudoers_status(out, os_name, lambda: rules)
-            self.assertIn("sudo rule: /etc/sudoers.d/wol-power-alice is cannot be looked at as this account; sudo "
+            self.assertIn("sudo rule: /etc/sudoers.d/wol-power-alice cannot be looked at as this account; sudo "
                           + words if os_name == "macos" else words, out.getvalue())
+            self.assertNotIn(" is cannot ", out.getvalue())
             self.assertEqual("wol setup boot" in out.getvalue(), os_name == "linux")
+        for look, words in (("present", "wol-power-alice is there; sudo"), ("absent", "wol-power-alice is not there; sudo")):
+            out = io.StringIO()
+            with mock.patch.object(wol, "_sudoers_file_look", lambda path: look):
+                wol.power_sudoers_status(out, "macos", lambda: None)
+            self.assertIn(words, out.getvalue())
 
 
 class SetupCommandTest(unittest.TestCase):

@@ -3,9 +3,9 @@
 [![test](https://github.com/yummygreengrape/wol/actions/workflows/test.yml/badge.svg)](https://github.com/yummygreengrape/wol/actions/workflows/test.yml)
 
 A Wake-on-LAN command for machines spread over more than one network. `wol <name>` wakes a powered-off device from
-wherever you are, and the machines that run it share one list of devices, networks and nodes. A Windows or macOS
-node that is also a device can be shut down or restarted from the other nodes once that has been turned on there
-(on macOS this has not been run on a real machine yet).
+wherever you are, and the machines that run it share one list of devices, networks and nodes. A Windows, macOS or
+Linux node that is also a device can be shut down or restarted from the other nodes once that has been turned on
+there (on macOS and Linux this has not been run on a real machine yet).
 
 - On the device's LAN, `wol <name>` broadcasts the magic packet directly.
 - Elsewhere, it asks a node on that LAN to broadcast it, over SSH with a key restricted to wol requests only.

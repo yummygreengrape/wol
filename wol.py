@@ -1361,9 +1361,9 @@ def power_sudoers_status(out, os_name, rules=None):
         out.write("sudo rule: this account's name cannot go into a sudoers file\n")
         return
     path, listed = power_sudoers_path(user), (rules or sudo_rules)()
-    look = {"present": "there", "absent": "not there", "unknown": "cannot be looked at as this account"}
+    look = {"present": "is there", "absent": "is not there", "unknown": "cannot be looked at as this account"}
     applies = power_rule_applies(os_name, listed)
-    out.write("sudo rule: %s is %s; sudo %s\n" % (
+    out.write("sudo rule: %s %s; sudo %s\n" % (
         path, look[_sudoers_file_look(path)],
         "lets this account run the two commands without a password" if applies else
         "does not let this account run them without a password" if applies is False else
@@ -1396,7 +1396,7 @@ def parse_who(text):
             unparsed += 1
             continue
         line, last = parts[1], parts[-1]
-        if line == "console" or re.fullmatch(r"tty[0-9]+", line):
+        if line == "console" or re.fullmatch(r"(tty|seat)[0-9]+", line):    # seatN: a graphical session (systemd-logind)
             kind = "console"
         elif re.fullmatch(r"\(.+\)", last) and not last.startswith("(:"):
             kind = "remote"
@@ -4231,7 +4231,7 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
