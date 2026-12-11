@@ -27,6 +27,27 @@ connected over ssh is not among "who is logged in": `quser` lists the sessions a
 Desktop. It never does this to the node it runs on (the usual sync of the list at the start of every command
 still runs).
 
+## Within the minute: at once, or cancel
+
+Run at a terminal, wol counts that minute down after the machine has answered: press Enter to have it done at once,
+or Ctrl-C to cancel it. It does this even for a machine it cannot watch going down. Without a terminal (a script, a
+one-line ssh command) nothing is shown and only a machine that can be watched is waited for, as before; a Ctrl-C
+(SIGINT) within that wait still cancels. Once the minute is over, Ctrl-C only stops the waiting.
+
+`wol cancel <name>`, from any node, cancels what is scheduled on that node later on, without asking anything (a
+device named `cancel` is woken with `wol wake cancel`). It ends with 0 when it cancelled or nothing was scheduled, 3
+when the node refused or could not be reached.
+
+What the node runs: Enter asks it for the same thing at once, which it does only while a shutdown or restart is
+scheduled there (Windows `shutdown /a`, then `shutdown /s` or `/r` with `/t 0`; macOS and Linux `shutdown -h now` or
+`-r now`, when `pgrep -x shutdown` finds the waiting `shutdown` on a Mac or `/run/systemd/shutdown/scheduled` is
+there on Linux, which on Linux also has to name the same kind). Otherwise it does nothing and says so: Enter cannot
+turn a node off without its minute. A cancel runs Windows `shutdown /a`, macOS `pkill -x shutdown` (`man shutdown`:
+a scheduled shutdown is cancelled by ending its process), Linux `shutdown -c`. None of these can tell who scheduled
+the shutdown, so a cancel stops whatever shutdown or restart is scheduled there, also one that someone scheduled by
+hand. A node may go down before it answers "at once"; wol does not count a missing answer as a failure and goes on
+watching.
+
 No password is asked for or sent for any OS: a request has no body. Since wol 0.5.0 a Mac or a Linux node does it
 through a sudo rule that `wol setup power on` puts in place there (see "The sudo rule on macOS and Linux" below). A
 Mac or Linux node with an older wol answers that its wol is older, and nothing happens there until this version is
@@ -49,38 +70,62 @@ off or restart it, one minute after the request.
 
 On macOS and Linux, `wol setup power on` first puts one file in place, `/etc/sudoers.d/wol-power-<account>`, and
 turns the switch on only after `sudo` shows that the rule applies. The file holds one rule for the account that runs
-the command, and lets it run exactly two commands as root without a password:
+the command, and lets it run exactly five commands as root without a password:
 
 ```text
-<account> ALL=(root) NOPASSWD: /sbin/shutdown -h +1, /sbin/shutdown -r +1
+<account> ALL=(root) NOPASSWD: /sbin/shutdown -h +1, /sbin/shutdown -r +1, /sbin/shutdown -h now, /sbin/shutdown -r now, /usr/bin/pkill -x shutdown
 ```
 
-(`/usr/sbin/shutdown` on Linux.) wol shows that line first, then runs `sudo`, which asks for the account's own
+(On Linux `/usr/sbin/shutdown`, and `/usr/sbin/shutdown -c` in place of the `pkill`.) wol shows that line first, then runs `sudo`, which asks for the account's own
 password on the terminal (wol does not see it; the account has to be allowed to use `sudo`). Under `sudo` wol writes
 the file under a name `sudo` does not read, checks it with `visudo -c -f`, gives it its name, checks the whole
 configuration with `visudo -c`, and takes it away again if either check fails. A file of that name that is not
-exactly what wol writes is left alone, by `on` and by `off`. `wol setup power off` turns the switch off first and
+exactly what wol writes is left alone, by `on` and by `off`, with one exception: the file of wol 0.5, which held
+only the first two commands, is replaced by `on` (`sudo` asks for the password again; if the new file is not
+accepted, the old one is put back) and removed by `off`. Until that is done on a node, shutdown and restart work
+there as before, but "at once" and cancel are refused (`no-sudo-rule`), and `wol setup power` says so. `wol setup power off` turns the switch off first and
 then takes the file away (through `sudo` again); if it cannot, it says so and how to remove it by hand.
-`wol setup power` shows whether the file is there and whether `sudo` lets the account run the two commands now.
+`wol setup power` shows whether the file is there and whether `sudo` lets the account run the commands now.
 
-When a request comes in, the node runs `sudo -n` with exactly one of the two commands; it reads no password and
+When a request comes in, the node runs `sudo -n` with exactly one of the commands; it reads no password and
 keeps nothing. If `sudo` would need a password (the file was removed, changed, or `/etc/sudoers` does not read
 `/etc/sudoers.d`), the answer says so and that nothing happened.
 
-What this means: the account can also run those two commands without a password outside wol, from any shell
-of that account. On Linux, `wol setup boot on` prints sudo lines of its own (in `/etc/sudoers.d/wol-boot`) that let
-the account restart with `systemctl reboot` without a password whatever `wol setup power` says; `wol setup power`
-there reminds of it. The rule has been put in place on a real Linux machine (Fedora 45, where `sudo -k -n -l` then listed the
-two commands of that rule), but not yet on a real Mac, where it has been put in place with stand-ins for `sudo` and
+What this means: the account can also run those commands without a password outside wol, from any shell
+of that account, including shutting the machine down at once (wol itself does that only while one is scheduled). On
+Linux, `wol setup boot on` prints sudo lines of its own (in `/etc/sudoers.d/wol-boot`) that let the account restart
+with `systemctl reboot` and `shutdown -r +1`, and cancel with `shutdown -c`, without a password whatever
+`wol setup power` says; `wol setup power` there reminds of it. The rule of wol 0.5 has been put in place on a real
+Linux machine (Fedora 45, where `sudo -k -n -l` then listed the two commands of that rule); the five-command rule
+has not been put in place on a real machine yet, and none on a real Mac, where it has been put in place with stand-ins for `sudo` and
 `visudo` in the tests only (see [Using wol](usage.md#what-has-not-been-run-on-real-machines)). An account whose name sudoers would
 read as more than that one account (`ALL`, a name of capital letters, digits and `_` only, which sudoers takes as an
 alias, or a name with a dot) gets no rule, and the switch stays off.
 
 ## The programs a node runs
 
-The programs a node runs to answer who is logged in and to shut down or restart (`who`, on macOS and Linux also
-`/usr/bin/sudo` with `shutdown`, on Windows `quser.exe` and `shutdown.exe`) are started by their absolute path with an
+The programs a node runs to answer who is logged in and to shut down, restart or cancel (`who`, on macOS and Linux
+also `/usr/bin/sudo` with `shutdown`, on macOS `/usr/bin/pgrep` and `/usr/bin/pkill`, on Windows `quser.exe` and
+`shutdown.exe`) are started by their absolute path with an
 environment the node makes itself, never through a shell. (Waking still looks up the gateway with `arp` or `ip` found through `PATH`, as before;
 with sshd's defaults a session cannot set `PATH`.) A Windows edition
 without `quser.exe`, or one that does not answer in English, cannot say that nobody is logged in; wol treats that
 as "cannot tell".
+
+## 한국어 요약
+
+`wol shutdown`·`wol reboot` 은 그 노드에서 `wol setup power on` 으로 켠 경우에만 받아요. 보내는 쪽은 먼저 로그인한 사람을
+보여 주고 확인을 받은 뒤 요청하고, 노드는 1분 뒤에 꺼지거나 재시작해요.
+
+- **확인은 `[Y/n]` 다음, 누가 로그인해 있으면 기기 이름 입력입니다.** 잠긴 화면도 로그인으로 세고, 읽지 못한 세션도 세요.
+  Windows 는 1분이 지나면 프로그램을 묻지 않고 닫아서 저장하지 않은 작업이 사라져요.
+- **1분 안에는 Enter 로 바로 실행하고 Ctrl-C 로 취소합니다.** 터미널에서 실행했을 때만 남은 초를 보여 줘요. 나중에는
+  어느 노드에서든 `wol cancel <이름>` 으로 취소해요. 노드는 예약이 걸려 있을 때만 "바로" 를 받아서, Enter 로 1분 없이
+  끄는 길은 없어요.
+- **취소는 누가 건 예약인지 가리지 못합니다.** Windows `shutdown /a`, macOS `pkill -x shutdown`, Linux `shutdown -c` 라서
+  사람이 직접 건 종료 예약도 함께 취소돼요.
+- **Mac·Linux 는 `/etc/sudoers.d/wol-power-<계정>` 의 규칙으로 암호 없이 실행합니다.** 1분 뒤 종료·재시작, 바로 종료·재시작,
+  취소 다섯 명령만 허용해요. 그 계정의 셸에서도 이 명령을 암호 없이 쓸 수 있어요. 0.5 의 두 명령 규칙은 그 노드에서
+  `wol setup power on` 을 다시 실행하면 바뀌고, 그 전에는 취소와 "바로" 가 거절돼요.
+- **실제 기기에서 확인하지 않은 부분이 있습니다.** 다섯 명령 규칙, 취소와 "바로" 는 대역 시험으로만 확인했고, 실제 Mac 의
+  규칙과 실제 Mac·Linux 의 종료·재시작도 아직이에요.

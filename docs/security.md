@@ -5,7 +5,7 @@ Back to the [README](../README.md).
 ## Why nodes talk over SSH
 
 Every request from one node to another (wake, read or send the list, who is logged in, shut down, restart, restart
-into another OS) is one `ssh` connection with that node's wol key. wol has no network service of its own:
+into another OS, have that at once, cancel it) is one `ssh` connection with that node's wol key. wol has no network service of its own:
 
 - sshd starts `wol serve` for that one request, and it exits when the request is answered. Nothing of wol listens
   on the network or keeps running between requests.
@@ -28,11 +28,14 @@ What SSH does not settle, and what you should know before adding nodes:
 - **The wol key has no passphrase**, because nodes sync without a person present. Whoever can read a node's
   `~/.config/wol/id_ed25519` can make every request listed in
   [What a node's wol key can do](nodes.md#what-a-nodes-wol-key-can-do), and nothing else.
-- **A node that has `wol setup power on` shuts down for anyone holding a wol key**: no password is asked, on any OS.
-  On macOS and Linux it also lets that account run the two shutdown commands without a password from any shell
-  (see [Shutdown and restart](power.md)).
+- **A node that has `wol setup power on` shuts down for anyone holding a wol key**: no password is asked, on any OS,
+  one minute after the request; within that minute the same key can have it done at once or cancel it (a cancel
+  also stops a shutdown that someone scheduled by hand). On macOS and Linux it also lets that account run the
+  shutdown, "at once" and cancel commands without a password from any shell (see [Shutdown and restart](power.md)).
 - **A node that has `wol setup boot on` restarts into the other OS of the same PC for anyone holding a wol key**,
-  without asking anyone at the machine (see [Wake into a specific OS](usage.md#wake-into-a-specific-os)).
+  a minute after the request. The `wol` command asks the person who sends it first, but nobody at the machine is
+  asked, and a request sent with the key directly is not asked about at all (see
+  [Wake into a specific OS](usage.md#wake-into-a-specific-os)).
 - **To reach a node on another network, its sshd has to be reachable from where you are.**
 
 ## Recommendations
@@ -54,7 +57,8 @@ What SSH does not settle, and what you should know before adding nodes:
   all of them together. A machine that other people use, or that is rarely updated, should be a device, not a node.
 - **Leave `wol setup power` and `wol setup boot` off where you do not need them.** Both start off. On Windows,
   turning power on lets any wol key shut the machine down, on every OS. On Windows and Linux, turning boot on lets any wol key
-  restart the PC into its other OS without asking, so unsaved work there can be lost. Apart from the line wol
+  restart the PC into its other OS a minute later without anyone at the machine being asked, so unsaved work there
+  can be lost. Apart from the line wol
   puts in place for `wol setup power on` and the lines it prints for `wol setup boot on`, do not give the account that the wol
   key logs in as `NOPASSWD` in `sudo`.
 - **Read every `authorized_keys` line before you answer `y`.** You can answer no and add the line yourself:
@@ -62,3 +66,17 @@ What SSH does not settle, and what you should know before adding nodes:
 - **Keep the key file to its account.** Keep the node's home folder, and any backup of it, readable only by that
   account. When a node is retired, lost or sold, run `wol remove node <name>` on another node and let it remove the
   node's key line from the other nodes.
+
+## 한국어 요약
+
+노드끼리 어떻게 통신하고, 무엇을 믿어야 하며, 어떻게 설정하는 게 안전한지 적은 문서예요.
+
+- **노드 사이 요청은 전부 wol 전용 키로 한 번씩 여는 SSH 연결입니다.** wol 은 따로 네트워크 서비스를 띄우지 않고, 전용
+  키는 `wol serve` 만 실행하도록 묶여 있어요.
+- **전용 키에는 passphrase 가 없습니다.** 그 파일을 읽을 수 있는 사람은 [노드 키로 할 수 있는 일](nodes.md#what-a-nodes-wol-key-can-do)을
+  모두 할 수 있어요.
+- **`wol setup power on` 을 켠 노드는 키를 가진 누구에게나 1분 뒤 꺼집니다.** 그 1분 안에 같은 키로 바로 실행하거나
+  취소할 수 있고, 취소는 사람이 직접 건 종료 예약도 멈춰요. Mac·Linux 에서는 그 계정의 셸에서도 이 명령들을 암호 없이 쓸 수 있어요.
+- **`wol setup boot on` 을 켠 노드는 키를 가진 누구에게나 1분 뒤 다른 OS 로 재시작합니다.** `wol` 명령은 보내는 사람에게
+  먼저 묻지만, 그 기기 앞의 사람에게는 묻지 않고, 키로 요청을 직접 보내면 확인도 없어요.
+- **SSH 를 인터넷에 열지 마세요.** 다른 네트워크의 노드는 VPN 으로 닿게 하고, 직접 관리하는 기기만 노드로 두세요.

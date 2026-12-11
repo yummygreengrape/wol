@@ -448,7 +448,7 @@ class SetupBootTest(_Switches):
         status, out, _ = self.setup("on")
         self.assertEqual(status, wol.EXIT_OK)
         self.assertIn("requests to restart into another OS: on", out)
-        self.assertIn("without asking", out)
+        self.assertIn("one minute after asking (wol asks the person who sends it first)", out)
         self.assertIn("administrator", out)                               # (windows)
         self.assertTrue(wol.boot_enabled()[0])
         self.assertFalse(wol.power_enabled()[0])
@@ -492,11 +492,13 @@ EFI_LIST = ("BootCurrent: 0002\n"
 
 
 class FakeLinux:
-    """Stands in for run_query (efibootmgr, sudo -n ...) and run_power (sudo -n systemctl reboot)."""
+    """Stands in for run_query (efibootmgr, sudo -k -n -l, sudo -n ...) and run_power (sudo -n shutdown -r +1)."""
 
     def __init__(self, listing=EFI_LIST, list_status=0, set_status=0, clear_status=0, reboot_status=0,
-                 set_err=b"sudo: a password is required\n"):
+                 set_err=b"sudo: a password is required\n", rules=None, rules_status=0):
         self.listing, self.list_status, self.set_err = listing, list_status, set_err
+        self.rules = SUDO_RULES if rules is None else rules
+        self.rules_status = rules_status
         self.set_status, self.clear_status, self.reboot_status = set_status, clear_status, reboot_status
         self.ran = []
 
@@ -505,6 +507,8 @@ class FakeLinux:
         assert env == wol.POSIX_PROGRAM_ENV, env
         if argv == ["/usr/bin/efibootmgr"]:
             return self.list_status, self.listing.encode(), b""
+        if argv == SUDO_L:
+            return self.rules_status, self.rules.encode(), b""
         assert argv[:2] == ["/usr/bin/sudo", "-n"], argv
         if argv[2:5] == ["/usr/bin/efibootmgr", "-q", "-n"]:
             if isinstance(self.set_status, Exception):
@@ -518,7 +522,7 @@ class FakeLinux:
 
     def power(self, argv, env):
         self.ran.append(list(argv))
-        assert argv == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reboot"], argv
+        assert argv == SCHEDULE, argv
         if isinstance(self.reboot_status, wol.RequestError):
             raise self.reboot_status
         return self.reboot_status
@@ -531,6 +535,13 @@ class FakeLinux:
 SET_0000 = ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-n", "0000"]
 CLEAR = ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-N"]
 REBOOT = ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reboot"]
+SCHEDULE = ["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-r", "+1"]
+SUDO_L = ["/usr/bin/sudo", "-k", "-n", "-l"]
+# What sudo -k -n -l lists with the lines of wol setup boot (Fedora's form, 2026-12-11; one entry per line).
+SUDO_RULES = ("User someone may run the following commands on host:\n"
+              "    (root) NOPASSWD: /usr/bin/efibootmgr -q -n 0000\n    (root) NOPASSWD: /usr/bin/efibootmgr -q -N\n"
+              "    (root) NOPASSWD: /usr/bin/systemctl reboot\n    (root) NOPASSWD: /usr/sbin/shutdown -r +1\n"
+              "    (root) NOPASSWD: /usr/sbin/shutdown -c\n")
 
 
 class LinuxBootTest(unittest.TestCase):
@@ -538,8 +549,8 @@ class LinuxBootTest(unittest.TestCase):
 
     def test_sets_the_one_entry_and_restarts(self):
         fake = FakeLinux()
-        self.assertEqual(fake.boot(), "next start: Windows Boot Manager (Boot0000); restarting")
-        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT])
+        self.assertEqual(fake.boot(), "next start: Windows Boot Manager (Boot0000); restarting in 1 minute")
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000, SCHEDULE])
 
     def test_without_the_sudoers_line_nothing_changes_and_the_lines_are_shown(self):
         fake = FakeLinux(set_status=1)
@@ -549,11 +560,38 @@ class LinuxBootTest(unittest.TestCase):
         text = str(cm.exception)
         for line in ("someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -n 0000",
                      "someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -N",
-                     "someone ALL=(root) NOPASSWD: /usr/bin/systemctl reboot"):
+                     "someone ALL=(root) NOPASSWD: /usr/bin/systemctl reboot",
+                     "someone ALL=(root) NOPASSWD: /usr/sbin/shutdown -r +1",
+                     "someone ALL=(root) NOPASSWD: /usr/sbin/shutdown -c"):
             self.assertIn(line, text)
         self.assertNotIn("*", text.split("visudo", 1)[1])                  # no wildcard in the lines
         self.assertIn("Nothing was changed", text)
-        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000])     # no restart
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000])     # no restart
+
+    def test_without_the_lines_for_the_minute_nothing_is_set(self):
+        # The rule of wol 0.5 setup power lets the restart in a minute through, not its cancel; old boot lines neither.
+        old_power = "    (root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -r +1\n"
+        for rules, status, missing in ((SUDO_RULES.split("    (root) NOPASSWD: /usr/sbin/shutdown -r")[0], 0,
+                                        "/usr/sbin/shutdown -r +1 and /usr/sbin/shutdown -c"),
+                                       (SUDO_RULES.split("    (root) NOPASSWD: /usr/sbin/shutdown -r")[0] + old_power, 0,
+                                        "list /usr/sbin/shutdown -c for"),
+                                       ("sudo: a password is required\n", 1, "-r +1 and")):
+            fake = FakeLinux(rules=rules, rules_status=status)
+            with self.assertRaises(wol.RequestError) as cm:
+                fake.boot()
+            self.assertEqual(cm.exception.code, "boot-not-allowed")
+            self.assertIn(missing, str(cm.exception))
+            self.assertIn("Nothing was changed", str(cm.exception))
+            self.assertIn("someone ALL=(root) NOPASSWD: /usr/sbin/shutdown -c", str(cm.exception))
+            self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L])   # nothing set, nothing scheduled
+
+    def test_a_long_entry_wrapped_by_sudo_is_read_whole(self):
+        wrapped = ("User someone may run the following commands on host:\n    (root) NOPASSWD: /usr/bin/efibootmgr -q -N,\n"
+                   "        /usr/sbin/shutdown -r +1, /usr/sbin/shutdown\n        -c\n")
+        self.assertEqual(wol.sudo_nopasswd(wrapped), {"/usr/bin/efibootmgr -q -N", "/usr/sbin/shutdown -r +1",
+                                                      "/usr/sbin/shutdown -c"})
+        self.assertEqual(wol.sudo_nopasswd("    (ALL) ALL\n    (root) PASSWD: /usr/sbin/shutdown -c\n"), set())
+        self.assertNotIn("/usr/sbin/shutdown -c", wol.sudo_nopasswd("    (root) NOPASSWD: /usr/sbin/shutdown -cX\n"))
 
     def test_efibootmgr_itself_fails(self):
         fake = FakeLinux(set_status=5, set_err=b"Could not set BootNext: Input/output error\n")
@@ -562,7 +600,7 @@ class LinuxBootTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, "boot-failed")
         self.assertIn("exited 5: Could not set BootNext", str(cm.exception))
         self.assertNotIn("visudo", str(cm.exception))
-        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000])     # no restart
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000])     # no restart
 
     def test_setting_it_does_not_end(self):
         for clear, said in ((0, "was cleared"), (1, "may be set to Windows Boot Manager")):
@@ -572,7 +610,7 @@ class LinuxBootTest(unittest.TestCase):
                 fake.boot()
             self.assertEqual(cm.exception.code, "boot-failed")
             self.assertIn(said, str(cm.exception))
-            self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, CLEAR])   # no restart
+            self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000, CLEAR])   # no restart
 
     def test_a_failed_restart_clears_the_next_start(self):
         fake = FakeLinux(reboot_status=1)
@@ -580,14 +618,14 @@ class LinuxBootTest(unittest.TestCase):
             fake.boot()
         self.assertEqual(cm.exception.code, "power-failed")
         self.assertIn("set back", str(cm.exception))
-        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT, CLEAR])
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000, SCHEDULE, CLEAR])
 
     def test_a_restart_program_that_cannot_start_clears_the_next_start(self):
         error = wol.RequestError("power-failed", "cannot run sudo (OSError)", wol.EXIT_FAIL)
         fake = FakeLinux(reboot_status=error)
         with self.assertRaisesRegex(wol.RequestError, "the next start was set back"):
             fake.boot()
-        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT, CLEAR])
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000, SCHEDULE, CLEAR])
 
     def test_an_existing_next_start_is_left_in_place(self):
         fake = FakeLinux(listing="BootNext: 0002\nBoot0000* Windows Boot Manager\tHD()\n")
@@ -636,8 +674,77 @@ class LinuxBootTest(unittest.TestCase):
                 status, out = sw.serve("wol/1 boot win", switch=False)
             finally:
                 sw.doCleanups()
-        self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Windows Boot Manager (Boot0000); restarting\n"))
-        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SET_0000, REBOOT])
+        self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Windows Boot Manager (Boot0000); restarting in 1 "
+                                                      "minute\n"))
+        self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"], SUDO_L, SET_0000, SCHEDULE])
+
+
+class LinuxCancelAndNowTest(unittest.TestCase):
+    """0.6: a cancel clears the next start only when wol's; boot-now only while it is set and a restart scheduled."""
+
+    def scheduled(self, text):
+        path = os.path.join(tempfile.mkdtemp(), "scheduled")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path))
+        if text is not None:
+            with open(path, "w") as fh:
+                fh.write(text)
+        return path
+
+    def test_the_next_start_is_cleared_only_when_it_is_another_os_of_this_machine(self):
+        for next_start, cleared in (("0000", True), ("0001", False), (None, False)):
+            listing = ("BootNext: %s\n" % next_start if next_start else "") + EFI_LIST
+            fake = FakeLinux(listing=listing)
+            said = wol._linux_clear_if_ours({"Windows Boot Manager": "win"}, fake.query)
+            self.assertEqual(CLEAR in fake.ran, cleared, next_start)
+            self.assertEqual(said, "; the next start (Windows Boot Manager) was cleared" if cleared else "")
+        fake = FakeLinux(listing="BootNext: 0000\n" + EFI_LIST, clear_status=1)
+        self.assertIn("still set to Windows Boot Manager", wol._linux_clear_if_ours({"Windows Boot Manager": "w"},
+                                                                                       fake.query))
+
+    def test_boot_now(self):
+        for next_start, text, code in (("0000", "MODE=reboot\n", None), ("0000", "USEC=1\n", None),
+                                       ("0002", "MODE=reboot\n", "boot-not-pending"),   # set to another entry
+                                       (None, "MODE=reboot\n", "boot-not-pending"),     # cleared meanwhile
+                                       ("0000", None, "nothing-pending"),                # the restart was cancelled
+                                       ("0000", "MODE=poweroff\n", "nothing-pending")):
+            fake = FakeLinux(listing=("BootNext: %s\n" % next_start if next_start else "") + EFI_LIST)
+            restarted = []
+            power = lambda argv, env: restarted.append(argv) or 0
+            with self.subTest(next_start=next_start, text=text):
+                if code is None:
+                    self.assertEqual(wol._linux_boot_now_locked("Windows Boot Manager", fake.query, power,
+                                                                self.scheduled(text)),
+                                     "restarting into Windows Boot Manager now")
+                    self.assertEqual(restarted, [REBOOT])
+                else:
+                    with self.assertRaises(wol.RequestError) as cm:
+                        wol._linux_boot_now_locked("Windows Boot Manager", fake.query, power, self.scheduled(text))
+                    self.assertEqual(cm.exception.code, code)
+                    self.assertEqual(restarted, [])
+
+
+class CancelThroughServeTest(_Switches):
+    """wol/1 cancel on a Linux node: the switch for either is enough, the next start is looked at with boot on."""
+
+    def cancel(self):
+        out = io.BytesIO()
+        ran = []
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": "wol/1 cancel"}, NoRead(), out, self.inv_path, now=NOW,
+                           os_name="linux", sudo=lambda argv, env: ran.append(argv) or (0, b""),
+                           clear_next=lambda os_name, load_inv, me: "; the next start (%s) was cleared"
+                           % sorted(wol.other_boot_names(load_inv, me))[0])
+        return status, out.getvalue().decode(), ran
+
+    def test_cancel(self):
+        status, out, ran = self.cancel()                                     # both off: nothing is run
+        self.assertTrue(out.startswith("ERR power-off"), out)
+        self.assertEqual(ran, [])
+        self.turn("boot", True)
+        with mock.patch.object(wol, "SYSTEMD_SCHEDULED", os.path.join(self.tmp, "none")):
+            status, out, ran = self.cancel()
+        self.assertEqual((status, out), (wol.EXIT_OK, "OK nothing was scheduled; the next start (%s) was cleared\n"
+                                         % DEV_WIN["boot"]))
+        self.assertEqual(ran, [["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-c"]])
 
 
 @unittest.skipUnless(os.name == "posix", "the Linux lock uses flock")
@@ -675,6 +782,10 @@ description             Fedora
 """ % (BCD_ID, BCD_ID)
 
 
+BCD_PENDING = BCD_LIST.replace("\n\nWindows Boot Manager",                          # a next start is set
+                                "\nbootsequence            %s\n\nWindows Boot Manager" % BCD_ID, 1)
+
+
 def localized_bcd(fields):
     return "\r\n".join(fields.get(line[:24].rstrip(), line[:24].rstrip()).ljust(24) + line[24:]
                        if len(line) > 24 and line[23] == " " and line[0] != " " else line
@@ -694,7 +805,7 @@ class WindowsBootTest(_Switches):
         self.enum = [self.bcdedit, "/enum", "firmware"]
         self.select = [self.bcdedit, "/set", "{fwbootmgr}", "bootsequence", BCD_ID]
         self.clear = [self.bcdedit, "/deletevalue", "{fwbootmgr}", "bootsequence"]
-        self.restart = [self.win_values[0] + r"\shutdown.exe", "/r", "/t", "5", "/c",
+        self.restart = [self.win_values[0] + r"\shutdown.exe", "/r", "/t", "60", "/c",
                         "wol: reboot asked for by a wol node"]
         self.ran = []
         self.env = {"SystemRoot": self.win_values[1], "windir": self.win_values[1],
@@ -729,13 +840,56 @@ class WindowsBootTest(_Switches):
                 mock.patch.object(wol, "run_query", query), mock.patch.object(wol, "run_power", power):
             return self.serve("wol/1 boot " + target, os_name="windows", switch=False)
 
+    def firmware(self, listing):
+        def query(argv, env):
+            self.assertEqual(env, self.env)
+            self.ran.append(argv)
+            if argv == self.enum:
+                return 0, listing.encode("latin-1"), b""
+            if argv == self.clear:
+                return 0, b"", b""
+            raise AssertionError(argv)
+        return query
+
+    def test_a_cancel_clears_the_next_start_only_when_it_is_another_os_of_this_machine(self):
+        for listing, names, cleared in ((BCD_PENDING, {"Fedora": "linux"}, True), (BCD_LIST, {"Fedora": "linux"}, False),
+                                        (BCD_PENDING, {"Other": "x"}, False)):
+            self.ran.clear()
+            with mock.patch.object(wol, "_win_values", lambda: self.win_values), \
+                    mock.patch.object(wol, "run_query", self.firmware(listing)):
+                said = wol._windows_clear_if_ours(names, "latin-1")
+            self.assertEqual(self.clear in self.ran, cleared)
+            self.assertEqual(said, "; the next start (Fedora) was cleared" if cleared else "")
+
+    def test_boot_now_only_while_it_is_set_and_scheduled(self):
+        program = self.win_values[0] + r"\shutdown.exe"
+        for listing, answers, code in ((BCD_PENDING, [0, 0], None), (BCD_LIST, [], "boot-not-pending"),
+                                       (BCD_PENDING, [1116], "nothing-pending")):
+            self.ran.clear()
+            powered = []
+
+            def power(argv, env, answers=answers):
+                powered.append(argv[:4])
+                return answers.pop(0)
+            with mock.patch.object(wol, "_win_values", lambda: self.win_values), \
+                    mock.patch.object(wol, "run_query", self.firmware(listing)):
+                if code is None:
+                    self.assertEqual(wol._windows_boot_now_locked("Fedora", power, None, "latin-1"),
+                                     "restarting into Fedora now")
+                    self.assertEqual(powered, [[program, "/a"], [program, "/r", "/t", "0"]])
+                else:
+                    with self.assertRaises(wol.RequestError) as cm:
+                        wol._windows_boot_now_locked("Fedora", power, None, "latin-1")
+                    self.assertEqual(cm.exception.code, code)
+                    self.assertEqual(powered, [] if code == "boot-not-pending" else [[program, "/a"]])
+
     def test_selects_one_entry_then_restarts(self):
         translated = {"identifier": "identifiant", "description": "nom affich\xe9", "device": "p\xe9riph\xe9rique"}
         localized = localized_bcd(translated).replace("Firmware Application", "Application du micrologiciel")
         for listing in (BCD_LIST, localized):
             with self.subTest(listing=listing):
                 status, out = self.boot(listing)
-                self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Fedora (%s); restarting\n" % BCD_ID))
+                self.assertEqual((status, out), (wol.EXIT_OK, "OK next start: Fedora (%s); restarting in 1 minute\n" % BCD_ID))
                 self.assertEqual(self.ran, [self.enum, self.select, self.restart])
 
     def test_multibyte_field_labels_preserve_the_name_and_leading_space(self):
@@ -898,7 +1052,7 @@ class EfiListTest(unittest.TestCase):
     def test_the_number_is_used_as_printed(self):
         fake = FakeLinux(listing="Boot00a2* Fedora\tHD()\n")
         fake.boot("Fedora")
-        self.assertEqual(fake.ran[1], ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-n", "00a2"])
+        self.assertEqual(fake.ran[2], ["/usr/bin/sudo", "-n", "/usr/bin/efibootmgr", "-q", "-n", "00a2"])
 
 
 class LinuxSetupTest(_Switches):
@@ -921,7 +1075,9 @@ class LinuxSetupTest(_Switches):
         lines = [l.strip() for l in out.splitlines() if "NOPASSWD" in l]
         self.assertEqual(lines, ["someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -n 0000",
                                  "someone ALL=(root) NOPASSWD: /usr/bin/efibootmgr -q -N",
-                                 "someone ALL=(root) NOPASSWD: /usr/bin/systemctl reboot"])
+                                 "someone ALL=(root) NOPASSWD: /usr/bin/systemctl reboot",
+                                 "someone ALL=(root) NOPASSWD: /usr/sbin/shutdown -r +1",
+                                 "someone ALL=(root) NOPASSWD: /usr/sbin/shutdown -c"])
         self.assertEqual(fake.ran, [["/usr/bin/efibootmgr"]])               # only the list was read
         self.assertTrue(wol.boot_enabled()[0])
 
@@ -941,11 +1097,13 @@ class FakeMachine:
 
     CHECKS = {"tcp:192.0.2.10:22": "win", "tcp:192.0.2.11:22": "linux"}
 
-    def __init__(self, running=None, first="linux", boot_after=2, restart_checks=2, answer=None, wake_status=None):
+    def __init__(self, running=None, first="linux", boot_after=2, restart_checks=2, answer=None, wake_status=None,
+                 who=(0, "OK who users 0 unparsed 0 power off", b"", "")):
         self.running, self.first = running, first
         self.boot_after, self.restart_checks = boot_after, restart_checks
-        self.answer, self.wake_status = answer, wake_status
+        self.answer, self.wake_status, self.who = answer, wake_status, who
         self.events, self.countdown, self.next_os = [], None, None
+        self.replies = {}                         # what cancel and boot-now are answered
 
     def tick(self):
         if self.countdown is not None:
@@ -967,11 +1125,19 @@ class FakeMachine:
 
     def transport(self, dest, request, body=b""):
         self.events.append("%s %s" % (dest, request))
+        op = request.split()[1]
+        if op == "who":                           # (who answers power off: a restart into another OS does not care)
+            return self.who
+        if op in self.replies:
+            return self.replies[op]
+        if op == "cancel":
+            self.countdown = None
+            return wol.EXIT_OK, "OK cancelled the scheduled shutdown or restart; the next start (x) was cleared", b"", ""
         if self.answer is not None:
             return self.answer
         target = request.split()[-1]
         self.countdown, self.next_os = self.restart_checks, target
-        return wol.EXIT_OK, "OK next start: x; restarting", b"", ""
+        return wol.EXIT_OK, "OK next start: x; restarting in 1 minute", b"", ""
 
 
 NODE_WIN = {"ssh": "user@192.0.2.10", "net": "home", "accept": True, "os": "windows"}
@@ -994,18 +1160,42 @@ class _Wake(unittest.TestCase):
     def save(self, *more):
         wol.save_inventory_file(wol.inventory_path(), wol.validate_inventory(inventory(*(self.entries + list(more))), NOW))
 
-    def run_cli(self, machine, *argv, wait_seconds=30):
+    def run_cli(self, machine, *argv, wait_seconds=30, answers=("y",), window=None):
         out, err = io.StringIO(), io.StringIO()
         t = {"now": 0.0}
+        answers, self.prompts, self.sleeps = list(answers), [], []
+
+        def ask(prompt):
+            self.prompts.append(prompt)
+            if not answers:
+                raise EOFError
+            return answers.pop(0)
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            t["now"] += seconds
         status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=lambda: machine.events.append("sync") or [],
                           wake_fn=machine.wake_fn, check_fn=machine.check_fn, transport_fn=machine.transport,
-                          sleep_fn=lambda s: t.__setitem__("now", t["now"] + s), clock=lambda: t["now"],
-                          wait_seconds=wait_seconds)
+                          sleep_fn=sleep, clock=lambda: t["now"], wait_seconds=wait_seconds, ask_fn=ask,
+                          window_fn=window)
         return status, out.getvalue(), err.getvalue()
+
+
+class FakeWindow:
+    """The minute after the answer: what the person did within it."""
+
+    def __init__(self, choice, interactive=True):
+        self.choice, self.interactive, self.calls = choice, interactive, []
+
+    def __call__(self, seconds, what):
+        self.calls.append((seconds, what))
+        return self.choice
 
 
 BOOT_WIN = "user@192.0.2.11 wol/1 boot win"
 BOOT_LINUX = "user@192.0.2.10 wol/1 boot linux"
+WHO_LINUX = "user@192.0.2.11 wol/1 who"
+WHO_WIN = "user@192.0.2.10 wol/1 who"
 
 
 class WakeIntoTest(_Wake):
@@ -1019,11 +1209,14 @@ class WakeIntoTest(_Wake):
         self.assertEqual(m.events, ["sync"])
 
     def test_the_other_os_is_up_so_it_is_restarted(self):
-        for want, other, request in (("win", "linux", BOOT_WIN), ("linux", "win", BOOT_LINUX)):
+        for want, other, who, request in (("win", "linux", WHO_LINUX, BOOT_WIN), ("linux", "win", WHO_WIN, BOOT_LINUX)):
             m = FakeMachine(running=other)
             status, out, err = self.run_cli(m, want)
             self.assertEqual(status, wol.EXIT_OK, err)
-            self.assertEqual(m.events[:2], ["sync", request])                # no magic packet
+            self.assertEqual(m.events[:3], ["sync", who, request])           # no magic packet; who is asked first
+            self.assertEqual(self.prompts, ["Restart %s into %s? [Y/n]: " % (other, want)])
+            self.assertIn("nobody is logged in on %s" % other, out)
+            self.assertEqual(self.sleeps[0], 60)                            # its minute, then the waiting
             self.assertNotIn("wake:" + want, m.events)
             self.assertIn("asking %s to restart into %s" % (other, want), out)
             self.assertIn("%s is up" % want, out)
@@ -1040,13 +1233,13 @@ class WakeIntoTest(_Wake):
         m = FakeMachine(first="linux")
         status, out, err = self.run_cli(m, "win")
         self.assertEqual(status, wol.EXIT_OK, err)
-        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win", BOOT_WIN])
+        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win", WHO_LINUX, BOOT_WIN])   # asked here too
         self.assertIn("linux is up", out)
         self.assertIn("win is up", out)
 
     def test_each_stage_has_its_own_wait(self):
         # 8 checks to the first OS and 8 more to the restart: more than one 30s wait (3s per check), less than two.
-        m = FakeMachine(first="linux", boot_after=16, restart_checks=8)
+        m = FakeMachine(first="linux", boot_after=16, restart_checks=8)   # (the minute in between has no checks)
         status, _, err = self.run_cli(m, "win", wait_seconds=30)
         self.assertEqual(status, wol.EXIT_OK, err)
 
@@ -1071,8 +1264,9 @@ class WakeIntoTest(_Wake):
         m = FakeMachine(running="linux")                                     # the other OS up: the request only
         status, out, _ = self.run_cli(m, "-n", "win")
         self.assertEqual(status, wol.EXIT_OK)
-        self.assertEqual([e for e in m.events if e != "sync"], [BOOT_WIN])
+        self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX, BOOT_WIN])     # still asked first
         self.assertNotIn("Waiting", out)
+        self.assertEqual(self.sleeps, [])                                   # no minute either
 
     def test_the_wake_fails(self):
         m = FakeMachine(wake_status=wol.EXIT_FAIL)
@@ -1103,6 +1297,52 @@ class WakeIntoRefusedTest(_Wake):
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("it is not a node", err)
         self.assertEqual(m.events, ["sync"])
+
+    def test_without_a_yes_nothing_is_sent_and_it_is_exit_3(self):
+        for answers in ((), ("n",)):                                         # no answer (no terminal) is no
+            m = FakeMachine(running="linux")
+            status, out, _ = self.run_cli(m, "win", answers=answers)
+            self.assertEqual(status, wol.EXIT_FAIL, answers)
+            self.assertIn("cancelled; linux was not asked to restart", out)
+            self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX])
+
+    def test_someone_logged_in_means_the_name_of_the_running_os_is_typed(self):
+        who = (0, "OK who users 1 unparsed 0 power off", b"user alice console\n", "")
+        for answers, sent in ((("y", "win"), False), (("y", ""), False), (("", "linux"), True)):
+            m = FakeMachine(running="linux", who=who)
+            status, out, _ = self.run_cli(m, "win", answers=answers)
+            self.assertEqual(BOOT_WIN in m.events, sent, answers)
+            self.assertEqual(status, wol.EXIT_OK if sent else wol.EXIT_FAIL)
+            self.assertIn("logged in on linux: alice (console)", out)
+            self.assertIn("Type the name of the machine to restart (linux)", self.prompts[1])
+
+    def test_who_cannot_be_asked_so_nothing_is_sent(self):
+        m = FakeMachine(running="linux", who=(255, "", b"", "ssh: connect to host x port 22: Connection refused"))
+        status, _, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could not find out who is logged in on linux", err)
+        self.assertIn("nothing was sent to restart it", err)
+        self.assertNotIn(BOOT_WIN, m.events)
+
+    def test_within_the_minute_ctrl_c_cancels_and_enter_restarts_at_once(self):
+        m = FakeMachine(running="linux")
+        window = FakeWindow("cancel")
+        status, out, _ = self.run_cli(m, "win", window=window)
+        self.assertEqual(status, wol.EXIT_FAIL)                             # win is not up
+        self.assertEqual(window.calls, [(60, "Restart of linux into win")])
+        self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX, BOOT_WIN, "user@192.0.2.11 wol/1 cancel"])
+        self.assertIn("linux: cancelled the scheduled shutdown or restart", out)
+        m = FakeMachine(running="linux")
+        m.replies["boot-now"] = (0, "OK restarting into win now", b"", "")
+        status, out, err = self.run_cli(m, "win", window=FakeWindow("now"))
+        self.assertEqual(status, wol.EXIT_OK, err)
+        self.assertIn("user@192.0.2.11 wol/1 boot-now win", m.events)
+        self.assertIn("linux: restarting into win now", out)
+        m = FakeMachine(running="linux")
+        m.replies["boot-now"] = (3, "ERR boot-not-pending the next start is not set to win now", b"", "")
+        status, _, err = self.run_cli(m, "win", window=FakeWindow("now"))
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("linux refused: boot-not-pending", err)
 
     def test_a_node_that_takes_no_requests(self):
         self.entries[5] = entry("node", "linux", dict(NODE_LINUX, accept=False))

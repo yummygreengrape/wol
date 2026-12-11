@@ -96,7 +96,21 @@ old PATH until it is closed. On Linux, put the PATH line before any early return
 
 What a holder of a node's wol key can ask another node for, and nothing else: wake a device on that node's network,
 read the list, send a list to be merged, be told who is logged in there (names and kinds of session, and whether
-the node takes the next request), shut that node down or restart it if `wol setup power on` was run there, and request a one-time restart into another OS
-if `wol setup boot on` was run there.
+the node takes the next request), shut that node down or restart it if `wol setup power on` was run there, request a
+one-time restart into another OS if `wol setup boot on` was run there, and, while one of these is scheduled there,
+have it done at once or cancel it (a cancel stops any shutdown scheduled there).
 
 Shutdown and restart, and who may ask for them, are in [Shutdown and restart](power.md).
+
+## 한국어 요약
+
+노드를 더하고 손으로 설정하는 방법, 노드 키로 할 수 있는 일을 적은 문서예요.
+
+- **`wol add node` 한 번으로 새 노드를 설정합니다.** 평소 쓰는 ssh 로 암호 없이 닿는 기기에서 실행하면 wol 설치, 전용
+  키 생성, 양방향 키 등록, 호스트 키 기록, 목록 추가를 차례로 해요. 이미 끝난 단계는 건너뛰어서 실패한 뒤 다시 실행해도 돼요.
+- **`authorized_keys` 는 줄을 보여 주고 `y` 를 받은 뒤에만 고칩니다.** 고친 뒤 새 로그인이 되는지 확인하고, 30초 안에
+  안 되면 그 노드가 스스로 되돌려요. `wol remove node` 도 같은 확인을 거쳐 다른 노드에서 그 키 줄을 지워요.
+- **손으로 설정할 때는 `wol setup install`·`keygen`·`authorize`·`trust` 를 씁니다.** 종료·재시작과 다른 OS 로 재시작은
+  각 노드에서 `wol setup power on`·`wol setup boot on` 으로 켜야 받아요(둘 다 기본은 꺼짐).
+- **노드 키로는 정해진 요청만 할 수 있습니다.** 장비 켜기, 목록 읽기·보내기, 로그인한 사람 묻기, 켜 둔 노드의 종료·재시작과
+  다른 OS 로 재시작, 예약된 것을 바로 실행하거나 취소하기예요.

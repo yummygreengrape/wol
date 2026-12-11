@@ -255,9 +255,9 @@ class CommandWordsTest(_CliBase):
             inv = wol.set_entry(inv, "dev", word, dict(DEV_PC, check=""), "node-a", NOW)
         wol.save_inventory_file(wol.inventory_path(), inv)
 
-    def test_the_thirteen_words(self):
+    def test_the_fourteen_words(self):
         self.assertEqual(sorted(wol.ACTIONS), sorted(["wake", "list", "status", "nodes", "add", "remove", "edit", "setup",
-                                                      "shutdown", "reboot", "serve", "help", "version"]))
+                                                      "shutdown", "reboot", "serve", "help", "version", "cancel"]))
 
     def test_wake_word_wakes_a_device_named_like_a_command(self):
         for word in wol.ACTIONS:

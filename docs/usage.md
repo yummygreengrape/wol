@@ -37,7 +37,8 @@ route, that interface's broadcast address, the gateway's ARP entry). `wol remove
 
 Actions are words; only options start with `-` (`-n`/`--no-wait`, `-h`/`--help`, `--version`). The flag forms of
 version 0.1 (`--list`, `--status`, `--edit`, ...) are gone. An entry cannot be given the name of a command word
-(`list`, `status`, `add`, ...); a device that already has such a name is woken with `wol wake <name>`.
+(`list`, `status`, `add`, ..., since 0.6 also `cancel`); a device that already has such a name is woken with
+`wol wake <name>`.
 
 Every command except `setup`, `help` and `--version` first syncs the list with the nodes it can reach. A device is
 woken directly when this node is on the device's network (the gateway's MAC matches the recorded one), otherwise
@@ -59,7 +60,7 @@ device, `list` and `status` give it a row of its own after the devices, in the s
 has its MAC: it cannot be woken); `status <name>` shows the one device that was asked for, and for the name of a
 node that is not a device it says so and ends with exit status 2, as for a name the list does not have.
 
-`wol shutdown` and `wol reboot` are described in [Shutdown and restart](power.md).
+`wol shutdown`, `wol reboot` and `wol cancel` are described in [Shutdown and restart](power.md).
 
 ## Wake through port forwarding
 
@@ -108,13 +109,22 @@ Starting with wol 0.4.0, `wol <name>` can wake a dual-boot PC into the Windows o
    receives wol requests on both OSes. This switch starts off and is independent of `wol setup power`.
    On Windows that account must run `bcdedit` with administrator privileges. On Linux, use
    `sudo visudo -f /etc/sudoers.d/wol-boot` to add the lines printed by `wol setup boot on` for that account and boot
-   entry number. They allow the exact next-boot selection, its removal, and reboot through `sudo -n`. Recheck
-   the number after firmware changes and update the lines if it changes.
+   entry number. They allow the exact next-boot selection, its removal, a restart in a minute (`shutdown -r +1`),
+   its cancel (`shutdown -c`) and a restart at once (`systemctl reboot`) through `sudo -n`; the lines of wol 0.4
+   and 0.5 lack the two `shutdown` ones, and such a node refuses before it changes anything, with the lines to add.
+   Recheck the number after firmware changes and update the lines if it changes.
 
-**If the other OS is running, wol asks it to restart without prompting. Save open work first.** The request
-sets the firmware entry for the next boot only. If the PC is off, wol sends a magic packet and checks which OS
-comes up first. With `-n`, it sends just the magic packet when both OSes are down, or sends the restart request
-without waiting if the other OS is already up. macOS nodes can send these requests to Windows and Linux nodes.
+**If the other OS is running, wol asks first, as `wol reboot` does** (since 0.6): it shows who is logged in on
+that OS, asks `Restart <running OS> into <name>? [Y/n]`, and when anyone is logged in there the name of the running
+OS has to be typed as well. Without an answer (no terminal) nothing is sent. It asks also when it woke the PC and the
+other OS came up first. The request sets the firmware entry for the next boot only, and the other OS restarts a
+minute later (before 0.6: Windows after 5 seconds, Linux at once). Within that minute, at a terminal, Enter has it
+restart at once and Ctrl-C cancels the restart and clears the next boot entry again (see [Shutdown and
+restart](power.md#within-the-minute-at-once-or-cancel)); `wol cancel <running OS>` does the same later. A cancelled
+switch ends with exit status 3, since the asked-for OS did not come up. If the PC is off, wol sends a magic packet
+and checks which OS comes up first. With `-n`, it sends just the magic packet when both OSes are down, or asks and
+then sends the restart request without waiting if the other OS is already up. macOS nodes can send these requests
+to Windows and Linux nodes.
 
 wol 0.4.0 writes list format 3 and reads formats 1 and 2. Older nodes refuse a format 3 list and the `sync:` line
 says to update wol on the older node. Update every node before editing the new fields, since an edit of the same
@@ -124,6 +134,24 @@ device from an older node can replace the newer entry without those fields.
 
 - `wol add node` setting up a new node from the start in one run (its steps have been used one by one, see
   [Adding nodes](nodes.md)).
-- Putting the sudo rule of `wol setup power on` in place on a real Mac (run on Fedora 45; on macOS with stand-ins
-  for `sudo` and `visudo` only), and shutting down or restarting a real Mac or Linux node through it.
+- Putting the sudo rule of `wol setup power on` in place on a real Mac (the two-command rule of 0.5 was run on
+  Fedora 45; the five-command rule of 0.6 and macOS with stand-ins for `sudo` and `visudo` only), and shutting down
+  or restarting a real Mac or Linux node through it.
+- Cancelling and "at once" (0.6) on a real node, the restart a minute after a switch into another OS, and the file
+  `/run/systemd/shutdown/scheduled` that a Linux node reads to tell whether a shutdown is scheduled (read from the
+  systemd source, not yet seen on a real machine).
 - Sending through a real router's port forwarding (run against a UDP socket on the same machine).
+
+## 한국어 요약
+
+명령어 사용법과 듀얼 부팅, 포트포워딩으로 켜기를 자세히 적은 문서예요.
+
+- **라우터·장비·노드 세 가지를 목록에 등록합니다.** 라우터는 게이트웨이 MAC 으로 같은 네트워크인지 판정하고, 장비는 매직
+  패킷으로 켜는 기기, 노드는 wol 을 실행하며 다른 노드의 요청을 받는 기기예요.
+- **명령 단어와 같은 이름은 `wol wake <이름>` 으로 켭니다.** 0.6 부터 `cancel` 도 명령 단어예요.
+- **듀얼 부팅 PC 는 다른 OS 가 떠 있으면 `wol reboot` 처럼 확인한 뒤 전환합니다.** 로그인한 사람을 보여 주고 `[Y/n]`, 누가
+  있으면 떠 있는 OS 의 이름을 입력해요. 재시작은 1분 뒤이고, 그 안에 Enter 면 바로, Ctrl-C 면 취소와 함께 다음 부팅 항목도
+  지워요. Linux 는 `wol setup boot on` 이 보여 주는 sudo 줄을 다시 넣어야 해요(0.4·0.5 줄에는 `shutdown` 두 줄이 없음).
+- **포트포워딩(`forward`)은 인터넷의 누구나 그 포트로 보낼 수 있습니다.** 장비 MAC 이 암호화 없이 지나가요.
+- **실제 기기에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번에 새 노드 설정, 실제 Mac 의 sudo 규칙과 실제
+  Mac·Linux 종료·재시작, 0.6 의 취소·"바로"·1분 뒤 OS 전환, 실제 공유기를 거친 포트포워딩이에요.

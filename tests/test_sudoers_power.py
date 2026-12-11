@@ -1,9 +1,10 @@
-"""Shutdown and reboot of a macOS or Linux node through a sudo rule (0.5).
+"""Shutdown and reboot of a macOS or Linux node through a sudo rule (0.5; 0.6: now and cancel).
 
 `wol setup power on` puts one file into /etc/sudoers.d - through sudo, which
 asks for the password itself - that lets that account, and no other, run
-exactly two commands without a password; `off` takes it away again, but only
-while it is exactly what wol writes. serve runs the command with sudo -n and
+exactly five commands without a password (shutdown and reboot in a minute and
+at once, cancel); it replaces the two-command file of 0.5. `off` takes it away
+again, but only while it is exactly what wol writes (or wrote in 0.5). serve runs the command with sudo -n and
 reads, sends and keeps no password; a body (what a wol before 0.5 sent a Mac)
 is refused and nothing is run. No test here reaches the real sudo, visudo or
 /etc/sudoers.d: the folder is a temporary one and the programs are stand-ins
@@ -54,17 +55,24 @@ def set_switch(on):
 
 MAC_FILE = (b"# wol: lets alice shut this machine down or restart it without a password. Put here by wol setup power on;\n"
             b"# wol setup power off removes it (only while it is exactly this).\n"
-            b"alice ALL=(root) NOPASSWD: /sbin/shutdown -h +1, /sbin/shutdown -r +1\n")
+            b"alice ALL=(root) NOPASSWD: /sbin/shutdown -h +1, /sbin/shutdown -r +1, /sbin/shutdown -h now, "
+            b"/sbin/shutdown -r now, /usr/bin/pkill -x shutdown\n")
+# What wol 0.5 put there, byte for byte: replaced by setup power on, removed by off.
+MAC_FILE_05 = (b"# wol: lets alice shut this machine down or restart it without a password. Put here by wol setup power on;\n"
+               b"# wol setup power off removes it (only while it is exactly this).\n"
+               b"alice ALL=(root) NOPASSWD: /sbin/shutdown -h +1, /sbin/shutdown -r +1\n")
 
 
 class RuleTest(unittest.TestCase):
-    def test_the_file_allows_exactly_the_two_commands_for_that_account(self):
+    def test_the_file_allows_exactly_the_five_commands_for_that_account(self):
         self.assertEqual(wol.power_sudoers_text("macos", "alice"), MAC_FILE)
+        self.assertEqual(wol.power_sudoers_text("macos", "alice", wol.RULE_OPS_05), MAC_FILE_05)
         self.assertEqual(wol.power_sudoers_text("linux", "bob").splitlines()[-1],
-                         b"bob ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -r +1")
+                         b"bob ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -r +1, "
+                         b"/usr/sbin/shutdown -h now, /usr/sbin/shutdown -r now, /usr/sbin/shutdown -c")
         self.assertEqual(wol.power_sudoers_path("alice"), "/etc/sudoers.d/wol-power-alice")
         for os_name in ("macos", "linux"):                                      # what serve runs is what the file allows
-            for op in wol.POWER_OPS:
+            for op in wol.RULE_OPS:
                 self.assertIn(" ".join(wol.posix_power_argv(os_name, op)), wol.power_sudoers_rule(os_name))
 
     def test_a_name_that_cannot_go_into_the_file_as_it_is(self):
@@ -89,12 +97,81 @@ class ReceivingTest(unittest.TestCase):
         self.ran.append((list(argv), dict(env)))
         return self.answer
 
-    def serve(self, request, os_name, stdin=None):
+    def serve(self, request, os_name, stdin=None, query=None):
         out = io.BytesIO()
         status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(b"") if stdin is None else stdin, out,
                            os.path.join(os.sep, "nonexistent", "inventory.json"), now=NOW, os_name=os_name,
-                           power=lambda *a: self.fail("the Windows runner"), sudo=self.sudo)
+                           power=lambda *a: self.fail("the Windows runner"), sudo=self.sudo, query=query,
+                           clear_next=lambda *a: self.fail("the next start was looked at with boot off"))
         return status, out.getvalue().decode()
+
+    def scheduled(self, text):
+        """The file logind keeps while a shutdown is scheduled (None: not there)."""
+        path = os.path.join(_HOME["folder"], "scheduled")
+        if os.path.exists(path):
+            os.remove(path)
+        if text is not None:
+            with open(path, "w") as fh:
+                fh.write(text)
+        p = mock.patch.object(wol, "SYSTEMD_SCHEDULED", path)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_now_only_while_one_is_scheduled(self):
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+        for pgrep, done in ((0, True), (1, False)):                             # macOS: a shutdown process waits, or not
+            self.ran.clear()
+            asked = []
+            status, out = self.serve("wol/1 reboot-now", "macos",
+                                     query=lambda argv, e: asked.append(argv) or (pgrep, b"", b""))
+            self.assertEqual(asked, [["/usr/bin/pgrep", "-x", "shutdown"]])
+            if done:
+                self.assertEqual((status, out), (wol.EXIT_OK, "OK reboot now\n"))
+                self.assertEqual(self.ran, [(["/usr/bin/sudo", "-n", "/sbin/shutdown", "-r", "now"], env)])
+            else:
+                self.assertTrue(out.startswith("ERR nothing-pending"), out)
+                self.assertEqual(self.ran, [])
+        for text, request, done in (("USEC=1\nWARN_WALL=1\nMODE=poweroff\n", "wol/1 shutdown-now", True),
+                                    ("USEC=1\nMODE=reboot\n", "wol/1 reboot-now", True),
+                                    ("USEC=1\nMODE=reboot\n", "wol/1 shutdown-now", False),   # not what is scheduled
+                                    ("USEC=1\n", "wol/1 shutdown-now", True),                 # kind not told: it is one
+                                    (None, "wol/1 reboot-now", False)):                       # Linux: nothing scheduled
+            self.ran.clear()
+            self.scheduled(text)
+            status, out = self.serve(request, "linux")
+            self.assertEqual(status == wol.EXIT_OK, done, (text, request, out))
+            op = request.split()[1][:-4]
+            self.assertEqual(self.ran, [(["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-h" if op == "shutdown" else "-r",
+                                          "now"], env)] if done else [])
+            if not done:
+                self.assertTrue(out.startswith("ERR nothing-pending"), out)
+
+    def test_cancel(self):
+        for os_name, answer, text, first in (
+                ("macos", (0, b""), None, "OK cancelled the scheduled shutdown or restart\n"),
+                ("macos", (1, b""), None, "OK nothing was scheduled\n"),                 # pkill: no process matched
+                ("linux", (0, b""), "MODE=reboot\n", "OK cancelled the scheduled shutdown or restart\n"),
+                ("linux", (0, b""), None, "OK nothing was scheduled\n")):                # shutdown -c: 0 either way
+            self.ran.clear()
+            self.answer = answer
+            self.scheduled(text)
+            self.assertEqual(self.serve("wol/1 cancel", os_name), (wol.EXIT_OK, first))
+            self.assertEqual([argv for argv, _ in self.ran],
+                             [["/usr/bin/sudo", "-n"] + (["/usr/bin/pkill", "-x", "shutdown"] if os_name == "macos" else
+                                                         ["/usr/sbin/shutdown", "-c"])])
+        for os_name in ("macos", "linux"):                                      # the rule of 0.5 has no cancel
+            self.answer = (1, b"sudo: a password is required\n")
+            status, out = self.serve("wol/1 cancel", os_name)
+            self.assertEqual(status, wol.EXIT_FAIL)
+            self.assertTrue(out.startswith("ERR no-sudo-rule "), out)
+            self.assertIn("a rule from an older wol has no cancel", out)
+        self.answer = (1, b"sudo: unable to resolve host\n")                    # sudo itself, not pkill: not "nothing"
+        self.assertTrue(self.serve("wol/1 cancel", "macos")[1].startswith("ERR power-failed"))
+        set_switch(False)
+        self.ran.clear()
+        status, out = self.serve("wol/1 cancel", "linux")
+        self.assertTrue(out.startswith("ERR power-off"), out)
+        self.assertEqual(self.ran, [])
 
     def test_the_command_goes_to_sudo_without_a_password(self):
         for os_name, program in (("macos", "/sbin/shutdown"), ("linux", "/usr/sbin/shutdown")):
@@ -287,6 +364,32 @@ class RootStepTest(unittest.TestCase):
         self.assertEqual(whole, ["/usr/sbin/visudo", "-c", "-q"])
         self.assertEqual(self.step("on"), (wol.EXIT_OK, "already\n"))
 
+    def test_the_file_of_05_is_replaced_by_on_and_removed_by_off(self):
+        old = wol.power_sudoers_text("macos", self.user, wol.RULE_OPS_05)
+        with open(self.path, "wb") as fh:
+            fh.write(old)
+        self.assertEqual(self.step("on"), (wol.EXIT_OK, "replaced\n"))
+        with open(self.path, "rb") as fh:
+            self.assertEqual(fh.read(), self.want())
+        self.assertEqual(stat.S_IMODE(os.lstat(self.path).st_mode), 0o440)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["wol-power-" + self.user])
+        os.remove(self.path)                                                    # (0440: written anew, not over it)
+        with open(self.path, "wb") as fh:
+            fh.write(old)
+        self.assertEqual(self.step("off"), (wol.EXIT_OK, "removed\n"))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_replacement_that_visudo_does_not_accept_puts_the_05_file_back(self):
+        old = wol.power_sudoers_text("macos", self.user, wol.RULE_OPS_05)
+        for answers in ({5: 1}, {3: 1}):                                        # the file, or the whole configuration
+            with open(self.path, "wb") as fh:
+                fh.write(old)
+            self.check_answers = answers
+            self.assertEqual(self.step("on"), (wol.EXIT_OK, "invalid\n"))
+            with open(self.path, "rb") as fh:
+                self.assertEqual(fh.read(), old)                                # shutdown and reboot keep working
+            self.assertEqual(sorted(os.listdir(self.dir)), ["wol-power-" + self.user])
+
     def test_linux_has_its_own_program_path(self):
         self.step("on", "linux")
         with open(self.path, "rb") as fh:
@@ -458,11 +561,13 @@ class AccountStepTest(unittest.TestCase):
             self.assertIn("Remove it by hand: sudo rm /etc/sudoers.d/wol-power-alice", err.getvalue())
 
     def test_status(self):
-        for os_name, rules, words in (("macos", self.listing(), "lets this account run the two commands"),
+        for os_name, rules, words in (("macos", self.listing(), "lets this account run the commands"),
                                       ("macos", "User alice may run:\n    (ALL) ALL\n", "does not let"),
                                       ("macos", None, "cannot be asked without a password"),
                                       ("linux", self.listing("linux") + "    (root) NOPASSWD: /usr/bin/systemctl reboot\n",
-                                       "sudo lists that line now")):
+                                       "/usr/bin/systemctl reboot, /usr/sbin/shutdown -r +1 and /usr/sbin/shutdown -c "
+                                       "without a password whatever this switch says; sudo lists the systemctl reboot "
+                                       "line now")):
             out = io.StringIO()
             with mock.patch.object(wol, "_sudoers_file_look", lambda path: "unknown"):
                 wol.power_sudoers_status(out, os_name, lambda: rules)
@@ -475,6 +580,21 @@ class AccountStepTest(unittest.TestCase):
             with mock.patch.object(wol, "_sudoers_file_look", lambda path: look):
                 wol.power_sudoers_status(out, "macos", lambda: None)
             self.assertIn(words, out.getvalue())
+
+
+    def test_status_names_the_rule_of_05(self):
+        old = "User alice may run:\n    (root) NOPASSWD: /sbin/shutdown -h +1, /sbin/shutdown -r +1\n"
+        out = io.StringIO()
+        with mock.patch.object(wol, "_sudoers_file_look", lambda path: "unknown"):
+            wol.power_sudoers_status(out, "macos", lambda: old)
+        self.assertIn("does not let this account run them", out.getvalue())
+        self.assertIn("the rule of wol 0.5", out.getvalue())
+        self.assertIn("wol setup power on is run again here", out.getvalue())
+
+    def test_the_rule_of_05_is_replaced(self):
+        self.words["on"] = "replaced"
+        self.rules = self.listing()
+        self.assertIn("sudo rule: in place (the rule of wol 0.5 was replaced)", self.on())
 
 
 class SetupCommandTest(unittest.TestCase):
@@ -508,7 +628,8 @@ class SetupCommandTest(unittest.TestCase):
             self.assertEqual(status, wol.EXIT_OK, err)
             self.assertEqual(self.calls, [("on", False)])                       # the rule while the switch was still off
             self.assertTrue(os.path.exists(self.path))
-            self.assertIn("one minute after asking; no password is sent", out)
+            self.assertIn("one minute after asking, and within that minute have it done at once or cancel it", out)
+            self.assertIn("no password is sent", out)
             self.assertIn("also from a shell of this account without wol", out)
             self.assertEqual(self.setup("on", os_name=os_name)[0], wol.EXIT_OK)    # again: the rule is looked at again
             self.assertEqual(self.calls[-1], ("on", True))

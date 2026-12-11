@@ -67,7 +67,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 # one of these names any more; one that already has such a name (from an older
 # version or another node) keeps working through `wol wake <name>`.
 ACTIONS = ("wake", "list", "status", "nodes", "add", "remove", "edit", "setup", "shutdown", "reboot", "serve", "help",
-           "version")
+           "version", "cancel")
 USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
 HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 MAC_RE = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
@@ -781,8 +781,9 @@ SSH_NOT_SENT = 254     # the client failed before opening an SSH connection for 
 EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
 
 _REQ_VERSION_RE = re.compile(r"wol/([0-9]{1,3})(?: |\Z)")
-_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot|boot)(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
-NAMED_OPS = ("wake", "boot")                 # the requests that name a device
+_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot|boot|cancel|shutdown-now|reboot-now|boot-now)"
+                     r"(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
+NAMED_OPS = ("wake", "boot", "boot-now")     # the requests that name a device
 
 
 class RequestError(Exception):
@@ -806,7 +807,7 @@ def parse_request(text):
         raise RequestError("bad-request", "not a wol request")
     op, arg = m.group(1), m.group(2)
     if (op in NAMED_OPS) != (arg is not None):
-        raise RequestError("bad-request", "wake and boot need exactly one device name; the other requests take none")
+        raise RequestError("bad-request", "wake, boot and boot-now need exactly one device name; the other requests take none")
     return op, arg
 
 
@@ -896,6 +897,7 @@ POWER_RUN_TIMEOUT = 10.0     # how long the program that schedules the shutdown 
 POWER_DELAY = 60             # seconds every OS waits before it goes down: the answer gets back first, and people
                              # at the machine have a minute (Windows: shutdown /t 60, macOS and Linux: shutdown +1)
 POWER_OPS = ("shutdown", "reboot")
+NOW_OPS = ("shutdown-now", "reboot-now")   # (0.6) what is scheduled happens at once: only while one is scheduled
 WHO_KINDS = ("console", "remote", "terminal", "disconnected", "other")
 POSIX_PROGRAM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 
@@ -1010,23 +1012,28 @@ def account_home():
 
 SWITCHES = ("power", "boot")    # power: shutdown and reboot requests; boot: restarting into another OS (0.4)
 POSIX_POWER_MEANING = ("Every node whose wol key is registered for this account can now shut this machine down or "
-                       "restart it, one minute after asking; no password is sent. The sudo rule lets this account run "
-                       "those two commands without a password, also from a shell of this account without wol.")
+                       "restart it, one minute after asking, and within that minute have it done at once or cancel it "
+                       "(a cancel stops whatever shutdown is scheduled here); no password is sent. The sudo rule lets "
+                       "this account run those commands without a password, also from a shell of this account without "
+                       "wol.")
 
 
 def switch_meaning(which, os_name):
     """What turning a switch on means on this OS (said by `wol setup <switch> on`)."""
     if which == "power":
         return {"windows": "Every node whose wol key is registered for this account can now shut this machine "
-                           "down or restart it, one minute after asking (Windows asks for no password).",
+                           "down or restart it, one minute after asking, and within that minute have it done at once "
+                           "or cancel it (a cancel stops whatever shutdown is scheduled here; Windows asks for no "
+                           "password).",
                 "macos": POSIX_POWER_MEANING, "linux": POSIX_POWER_MEANING}.get(
             os_name, "This version of wol does not shut down or restart a %s node: the switch has no effect here."
                      % os_name)
     if os_name == "macos":
         return "This version of wol does not restart a macOS node into another OS: the switch has no effect here."
-    return ("Every node whose wol key is registered for this account can now restart this machine, at once and "
-            "without asking, into another OS of it that has a device entry with a boot entry (same MAC and router as "
-            "this node's own device entry). Shutdown and reboot requests are not affected (wol setup power)."
+    return ("Every node whose wol key is registered for this account can now restart this machine, one minute after "
+            "asking (wol asks the person who sends it first), into another OS of it that has a device entry with a boot "
+            "entry (same MAC and router as this node's own device entry), and within that minute have it done at once "
+            "or cancel it. Shutdown and reboot requests are not affected (wol setup power)."
             + boot_setup_note(os_name))
 
 
@@ -1088,14 +1095,22 @@ def boot_enabled(path=None):
 #
 # `wol setup power on` puts one file into /etc/sudoers.d (through sudo, which
 # asks for the password itself: wol never sees it) that lets this account, and
-# no other, run exactly the two commands of posix_power_argv without a
-# password; `wol setup power off` takes it away again. serve runs them with
+# no other, run exactly the commands of posix_power_argv without a password
+# (shutdown and reboot in a minute and at once, and cancelling what is
+# scheduled); `wol setup power off` takes it away again. serve runs them with
 # sudo -n: no password is read, sent or kept anywhere. sudoers cannot tell
 # what started a command, so whoever has a shell as this account can run the
-# same two commands; the wol key reaches them only through serve.
+# same commands; the wol key reaches them only through serve, which runs the
+# "at once" ones only while a shutdown or restart is already scheduled.
 
 POSIX_POWER = {"macos": "/sbin/shutdown", "linux": "/usr/sbin/shutdown"}
-BOOT_RESTART_DELAY = 5       # seconds Windows waits before restarting into another OS (wol/1 boot): wol <name> waits for it
+# Cancelling: macOS has no option for it, man shutdown: "A scheduled shutdown can be canceled by killing the shutdown
+# process"; systemd: shutdown -c. Neither tells whose it was: what anyone scheduled is cancelled.
+POSIX_CANCEL = {"macos": ["/usr/bin/pkill", "-x", "shutdown"], "linux": ["/usr/sbin/shutdown", "-c"]}
+PGREP = "/usr/bin/pgrep"
+SYSTEMD_SCHEDULED = "/run/systemd/shutdown/scheduled"   # logind writes it while a shutdown is scheduled (MODE=...)
+RULE_OPS = POWER_OPS + NOW_OPS + ("cancel",)   # the commands of the sudo rule of wol setup power on
+RULE_OPS_05 = POWER_OPS                        # the rule of wol 0.5: replaced by wol setup power on, removed by off
 POSIX_POWER_DELAY = POWER_DELAY // 60   # minutes (shutdown +1): `now` could end the session before the answer is out
 SUDO = "/usr/bin/sudo"
 VISUDO = "/usr/sbin/visudo"
@@ -1106,8 +1121,11 @@ POWER_BODY_TIMEOUT = 10.0
 
 
 def posix_power_argv(os_name, op):
-    """The command a macOS or Linux node runs (after sudo -n) for op."""
-    return [POSIX_POWER[os_name], "-h" if op == "shutdown" else "-r", "+%d" % POSIX_POWER_DELAY]
+    """The command a macOS or Linux node runs (after sudo -n) for op (RULE_OPS)."""
+    if op == "cancel":
+        return list(POSIX_CANCEL[os_name])
+    return [POSIX_POWER[os_name], "-h" if op.startswith("shutdown") else "-r",
+            "now" if op in NOW_OPS else "+%d" % POSIX_POWER_DELAY]
 
 
 # Names that sudoers reads as something other than one account where the line starts: ALL (every account), an alias
@@ -1127,16 +1145,17 @@ def power_sudoers_path(user):
     return "%s/wol-power-%s" % (SUDOERS_DIR, user)
 
 
-def power_sudoers_rule(os_name):
+def power_sudoers_rule(os_name, ops=RULE_OPS):
     """What `sudo -l` lists for the line of power_sudoers_text."""
-    return "(root) NOPASSWD: " + ", ".join(" ".join(posix_power_argv(os_name, op)) for op in POWER_OPS)
+    return "(root) NOPASSWD: " + ", ".join(" ".join(posix_power_argv(os_name, op)) for op in ops)
 
 
-def power_sudoers_text(os_name, user):
-    """The whole file, as bytes: what is put there and what has to be there to be taken away again."""
+def power_sudoers_text(os_name, user, ops=RULE_OPS):
+    """The whole file, as bytes: what is put there and what has to be there to be taken away again
+    (ops=RULE_OPS_05: the file of wol 0.5, byte for byte)."""
     return ("# wol: lets %s shut this machine down or restart it without a password. Put here by wol setup power on;\n"
             "# wol setup power off removes it (only while it is exactly this).\n"
-            "%s ALL=%s\n" % (user, user, power_sudoers_rule(os_name))).encode("ascii")
+            "%s ALL=%s\n" % (user, user, power_sudoers_rule(os_name, ops))).encode("ascii")
 
 
 def run_sudo_power(argv, env, timeout=None):
@@ -1169,18 +1188,75 @@ def posix_power(op, os_name, stdin, sudo=None, programs=None):
     if body != b"":                               # an older wol sending a password, or something else: nothing is run
         raise RequestError("password-not-taken", "this version of wol takes no password and ran nothing; update wol on "
                            "the node that asked", EXIT_FAIL)
+    _posix_sudo(op, os_name, sudo, programs, "the %s is going to happen" % op, "the %s was scheduled" % op)
+    return "%s in %d minute" % (op, POSIX_POWER_DELAY)
+
+
+def _posix_sudo(op, os_name, sudo, programs, happens, done, nothing_status=None):
+    """Run the command of op through sudo -n; raise RequestError unless it
+    ended with 0 (or with nothing_status: then False is returned)."""
     paths, env = (programs or system_programs)(os_name)
     status, errtext = (sudo or run_sudo_power)([paths["sudo"], "-n"] + posix_power_argv(os_name, op), env)
     if status is None:
-        raise RequestError("power-unknown", "sudo had not ended after %.0fs; whether the %s is going to happen is not "
-                           "known" % (POWER_RUN_TIMEOUT, op), EXIT_FAIL)
+        raise RequestError("power-unknown", "sudo had not ended after %.0fs; whether %s is not known"
+                           % (POWER_RUN_TIMEOUT, happens), EXIT_FAIL)
+    if status != 0 and b"a password is required" in errtext:
+        raise RequestError("no-sudo-rule", "sudo would need a password for it here, so nothing happened (on that "
+                           "node, as the account wol logs in as: wol setup power on%s)"
+                           % (" - a rule from an older wol has no %s" % ("cancel" if op == "cancel" else "now")
+                              if op not in POWER_OPS else ""), EXIT_FAIL)
+    if status == nothing_status and status not in (None, 0) and b"sudo:" not in errtext:
+        return False
     if status != 0:
-        if b"a password is required" in errtext:
-            raise RequestError("no-sudo-rule", "sudo would need a password for it here, so nothing happened (on that "
-                               "node, as the account wol logs in as: wol setup power on)", EXIT_FAIL)
-        raise RequestError("power-failed", "sudo exited %d; it did not report that the %s was scheduled" % (status, op),
+        raise RequestError("power-failed", "sudo exited %d; it did not report that %s" % (status, done), EXIT_FAIL)
+    return True
+
+
+def posix_pending(os_name, query=None, scheduled=None):
+    """Whether a shutdown or restart is scheduled on this Mac or Linux
+    machine: None if not; else "shutdown" or "reboot" if it can be told
+    which, "" if not (macOS: a shutdown process is running)."""
+    if os_name == "macos":
+        status, _, _ = (query or run_query)([PGREP, "-x", "shutdown"], dict(POSIX_PROGRAM_ENV))
+        if status not in (0, 1):
+            raise RequestError("query-failed", "pgrep exited %d" % status, EXIT_FAIL)
+        return "" if status == 0 else None
+    scheduled = scheduled or SYSTEMD_SCHEDULED
+    try:
+        with open(scheduled, "rb") as fh:
+            text = fh.read(4096)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RequestError("query-failed", "cannot read %s (%s)" % (scheduled, type(exc).__name__), EXIT_FAIL)
+    mode = re.search(rb"(?m)^MODE=([A-Za-z-]{1,20})\r?$", text)
+    return {b"poweroff": "shutdown", b"halt": "shutdown", b"reboot": "reboot"}.get(mode.group(1), "") if mode else ""
+
+
+def _refuse_unless_pending(pending, kind):
+    if pending is None:
+        raise RequestError("nothing-pending", "no shutdown or restart is scheduled here, so nothing was done at once",
                            EXIT_FAIL)
-    return "%s in %d minute" % (op, POSIX_POWER_DELAY)
+    if pending and pending != kind:
+        raise RequestError("nothing-pending", "what is scheduled here is a %s, not a %s; nothing was done at once"
+                           % (pending, kind), EXIT_FAIL)
+
+
+def posix_now(op, os_name, sudo=None, programs=None, query=None, scheduled=None):
+    """shutdown-now / reboot-now on a Mac or Linux node: only while one is scheduled."""
+    kind = op[:-len("-now")]
+    _refuse_unless_pending(posix_pending(os_name, query, scheduled), kind)
+    _posix_sudo(op, os_name, sudo, programs, "the %s is happening now" % kind, "the %s is happening now" % kind)
+    return "%s now" % kind
+
+
+def posix_cancel(os_name, sudo=None, programs=None, query=None, scheduled=None):
+    """Cancel what is scheduled on a Mac or Linux node. True if something was."""
+    if os_name == "macos":                        # pkill ends with 1 when no process matched
+        return _posix_sudo("cancel", os_name, sudo, programs, "it was cancelled", "it was cancelled", nothing_status=1)
+    pending = posix_pending(os_name, query, scheduled)   # shutdown -c ends with 0 either way (systemd)
+    _posix_sudo("cancel", os_name, sudo, programs, "it was cancelled", "it was cancelled")
+    return pending is not None
 
 
 def run_on_terminal(argv):
@@ -1204,11 +1280,26 @@ def sudo_rules():
     return out.decode("utf-8", "replace") if status == 0 else None
 
 
-def power_rule_applies(os_name, rules):
-    """True if sudo lists the rule of power_sudoers_text for this account, False if not, None if it cannot be told."""
+def sudo_nopasswd(rules):
+    """The commands that `sudo -l` (rules: its text) lists as run as root
+    without a password, each as one string with single spaces. sudo may
+    wrap a long entry onto indented lines, so the listing is read as one
+    run of words: an entry is "(root) NOPASSWD: a, b, ..." up to the next
+    "(" that starts another entry."""
+    words = " ".join(rules.split())
+    found = set()
+    for m in re.finditer(r"\(root\) NOPASSWD: (.*?)(?= \(|$)", words):
+        found.update(command.strip() for command in m.group(1).split(", "))
+    return found
+
+
+def power_rule_applies(os_name, rules, ops=RULE_OPS):
+    """True if sudo lets this account run the commands of ops (by default those of power_sudoers_text) without a
+    password, False if not, None if it cannot be told."""
     if rules is None:
         return None
-    return power_sudoers_rule(os_name) in [line.strip() for line in rules.splitlines()]
+    listed = sudo_nopasswd(rules)
+    return all(" ".join(posix_power_argv(os_name, op)) in listed for op in ops)
 
 
 def _sudoers_file_look(path):
@@ -1223,9 +1314,10 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
     """`wol setup power-sudoers on|off`, run as root through sudo by wol setup
     power on|off: puts the file of the account that ran sudo (SUDO_UID) in
     place, or takes it away. Never touches a file that is not exactly what
-    wol writes for that account. Writes one word: placed, already, different,
-    removed, absent or invalid. (The two commands that check it are run here,
-    as root; nothing else is.)"""
+    wol writes for that account (or what wol 0.5 wrote: that one is replaced
+    by on and removed by off). Writes one word: placed, replaced, already,
+    different, removed, absent or invalid. (The two visudo checks are run
+    here, as root; nothing else is.)"""
     os_name, environ = os_name or this_os(), os.environ if environ is None else environ
     check = check or (lambda a: run_query(a, dict(POSIX_PROGRAM_ENV), timeout=30)[0])
     _need(argv in (["on"], ["off"]), "usage: wol setup power-sudoers on|off  (run by wol setup power, through sudo)")
@@ -1238,6 +1330,7 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
         user = None
     _need(user is not None, "the account that ran sudo has no name that can go into a sudoers file")
     path, want = power_sudoers_path(user), power_sudoers_text(os_name, user)
+    old = power_sudoers_text(os_name, user, RULE_OPS_05)
     info = _stat_or_none(path, os.lstat)
     have = None
     if info is not None and stat.S_ISREG(info.st_mode) and info.st_size <= SUDOERS_MAX:
@@ -1247,32 +1340,53 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
     if argv == ["off"]:
         if info is None:
             result = "absent"
-        elif have == want:
+        elif have in (want, old):
             os.unlink(path)
             result = "removed"
         else:
             result = "different"
         out.write(result + "\n")
         return EXIT_OK
-    if info is not None:
+    if info is not None and have != old:
         out.write("already\n" if have == want else "different\n")
         return EXIT_OK
-    # Written under a name with a dot (sudo reads no such file), checked, then linked to its name: a file that is not
-    # complete or not valid is never where sudo reads it, and link does not replace a file that came there meanwhile.
+    replacing = info is not None
+    put = _power_sudoers_put(path, want, replacing, check)
+    if put != "ok":
+        if put == "whole" and replacing:          # the rule of 0.5 goes back: shutdown and reboot keep working
+            _power_sudoers_put(path, old, True, check)
+        elif put == "whole":
+            os.unlink(path)
+        out.write("invalid\n")
+        return EXIT_OK
+    out.write("replaced\n" if replacing else "placed\n")
+    return EXIT_OK
+
+
+def _power_sudoers_put(path, content, replace, check):
+    """Put content at path (as root) and check the whole sudo configuration:
+    "ok", "file" (visudo did not accept the file: nothing was put at path)
+    or "whole" (it is at path, but the whole configuration is not accepted). Written under a name with a dot (sudo reads
+    no such file) and checked first: a file that is not complete or not
+    valid is never where sudo reads it. A new file is linked to its name
+    (link does not replace a file that came there meanwhile); the file of
+    0.5 is replaced with rename."""
     tmp = os.path.join(SUDOERS_DIR, ".wol-power-new-%s" % os.urandom(6).hex())
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o440)
     try:
         try:
             os.fchown(fd, 0, 0)
             os.fchmod(fd, 0o440)
-            os.write(fd, want)
+            os.write(fd, content)
             os.fsync(fd)
         finally:
             os.close(fd)
         if check([VISUDO, "-c", "-q", "-f", tmp]) != 0:
-            out.write("invalid\n")
-            return EXIT_OK
-        os.link(tmp, path)
+            return "file"
+        if replace:
+            os.rename(tmp, path)
+        else:
+            os.link(tmp, path)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -1280,12 +1394,7 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
         whole = check([VISUDO, "-c", "-q"])       # the whole configuration as sudo reads it now
     except (RequestError, OSError):               # not started or not ended: not taken as valid
         whole = None
-    if whole != 0:
-        os.unlink(path)
-        out.write("invalid\n")
-        return EXIT_OK
-    out.write("placed\n")
-    return EXIT_OK
+    return "ok" if whole == 0 else "whole"
 
 
 def _power_sudoers_step(action, terminal=None):
@@ -1293,13 +1402,14 @@ def _power_sudoers_step(action, terminal=None):
     status, text = (terminal or run_on_terminal)(
         [SUDO, sys.executable, "-I", os.path.abspath(__file__), "setup", "power-sudoers", action])
     word = text.strip()
-    return word if status == 0 and word in ("placed", "already", "different", "removed", "absent", "invalid") else None
+    return word if status == 0 and word in ("placed", "replaced", "already", "different", "removed", "absent",
+                                            "invalid") else None
 
 
 def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
     """The sudo rule for wol setup power on (macOS, Linux). Raises
     LocalConfigError - and then the switch stays off - unless sudo, after
-    it, lets this account run the two commands without a password."""
+    it, lets this account run the commands without a password."""
     user = sudoers_user(account_user())
     if user is None:
         raise LocalConfigError("the name of this account (%r) cannot go into a sudoers file as one account "
@@ -1308,12 +1418,12 @@ def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
         if not (exists or os.path.exists)(program):
             raise LocalConfigError("%s is not there; shutdown and reboot stay off" % program)
     path = power_sudoers_path(user)
-    out.write("This account also needs a sudo rule for exactly the two commands. wol puts it in %s through sudo, which "
+    out.write("This account also needs a sudo rule for exactly these commands. wol puts it in %s through sudo, which "
               "asks for this account's password (wol does not see it):\n  %s ALL=%s\n"
               % (path, user, power_sudoers_rule(os_name)))
     out.flush()
     word = _power_sudoers_step("on", terminal)
-    if word not in ("placed", "already"):
+    if word not in ("placed", "replaced", "already"):
         raise LocalConfigError({
             None: "sudo did not put %s in place (refused, or no password was given); nothing was changed" % path,
             "different": "%s is there with something else in it; wol leaves it alone. Look at it (sudo cat %s) and "
@@ -1323,14 +1433,15 @@ def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
     applies = power_rule_applies(os_name, (rules or sudo_rules)())
     if not applies:
         undone = ""
-        if word == "placed":
+        if word in ("placed", "replaced"):
             undone = ("; it was taken away again" if _power_sudoers_step("off", terminal) in ("removed", "absent") else
-                      "; it could not be taken away again, so it may still let this account run the two commands "
+                      "; it could not be taken away again, so it may still let this account run the commands "
                       "without a password (remove it by hand: sudo rm %s)" % path)
         raise LocalConfigError(("sudo does not apply %s (does /etc/sudoers read %s, with an includedir line?)" % (
             path, SUDOERS_DIR) if applies is False else "sudo -n -l did not list what this account may run, so wol "
             "cannot tell whether sudo applies %s" % path) + "%s; shutdown and reboot stay off" % undone)
-    out.write("sudo rule: %s (%s)\n" % ("in place" if word == "placed" else "already in place", path))
+    out.write("sudo rule: %s (%s)\n" % ({"placed": "in place", "replaced": "in place (the rule of wol 0.5 was replaced)"}
+                                         .get(word, "already in place"), path))
 
 
 def power_sudoers_off(out, err, terminal=None):
@@ -1348,7 +1459,7 @@ def power_sudoers_off(out, err, terminal=None):
     if word in ("removed", "absent"):
         out.write("sudo rule: %s (%s)\n" % ("removed" if word == "removed" else "not there", path))
         return True
-    err.write("wol: %s was not removed (%s); it still lets this account run the two commands without a password. "
+    err.write("wol: %s was not removed (%s); it may still let this account run the commands without a password. "
               "Remove it by hand: sudo rm %s\n" % (path, "it has something else in it" if word == "different" else
                                                    "sudo did not run to the end", path))
     return False
@@ -1365,16 +1476,22 @@ def power_sudoers_status(out, os_name, rules=None):
     applies = power_rule_applies(os_name, listed)
     out.write("sudo rule: %s %s; sudo %s\n" % (
         path, look[_sudoers_file_look(path)],
-        "lets this account run the two commands without a password" if applies else
+        "lets this account run the commands without a password" if applies else
         "does not let this account run them without a password" if applies is False else
         "cannot be asked without a password whether it lets this account run them"))
+    if applies is False and power_rule_applies(os_name, listed, RULE_OPS_05):
+        out.write("note: sudo lists the rule of wol 0.5 (shutdown and reboot in a minute only): cancelling and doing it "
+                  "at once do not work until wol setup power on is run again here\n")
     if os_name == "linux":
-        restart = " ".join(linux_boot_argvs("")[2])
-        seen = None if listed is None else any(l.strip().endswith("NOPASSWD: " + restart) for l in listed.splitlines())
-        out.write("note: the sudo lines of wol setup boot (%s) let this account run %s without a password whatever "
-                  "this switch says%s\n" % (SUDOERS_FILE, restart, {True: "; sudo lists that line now",
-                                                                    False: "; sudo does not list that line now",
-                                                                    None: ""}[seen]))
+        argvs = linux_boot_argvs("")
+        restart = " ".join(argvs[2])
+        seen = None if listed is None else restart in sudo_nopasswd(listed)
+        # (shutdown -r +1 and -c are in this rule as well, so only systemctl reboot shows the boot lines)
+        out.write("note: the sudo lines of wol setup boot (%s) let this account run %s, %s and %s without a password "
+                  "whatever this switch says%s\n" % (SUDOERS_FILE, restart, " ".join(argvs[3]), " ".join(argvs[4]),
+                                                     {True: "; sudo lists the systemctl reboot line now",
+                                                      False: "; sudo does not list the systemctl reboot line now",
+                                                      None: ""}[seen]))
 
 
 def _login_name(text):
@@ -1491,8 +1608,79 @@ def power_here(op, os_name=None, power=None, programs=None, stdin=None, sudo=Non
 
 
 def windows_power_argv(program, op, delay=POWER_DELAY):
+    if op == "cancel":
+        return [program, "/a"]
     return [program, "/s" if op == "shutdown" else "/r", "/t", "%d" % delay,
             "/c", "wol: %s asked for by a wol node" % op]
+
+
+WINDOWS_NOTHING_PENDING = 1116     # shutdown /a with nothing scheduled (measured, wol 0.5.0)
+
+
+def _windows_run(power, argv, env, what):
+    status = (power or run_power)(argv, env)
+    if status is None:
+        raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether %s is not known"
+                           % (POWER_RUN_TIMEOUT, what), EXIT_FAIL)
+    return status
+
+
+def windows_cancel(power=None, programs=None):
+    """shutdown /a: True if something was scheduled and is cancelled now."""
+    paths, env = (programs or system_programs)("windows")
+    status = _windows_run(power, windows_power_argv(paths["power"], "cancel"), env, "it was cancelled")
+    if status not in (0, WINDOWS_NOTHING_PENDING):
+        raise RequestError("power-failed", "shutdown.exe /a exited %d; it did not report that it was cancelled" % status,
+                           EXIT_FAIL)
+    return status == 0
+
+
+def windows_now(op, power=None, programs=None):
+    """What is scheduled at once: cancelled first (a second one is refused while one is scheduled), then asked for
+    again with no delay. Only while one is scheduled: shutdown /a says whether one was."""
+    kind = op[:-len("-now")]
+    paths, env = (programs or system_programs)("windows")
+    if not windows_cancel(power, programs):
+        _refuse_unless_pending(None, kind)
+    status = _windows_run(power, windows_power_argv(paths["power"], kind, 0), env, "the %s is happening now" % kind)
+    if status != 0:
+        raise RequestError("power-failed", "shutdown.exe exited %d after the scheduled one was cancelled; nothing is "
+                           "scheduled now" % status, EXIT_FAIL)
+    return "%s now" % kind
+
+
+def now_here(op, os_name=None, power=None, programs=None, sudo=None, query=None):
+    """wol/1 shutdown-now|reboot-now: what is scheduled, at once."""
+    os_name = os_name or this_os()
+    if not power_enabled()[0]:
+        raise RequestError("power-off", "shutdown and reboot are turned off on this node (on that node: wol setup "
+                           "power on)", EXIT_FAIL)
+    if os_name in POSIX_POWER:
+        return posix_now(op, os_name, sudo, programs, query)
+    if os_name == "windows":
+        return windows_now(op, power, programs)
+    raise RequestError("unsupported", "%s of a %s node is not in this version of wol" % (op, os_name), EXIT_FAIL)
+
+
+def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo=None, query=None, clear=None):
+    """wol/1 cancel: cancel the shutdown or restart scheduled here (whoever
+    scheduled it), then clear the firmware's next start if it is set to
+    another OS of this machine. Returns the text of the answer."""
+    os_name = os_name or this_os()
+    power_on, boot_on = power_enabled()[0], boot_enabled()[0]
+    if not (power_on or boot_on):
+        raise RequestError("power-off", "shutdown, reboot and restarting into another OS are all turned off on this "
+                           "node (on that node: wol setup power on)", EXIT_FAIL)
+    if os_name in POSIX_POWER:
+        cancelled = posix_cancel(os_name, sudo, programs, query)
+    elif os_name == "windows":
+        cancelled = windows_cancel(power, programs)
+    else:
+        raise RequestError("unsupported", "cancel on a %s node is not in this version of wol" % os_name, EXIT_FAIL)
+    text = "cancelled the scheduled shutdown or restart" if cancelled else "nothing was scheduled"
+    if boot_on and os_name in ("linux", "windows"):
+        text += (clear or clear_next_start)(os_name, load_inv, me)
+    return text
 
 
 # ---- boot: restart into another OS of the same machine (what serve runs on its own machine) ----
@@ -1516,10 +1704,15 @@ def boot_switch_for(os_name):
 def boot_here(name, load_inv, me=None, os_name=None, switch=None):
     """Restart this machine into the OS of device <name> (load_inv: () -> the
     list). Returns the text of the answer; RequestError when it is not done."""
+    return (switch or boot_switch_for(os_name or this_os()))(_boot_target(name, load_inv, me))
+
+
+def _boot_target(name, load_inv, me=None):
+    """The boot entry name of device <name> if it is another OS of this
+    machine and restarting into it is turned on here; RequestError if not."""
     if not boot_enabled()[0]:                     # before anything else: nothing is run, nothing is read
         raise RequestError("boot-off", "restarting into another OS is turned off on this node (on that node: wol setup "
                            "boot on)", EXIT_FAIL)
-    os_name = os_name or this_os()
     me = self_name() if me is None else me
     if me is None:
         raise RequestError("local-setup", "this node has no name yet", EXIT_FAIL)
@@ -1534,11 +1727,55 @@ def boot_here(name, load_inv, me=None, os_name=None, switch=None):
     if own is None or (own["mac"], own["net"]) != (target["mac"], target["net"]):
         raise RequestError("not-this-machine", "%s is not another OS of this machine (%s): MAC and router differ%s"
                            % (name, me, "" if own else ", or %s is not a device in the list" % me))
-    return (switch or boot_switch_for(os_name))(target["boot"])
+    return target["boot"]
 
 
-# Linux: the firmware's list is read without root (efibootmgr), and only three fixed commands are run, through
-# `sudo -n` (never a password): set the next start to the number found, clear it again, restart. The sudoers lines
+def other_boot_names(load_inv, me=None):
+    """{boot entry name: device} of the other OSes of this machine in the list (empty if it cannot be read)."""
+    me = self_name() if me is None else me
+    try:
+        devs = live(load_inv(), "dev") if me else {}
+    except (InventoryError, LocalConfigError, OSError):
+        return {}
+    own = devs.get(me)
+    return {d["boot"]: n for n, d in devs.items()
+            if own and n != me and "boot" in d and (d["mac"], d["net"]) == (own["mac"], own["net"])}
+
+
+def clear_next_start(os_name, load_inv, me=None, query=None, power=None):
+    """After a cancel: clear the firmware's next start if it is set to
+    another OS of this machine. Returns what is added to the answer."""
+    names = other_boot_names(load_inv, me)
+    if not names:
+        return ""
+    try:
+        if os_name == "linux":
+            with _linux_boot_lock():
+                return _linux_clear_if_ours(names, query or run_query)
+        with _windows_boot_lock():
+            return _windows_clear_if_ours(names)
+    except RequestError as exc:
+        return "; the next start was not looked at (%s)" % exc
+
+
+def boot_now_here(name, load_inv, me=None, os_name=None, query=None, power=None, programs=None):
+    """wol/1 boot-now <device>: restart at once into <name>, only while the
+    next start is set to it and a restart is scheduled."""
+    boot = _boot_target(name, load_inv, me)
+    os_name = os_name or this_os()
+    if os_name == "linux":
+        with _linux_boot_lock():
+            return _linux_boot_now_locked(boot, query or run_query, power)
+    if os_name == "windows":
+        with _windows_boot_lock():
+            return _windows_boot_now_locked(boot, power, programs)
+    raise RequestError("unsupported", "restarting a %s node into another OS is not in this version of wol" % os_name,
+                       EXIT_FAIL)
+
+
+# Linux: the firmware's list is read without root (efibootmgr), and only fixed commands are run, through `sudo -n`
+# (never a password): set the next start to the number found, clear it again, restart in a minute, cancel that,
+# restart at once (only while the next start is set and a restart is scheduled: wol/1 boot-now). The sudoers lines
 # that allow them name that number as it is, with no wildcard (a wildcard in a sudoers argument also matches spaces
 # and so other options). Without those lines `sudo -n` fails at the first one and nothing has changed.
 EFIBOOTMGR = "/usr/bin/efibootmgr"
@@ -1561,8 +1798,10 @@ def parse_efibootmgr(text):
 
 
 def linux_boot_argvs(number):
-    """(set the next start, clear it, restart): the commands run through sudo -n."""
-    return [EFIBOOTMGR, "-q", "-n", number], [EFIBOOTMGR, "-q", "-N"], [SYSTEMCTL, "reboot"]
+    """(set the next start, clear it, restart at once, restart in a minute, cancel that): the commands run through
+    sudo -n."""
+    return ([EFIBOOTMGR, "-q", "-n", number], [EFIBOOTMGR, "-q", "-N"], [SYSTEMCTL, "reboot"],
+            posix_power_argv("linux", "reboot"), posix_power_argv("linux", "cancel"))
 
 
 def linux_sudoers_lines(numbers, user):
@@ -1637,7 +1876,20 @@ def _linux_boot_next_locked(boot, query, power, user):
     query = query or run_query
     env = dict(POSIX_PROGRAM_ENV)
     number = linux_boot_number(boot, query, refuse_pending=True)
-    set_next, clear_next, restart = linux_boot_argvs(number)
+    set_next, clear_next, _, restart, cancel = linux_boot_argvs(number)
+    # The restart is scheduled a minute ahead and can be cancelled: both have to be allowed before anything is set
+    # (the rule of wol 0.5 setup power allows the first, not the second).
+    try:
+        status, listing, _ = query([LINUX_SUDO, "-k", "-n", "-l"], env)
+    except RequestError:
+        status, listing = None, b""
+    allowed = sudo_nopasswd(listing.decode("utf-8", "replace")) if status == 0 else set()
+    missing = [argv for argv in (restart, cancel) if " ".join(argv) not in allowed]
+    if missing:
+        raise RequestError("boot-not-allowed", "sudo -n -l does not list %s for this account without a password. "
+                           "Nothing was changed. Add these lines on that node with sudo visudo -f %s: %s"
+                           % (" and ".join(" ".join(argv) for argv in missing), SUDOERS_FILE,
+                              " | ".join(linux_sudoers_lines([number], user or account_user()))), EXIT_FAIL)
     try:
         status, _, errtext = query([LINUX_SUDO, "-n"] + set_next, env)
     except RequestError as exc:                   # it did not end in time: it may have set the next start
@@ -1659,12 +1911,56 @@ def _linux_boot_next_locked(boot, query, power, user):
         note = _linux_failed_restart_note(query, clear_next, env, boot)
         raise RequestError(exc.code, "%s; %s" % (exc, note), exc.status) from exc
     if status == 0:
-        return "next start: %s (Boot%s); restarting" % (boot, number)
-    if status is None:                            # it may be restarting: the next start is left as it is
-        raise RequestError("power-unknown", "systemctl reboot had not ended after %.0fs; whether the restart is going "
-                           "to happen is not known (the next start is set to %s)" % (POWER_RUN_TIMEOUT, boot), EXIT_FAIL)
+        return "next start: %s (Boot%s); restarting in %d minute" % (boot, number, POSIX_POWER_DELAY)
+    if status is None:                            # it may be scheduled: the next start is left as it is
+        raise RequestError("power-unknown", "%s had not ended after %.0fs; whether the restart is going to happen is "
+                           "not known (the next start is set to %s)" % (" ".join(restart), POWER_RUN_TIMEOUT, boot),
+                           EXIT_FAIL)
     note = _linux_failed_restart_note(query, clear_next, env, boot)
-    raise RequestError("power-failed", "sudo -n systemctl reboot exited %d; %s" % (status, note), EXIT_FAIL)
+    raise RequestError("power-failed", "sudo -n %s exited %d; %s" % (" ".join(restart), status, note), EXIT_FAIL)
+
+
+_BOOT_NEXT_RE = re.compile(rb"(?m)^BootNext:[ \t]*([0-9A-Fa-f]{4})\r?$")
+
+
+def _linux_listing(query, env):
+    status, out, _ = query([EFIBOOTMGR], env)
+    if status != 0:
+        raise RequestError("query-failed", "efibootmgr exited %d" % status, EXIT_FAIL)
+    if len(out) >= QUERY_OUTPUT_LIMIT:
+        raise RequestError("query-failed", "efibootmgr output is too long to check all entries", EXIT_FAIL)
+    m = _BOOT_NEXT_RE.search(out)
+    return (m.group(1).decode().upper() if m else None), parse_efibootmgr(out.decode("utf-8", "replace"))
+
+
+def _linux_clear_if_ours(names, query):
+    env = dict(POSIX_PROGRAM_ENV)
+    next_start, entries = _linux_listing(query, env)
+    ours = [name for number, active, name in entries if number.upper() == next_start and name in names]
+    if next_start is None or not ours:
+        return ""                                 # not set, or set to something wol did not set: left alone
+    if _linux_clear_next(query, linux_boot_argvs("")[1], env):
+        return "; the next start (%s) was cleared" % ours[0]
+    return "; the next start is still set to %s (efibootmgr -q -N did not clear it)" % ours[0]
+
+
+def _linux_boot_now_locked(boot, query, power, scheduled=None):
+    env = dict(POSIX_PROGRAM_ENV)
+    number = linux_boot_number(boot, query)
+    next_start, _ = _linux_listing(query, env)
+    if next_start != number.upper():
+        raise RequestError("boot-not-pending", "the next start is not set to %s (Boot%s) now - cancelled? - so nothing "
+                           "was done at once" % (boot, number), EXIT_FAIL)
+    _refuse_unless_pending(posix_pending("linux", query, scheduled), "reboot")
+    restart = linux_boot_argvs(number)[2]
+    status = (power or run_power)([LINUX_SUDO, "-n"] + restart, env)
+    if status == 0:
+        return "restarting into %s now" % boot
+    if status is None:
+        raise RequestError("power-unknown", "systemctl reboot had not ended after %.0fs; whether the restart is "
+                           "happening now is not known" % POWER_RUN_TIMEOUT, EXIT_FAIL)
+    raise RequestError("power-failed", "sudo -n systemctl reboot exited %d; the restart in a minute is still "
+                       "scheduled" % status, EXIT_FAIL)
 
 
 def _linux_failed_restart_note(query, clear_next, env, boot):
@@ -1686,7 +1982,7 @@ def linux_boot_setup_text(me=None, load_inv=None, query=None, user=None):
     machine needs, with the boot entry numbers of its other OSes."""
     user = user or account_user()
     template = "\n".join("  " + line for line in linux_sudoers_lines(["NNNN"], user))
-    head = "This account also needs sudo to run three fixed commands without a password. Add with sudo visudo -f %s" \
+    head = "This account also needs sudo to run five fixed commands without a password. Add with sudo visudo -f %s" \
            % SUDOERS_FILE
     me = self_name() if me is None else me
     try:
@@ -1782,9 +2078,9 @@ def windows_boot_next(boot, encoding="oem"):
         return _windows_boot_next_locked(boot, encoding)
 
 
-def _windows_boot_next_locked(boot, encoding):
-    paths, env = system_programs("windows")
-    bcdedit = paths["bcdedit"]
+def _windows_firmware(bcdedit, env, encoding="oem"):
+    """(identifiers in the boot sequence - the next start, empty if none
+    is set -, entries, the label of descriptions) from bcdedit /enum firmware."""
     status, listing, _ = run_query([bcdedit, "/enum", "firmware"], env)
     if status != 0:
         raise RequestError("query-failed", "bcdedit /enum firmware exited %d; this account may need administrator "
@@ -1798,15 +2094,18 @@ def _windows_boot_next_locked(boot, encoding):
     # sequence only when a one-time boot is set. Continuation lines are ignored.
     if len(managers) != 1 or not managers[0] or not _BCD_BOOT_ID.fullmatch(managers[0][0]):
         raise RequestError("query-failed", "bcdedit did not show the firmware boot manager's display order", EXIT_FAIL)
-    if any(_BCD_BOOT_ID.fullmatch(value) for value in managers[0][1:]):
-        raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
+    sequence = [value.lower() for value in managers[0][1:] if _BCD_BOOT_ID.fullmatch(value)]
     # In the Windows Boot Manager's block, device and absolute path precede
     # the description. Learn its label there and use it in every block so
     # that application descriptions can look like paths or other BCD values.
     bootmgr = [fields for ident, fields in entries if ident.lower() == "{bootmgr}"]
     if len(bootmgr) != 1 or len(bootmgr[0]) < 3 or not bootmgr[0][1][1].startswith("\\"):
         raise RequestError("query-failed", "bcdedit did not show the Windows Boot Manager's description", EXIT_FAIL)
-    description = bootmgr[0][2][0]
+    return sequence, entries, bootmgr[0][2][0]
+
+
+def _windows_boot_ident(entries, description, boot):
+    """The identifier of the one firmware entry described exactly as boot."""
     found = [(ident, fields) for ident, fields in entries if ident.lower() != "{fwbootmgr}"
              and any(value == boot for _, value in fields)]
     if not found:
@@ -1817,6 +2116,16 @@ def _windows_boot_next_locked(boot, encoding):
     ident, fields = found[0]
     if [value for label, value in fields if label == description] != [boot]:
         raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (bcdedit)" % boot, EXIT_FAIL)
+    return ident
+
+
+def _windows_boot_next_locked(boot, encoding):
+    paths, env = system_programs("windows")
+    bcdedit = paths["bcdedit"]
+    sequence, entries, description = _windows_firmware(bcdedit, env, encoding)
+    if sequence:
+        raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
+    ident = _windows_boot_ident(entries, description, boot)
     try:
         status, _, _ = run_query([bcdedit, "/set", "{fwbootmgr}", "bootsequence", ident], env)
     except QueryTimeout as exc:
@@ -1826,12 +2135,12 @@ def _windows_boot_next_locked(boot, encoding):
         raise RequestError("boot-failed", "bcdedit /set exited %d; this account may need administrator privileges"
                            % status, EXIT_FAIL)
     try:
-        status = run_power(windows_power_argv(paths["power"], "reboot", BOOT_RESTART_DELAY), env)
+        status = run_power(windows_power_argv(paths["power"], "reboot"), env)
     except RequestError as exc:
         cleared = _windows_clear_next(run_query, bcdedit, env, boot)
         raise RequestError(exc.code, "%s; %s" % (exc, cleared), exc.status) from exc
     if status == 0:
-        return "next start: %s (%s); restarting" % (boot, ident)
+        return "next start: %s (%s); restarting in %d minute" % (boot, ident, POWER_DELAY // 60)
     if status is None:
         raise RequestError("power-unknown", "shutdown.exe had not ended after %.0fs; whether the restart is going "
                            "to happen is not known (the next start is set to %s)" % (POWER_RUN_TIMEOUT, boot), EXIT_FAIL)
@@ -1839,8 +2148,41 @@ def _windows_boot_next_locked(boot, encoding):
     raise RequestError("power-failed", "shutdown.exe exited %d; %s" % (status, cleared), EXIT_FAIL)
 
 
+def _windows_clear_if_ours(names, encoding="oem"):
+    paths, env = system_programs("windows")
+    sequence, entries, description = _windows_firmware(paths["bcdedit"], env, encoding)
+    ours = []
+    for name in names:
+        try:
+            if _windows_boot_ident(entries, description, name).lower() in sequence:
+                ours.append(name)
+        except RequestError:
+            pass
+    if not ours:
+        return ""                                 # not set, or set to something wol did not set: left alone
+    cleared = _windows_clear_next(run_query, paths["bcdedit"], env, ours[0])
+    return "; " + (cleared.replace("the next start was", "the next start (%s) was" % ours[0])
+                   if cleared.startswith("the next start was") else cleared)
+
+
+def _windows_boot_now_locked(boot, power=None, programs=None, encoding="oem"):
+    paths, env = (programs or system_programs)("windows")
+    sequence, entries, description = _windows_firmware(paths["bcdedit"], env, encoding)
+    ident = _windows_boot_ident(entries, description, boot)
+    if ident.lower() not in sequence:
+        raise RequestError("boot-not-pending", "the next start is not set to %s now - cancelled? - so nothing was done "
+                           "at once" % boot, EXIT_FAIL)
+    if not windows_cancel(power, programs):
+        _refuse_unless_pending(None, "reboot")
+    status = _windows_run(power, windows_power_argv(paths["power"], "reboot", 0), env, "the restart is happening now")
+    if status != 0:
+        raise RequestError("power-failed", "shutdown.exe exited %d after the restart in a minute was cancelled; the next "
+                           "start is still set to %s, and nothing is scheduled" % (status, boot), EXIT_FAIL)
+    return "restarting into %s now" % boot
+
+
 def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None,
-          os_name=None, query=None, power=None, programs=None, sudo=None, boot_switch=None):
+          os_name=None, query=None, power=None, programs=None, sudo=None, boot_switch=None, clear_next=None):
     """Entry point for the restricted key. Returns the exit status."""
     inv_path = inv_path or inventory_path()
 
@@ -1859,8 +2201,16 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
                   "".join("user %s %s\n" % user for user in users).encode("utf-8"))
         elif op in POWER_OPS:
             reply("OK " + power_here(op, os_name, power, programs, stdin, sudo))
+        elif op in NOW_OPS:
+            reply("OK " + now_here(op, os_name, power, programs, sudo, query))
+        elif op == "cancel":
+            reply("OK " + cancel_here(lambda: load_inventory_file(inv_path, now), None, os_name, power, programs, sudo,
+                                      query, clear_next))
         elif op == "boot":
             reply("OK " + boot_here(arg, lambda: load_inventory_file(inv_path, now), None, os_name, boot_switch))
+        elif op == "boot-now":
+            reply("OK " + boot_now_here(arg, lambda: load_inventory_file(inv_path, now), None, os_name, query, power,
+                                        programs))
         else:  # push
             data = _read_limited(stdin, MAX_INVENTORY_BYTES, PUSH_READ_TIMEOUT)
             try:
@@ -4231,11 +4581,11 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
-                                     a dual-boot PC may restart into the named OS without asking
+                                     a dual-boot PC: asks first, then the other OS restarts into it in a minute
        wol wake [-n] <name>          the same (needed when the name is a command word)
        wol list                      devices that can be woken (this node is marked)
        wol status [<name>]           up / down / no check; sends no magic packet
@@ -4244,8 +4594,10 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol add router|node|device    add an entry by answering questions (node: also sets that machine up;
                                      router: also how it is woken from outside, relay or its port forwarding)
        wol remove router|node|device <name>
-       wol shutdown <name>           turn off a node that is also a device (asks first)
+       wol shutdown <name>           turn off a node that is also a device (asks first; it goes down a minute
+                                     later: within it, Enter does it at once and Ctrl-C cancels it)
        wol reboot <name>             restart it and wait until it is back
+       wol cancel <name>             cancel the shutdown or restart scheduled on that node
        wol setup install DEST --os macos|windows|linux [--name wol|wol-next] [--replace]
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol setup power [on|off]      whether this node takes shutdown and reboot requests (off until turned on)
@@ -4755,8 +5107,150 @@ def _why_not(name, status, first, errtext):
     return "%s cannot be reached with the wol key (ssh exit %s)%s" % (name, status, ": " + last if last else "")
 
 
+class Window:
+    """The minute between a node's answer and the shutdown or restart it
+    scheduled. Called with (seconds, what): "elapsed", "now" (Enter) or
+    "cancel" (Ctrl-C). On a terminal it counts down and reads Enter;
+    otherwise it only sleeps, and Ctrl-C (SIGINT) still cancels."""
+
+    def __init__(self, interactive, out, sleep_fn=None, clock=None, stdin=None):
+        self.interactive, self.out = interactive, out
+        self.sleep_fn, self.clock = sleep_fn or time.sleep, clock or time.monotonic
+        self.stdin = stdin
+
+    def __call__(self, seconds, what):
+        try:
+            if not self.interactive:
+                self.sleep_fn(seconds)
+                return "elapsed"
+            self.out.write("%s in %ds. Press Enter to do it now, Ctrl-C to cancel it.\n" % (what, seconds))
+            start = self.clock()
+            while True:
+                left = seconds - (self.clock() - start)
+                if left <= 0:
+                    self.out.write("\r%s\r" % (" " * 20))
+                    self.out.flush()
+                    return "elapsed"
+                self.out.write("\r  %2ds left " % int(left + 0.999))
+                self.out.flush()
+                if self._enter(min(1.0, left)):
+                    self.out.write("\n")
+                    return "now"
+        except KeyboardInterrupt:
+            if self.interactive:
+                self.out.write("\n")
+            return "cancel"
+
+    def _enter(self, timeout):
+        """True if a line (Enter) was typed within timeout seconds."""
+        stdin = self.stdin or sys.stdin
+        if os.name == "nt":
+            import msvcrt
+            end = self.clock() + timeout
+            while self.clock() < end:
+                if msvcrt.kbhit() and msvcrt.getwch() in ("\r", "\n"):
+                    return True
+                time.sleep(0.05)
+            return False
+        import select
+        ready = select.select([stdin], [], [], timeout)[0]
+        if not ready:
+            return False
+        if stdin.readline() == "":                # end of input: nothing more will be typed
+            time.sleep(timeout)
+            return False
+        return True
+
+
+def _who_confirm(name, node, transport, ask, out, err, verb, question):
+    """Who is logged in on <name> (shown), then [Y/n] and, when anyone at
+    all is listed there - a locked or switched-away session included, and
+    sessions that could not be read -, the name typed as well. Returns
+    (go, whether the node takes shutdown and reboot), or None when who is
+    logged in could not be found out (then nothing goes on)."""
+    status, first, body, errtext = transport(node["ssh"], format_request("who"))
+    try:
+        if status != EXIT_OK:
+            raise ValueError("not ok")
+        users, unparsed, takes_it = parse_who_answer(first, body)
+    except ValueError:
+        err.write("wol: could not find out who is logged in on %s: %s\nnothing was sent to %s it\n"
+                  % (name, _why_not(name, status, first, errtext), verb))
+        return None
+    shown = ["%s (%s)" % (_clean(user), kind) for user, kind in users]
+    if unparsed:
+        shown.append("%d session(s) wol could not read" % unparsed)
+    out.write("logged in on %s: %s\n" % (name, ", ".join(shown)) if shown else "nobody is logged in on %s\n" % name)
+    if question is None:                          # the caller asks (after its own checks): confirm_go
+        return shown, takes_it
+    return confirm_go(name, shown, ask, verb, question), takes_it
+
+
+def confirm_go(name, shown, ask, verb, question):
+    """The [Y/n] (an empty answer is yes), then the name when anyone is listed."""
+    try:
+        go = ask(question).strip().lower() in ("", "y", "yes")
+    except EOFError:
+        go = False
+    if go and shown:
+        try:
+            typed = ask("Someone is logged in on %s. Programs there are closed without asking and unsaved work is lost. "
+                        "Type the name of the machine to %s (%s), or nothing to cancel: " % (name, verb, name)).strip()
+        except EOFError:
+            typed = ""
+        go = typed == name
+    return go
+
+
+def send_cancel(name, node, transport, out, err):
+    """wol/1 cancel to <name>. 0 if it cancelled or nothing was scheduled, 3 if not."""
+    status, first, _, errtext = transport(node["ssh"], format_request("cancel"))
+    if status == EXIT_OK and first.startswith("OK "):
+        out.write("%s: %s\n" % (name, _clean(first[3:])))
+        return EXIT_OK
+    err.write("wol: cancel: %s\n" % _why_not(name, status, first, errtext))
+    if first.startswith("ERR no-sudo-rule "):
+        err.write("     the sudo rule there may be from an older wol; run there: wol setup power on\n")
+    err.write("     what was scheduled there may still happen; look at it (wol status %s)\n" % name)
+    return EXIT_FAIL
+
+
+def send_now(name, node, transport, out, err, request):
+    """wol/1 shutdown-now|reboot-now|boot-now <device>. The machine may go
+    down before the answer is out: no answer is not taken as a failure.
+    True unless the node refused."""
+    status, first, _, errtext = transport(node["ssh"], request)
+    if status == EXIT_OK and first.startswith("OK "):
+        out.write("%s: %s\n" % (name, _clean(first[3:], BOOT_ANSWER_MAX)))
+        return True
+    if first.startswith("ERR ") or status == SSH_NOT_SENT:
+        err.write("wol: %s\n" % _why_not(name, status, first, errtext))
+        if first.startswith("ERR no-sudo-rule "):
+            err.write("     the sudo rule there may be from an older wol; run there: wol setup power on\n")
+        err.write("     what was scheduled there still happens when its minute is up, unless it was cancelled\n")
+        return False
+    out.write("(no answer from %s: it may be going down now)\n" % name)
+    return True
+
+
+def cancel_command(name, inv, me, out, err, transport=None):
+    """wol cancel <name>: cancel what is scheduled on node <name>."""
+    nodes = live(inv, "node")
+    if name not in nodes:
+        err.write("wol: cancel works on a node; %s is %s\n" % (name, "only a device" if name in live(inv, "dev") else
+                                                               "not in the inventory"))
+        return EXIT_USAGE
+    if name == me:
+        err.write("wol: %s is this node; wol does not schedule anything on the machine it runs on\n" % name)
+        return EXIT_USAGE
+    if not nodes[name]["accept"]:
+        err.write("wol: %s does not accept requests; it was not asked\n" % name)
+        return EXIT_FAIL
+    return send_cancel(name, nodes[name], transport or ssh_transport, out, err)
+
+
 def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=None, sleep_fn=None, clock=None,
-                  wait_seconds=None, sync_fn=None):
+                  wait_seconds=None, sync_fn=None, window=None):
     """wol shutdown|reboot <name>. Returns the exit status: 0 done or
     cancelled, 1 waited without seeing it go down (or come back), 2 not a
     thing this can be asked of, 3 it could not be asked or did not do it."""
@@ -4783,37 +5277,15 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
         return EXIT_FAIL
 
     # Who is logged in comes first, and without that answer nothing goes on: the check must not quietly drop out.
-    status, first, body, errtext = transport(node["ssh"], format_request("who"))
-    try:
-        if status != EXIT_OK:
-            raise ValueError("not ok")
-        users, unparsed, takes_it = parse_who_answer(first, body)
-    except ValueError:
-        err.write("wol: could not find out who is logged in on %s: %s\nnothing was sent to %s it\n"
-                  % (name, _why_not(name, status, first, errtext), op))
+    seen = _who_confirm(name, node, transport, ask, out, err, op, None)
+    if seen is None:
         return EXIT_FAIL
-    shown = ["%s (%s)" % (_clean(user), kind) for user, kind in users]
-    if unparsed:
-        shown.append("%d session(s) wol could not read" % unparsed)
-    out.write("logged in on %s: %s\n" % (name, ", ".join(shown)) if shown else "nobody is logged in on %s\n" % name)
+    shown, takes_it = seen
     if not takes_it:                              # said before anything is asked for or typed
         err.write("wol: %s has shutdown and reboot turned off. To turn them on, run on %s: wol setup power on\n"
                   "     %s was not asked to %s\n" % (name, name, name, op))
         return EXIT_FAIL
-    # First Y/n (an empty answer is yes); then, when anyone at all is listed there - a locked or switched-away session
-    # included, and sessions that could not be read - the name has to be typed as well.
-    try:
-        go = ask("%s %s? [Y/n]: " % (op.capitalize(), name)).strip().lower() in ("", "y", "yes")
-    except EOFError:
-        go = False
-    if go and shown:
-        try:
-            typed = ask("Someone is logged in on %s. Programs there are closed without asking and unsaved work is lost. "
-                        "Type the name of the machine to %s (%s), or nothing to cancel: " % (name, op, name)).strip()
-        except EOFError:
-            typed = ""
-        go = typed == name
-    if not go:
+    if not confirm_go(name, shown, ask, op, "%s %s? [Y/n]: " % (op.capitalize(), name)):
         out.write("cancelled; nothing was sent\n")
         return EXIT_OK
     # Going down can only be seen from here if the machine answers its check now, before it is asked.
@@ -4839,12 +5311,13 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
               if code == "power-unknown" or not first.startswith("ERR ") else ""))
         return EXIT_FAIL
     out.write("%s: %s\n" % (name, _clean(first[3:])))
-    if not check:
-        out.write("(no check for %s; not waiting)\n" % name)
-        return EXIT_OK
-    if not watched:
-        out.write("(%s did not answer its check from here before it was asked, so it cannot be watched going down; "
-                  "not waiting)\n" % name)
+    asked_at = clock()
+    window = window or Window(False, out, sleep_fn, clock)
+    unwatched = ("(no check for %s; not waiting)\n" % name if not check else
+                 "(%s did not answer its check from here before it was asked, so it cannot be watched going down; "
+                 "not waiting)\n" % name if not watched else "")
+    if unwatched and not window.interactive:      # nothing to see and nobody to press a key: as before
+        out.write(unwatched)
         return EXIT_OK
 
     def wait_until(up, what, needed):
@@ -4862,15 +5335,25 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
             sleep_fn(WAIT_INTERVAL)
         out.write("\n")
         return None
-    out.write("(%s starts going down %d seconds from now)\n" % (name, delay))
-    out.flush()
-    sleep_fn(delay)                               # it does not go down before that; a check that fails earlier is not it
+    if not window.interactive:
+        out.write("(%s starts going down %d seconds from now)\n" % (name, delay))
+        out.flush()
+    # It does not go down before the minute is up; a check that fails earlier is not it. Within it, Enter has it done
+    # at once and Ctrl-C cancels it.
+    choice = window(delay, "%s of %s" % (op.capitalize(), name))
+    if choice == "cancel":
+        return send_cancel(name, node, transport, out, err)
+    if choice == "now" and not send_now(name, node, transport, out, err, format_request(op + "-now")):
+        return EXIT_FAIL
+    if unwatched:
+        out.write(unwatched)
+        return EXIT_OK
     took = wait_until(False, "go down", DOWN_CHECKS)
     if took is None:                              # never seen down: nothing is said about a restart either
         err.write("wol: %s was still answering after %ds; whether it %s is not known.\n"
                   % (name, wait_seconds, "went down" if op == "shutdown" else "restarted"))
         return EXIT_TIMEOUT
-    out.write("%s is down (%ds after it was asked).\n" % (name, took + delay))
+    out.write("%s is down (%ds after it was asked).\n" % (name, int(clock() - asked_at)))
     if op == "shutdown":
         return EXIT_OK
     took = wait_until(True, "come back", 1)       # an answer is an answer: one is enough
@@ -4888,7 +5371,8 @@ def power_command(op, name, inv, me, ask, out, err, transport=None, check_fn=Non
 
 # Positional arguments each action takes: (fewest, most).
 _ACTION_ARGS = {"wake": (1, 1), "list": (0, 0), "status": (0, 1), "nodes": (0, 0), "edit": (0, 0), "help": (0, 0),
-                "version": (0, 0), "add": (1, 1), "remove": (2, 2), "shutdown": (1, 1), "reboot": (1, 1)}
+                "version": (0, 0), "add": (1, 1), "remove": (2, 2), "shutdown": (1, 1), "reboot": (1, 1),
+                "cancel": (1, 1)}
 
 
 # ---- one machine with more than one OS (dev "boot") ----
@@ -4918,7 +5402,8 @@ def other_oses(name, inv):
     return sorted(n for n, c in same.items() if checks.count(c) == 1)
 
 
-def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, clock, wait_seconds, sync_fn, out, err):
+def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, clock, wait_seconds, sync_fn, out, err,
+              ask=None, window=None):
     """wol <name> for a device that is one OS of a machine with others.
     Exit status as for any wake: 0 up (or sent, with -n), 1 not up in
     time, 3 could not be woken or the other OS was not restarted."""
@@ -4950,13 +5435,22 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
         return EXIT_OK
 
     def restart_into(other):
-        """Ask the node <other> to restart into <name>, then wait for <name>."""
+        """Ask the node <other> to restart into <name> - after the same
+        confirmation as a reboot -, then wait for <name>."""
         node = live(inv, "node").get(other)
         if node is None or not node["accept"]:
             err.write("wol: %s is up instead of %s (the same machine), and %s; it was not asked to restart\n"
                       % (other, name, "it is not a node" if node is None else "it does not accept requests"))
             return EXIT_FAIL
-        out.write("%s is up instead of %s (the same machine): asking %s to restart into %s\n" % (other, name, other, name))
+        out.write("%s is up instead of %s (the same machine).\n" % (other, name))
+        seen = _who_confirm(other, node, transport, ask or _no_answer, out, err, "restart",
+                            "Restart %s into %s? [Y/n]: " % (other, name))
+        if seen is None:
+            return EXIT_FAIL
+        if not seen[0]:
+            out.write("cancelled; %s was not asked to restart\n" % other)
+            return EXIT_FAIL
+        out.write("asking %s to restart into %s\n" % (other, name))
         out.flush()
         status, first, _, errtext = transport(node["ssh"], format_request("boot", name))
         if status == SSH_NOT_SENT or (status == 255 and not first and any(
@@ -4968,6 +5462,15 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
             return EXIT_FAIL
         if status == EXIT_OK and first.startswith("OK "):
             out.write("%s: %s\n" % (other, _clean(first[3:], BOOT_ANSWER_MAX)))
+            if not wait:
+                return EXIT_OK
+            # The restart is a minute away: Enter has it done at once, Ctrl-C cancels it (and the next start).
+            choice = (window or Window(False, out, sleep_fn, clock))(POWER_DELAY, "Restart of %s into %s" % (other, name))
+            if choice == "cancel":
+                send_cancel(other, node, transport, out, err)
+                return EXIT_FAIL                  # <name> is not up, whatever the cancel did
+            if choice == "now" and not send_now(other, node, transport, out, err, format_request("boot-now", name)):
+                return EXIT_FAIL
         elif first.startswith("ERR "):
             err.write("wol: %s refused: %s\n" % (other, _clean(first[4:], BOOT_ANSWER_MAX)))
             if first == OLD_VERSION_ANSWER:
@@ -5003,9 +5506,13 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
     return arrived() if first == name else restart_into(first)
 
 
+def _no_answer(prompt):
+    raise EOFError
+
+
 def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
          sync_fn=None, wake_fn=None, check_fn=None, sleep_fn=None, clock=None, wait_seconds=None, edit_fn=None,
-         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, transport_fn=None):
+         ask_fn=None, detect_fn=None, add_node_fn=None, node_keys_fn=None, transport_fn=None, window_fn=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
     stdout = stdout or sys.stdout
@@ -5017,6 +5524,12 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     clock = clock or time.monotonic
     wait_seconds = WAIT_SECONDS if wait_seconds is None else wait_seconds
     edit_fn = edit_fn or (lambda path, me: edit_inventory(path, me, err=stderr))
+    if window_fn is None:                         # Enter and the countdown only where someone types at a terminal
+        try:
+            typing = ask_fn is None and sys.stdin is not None and sys.stdin.isatty()
+        except (AttributeError, ValueError, OSError):
+            typing = False
+        window_fn = Window(typing, stdout, sleep_fn, None if typing else clock)
     ask_fn = ask_fn or input
     add_node_fn = add_node_fn or (lambda name: NodeSetup(self_name(), ask_fn, stdout, stderr, sync_fn=sync_fn).add_node(name))
     node_keys_fn = node_keys_fn or (lambda name, data: NodeSetup(self_name(), ask_fn, stdout, stderr,
@@ -5212,7 +5725,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         report = sync_fn()
         _print_sync_problems(report, stderr)
         inv = load_inventory_file(inventory_path())
-        me = self_name() if action in POWER_OPS else None
+        me = self_name() if action in POWER_OPS + ("cancel",) else None
     except InventoryError as exc:
         stderr.write("wol: local inventory: %s\n" % exc)
         return EXIT_FAIL
@@ -5224,8 +5737,10 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
         if me is None:                            # then "is it this node" cannot be answered
             stderr.write("wol: this node has no name yet (%s)\n" % os.path.join(config_dir(), "node"))
             return EXIT_FAIL
-        return power_command(action, name, inv, me, ask_fn, stdout, stderr, None, check_fn, sleep_fn, clock,
-                             wait_seconds, sync_fn)
+        return power_command(action, name, inv, me, ask_fn, stdout, stderr, transport_fn, check_fn, sleep_fn, clock,
+                             wait_seconds, sync_fn, window_fn)
+    if action == "cancel":
+        return cancel_command(name, inv, me, stdout, stderr, transport_fn)
 
     devs = live(inv, "dev")
     if name not in devs:
@@ -5238,7 +5753,7 @@ def main(argv=None, env=None, stdin=None, stdout=None, stderr=None,
     others = other_oses(name, inv)
     if others:                                    # one machine, more than one OS: it may have to be restarted into it
         return boot_wake(name, inv, others, wait, wake_fn, transport_fn or ssh_transport, check_fn, sleep_fn, clock,
-                         wait_seconds, sync_fn, stdout, stderr)
+                         wait_seconds, sync_fn, stdout, stderr, ask_fn, window_fn)
 
     status, log = wake_fn(name, inv)
     for line in log:

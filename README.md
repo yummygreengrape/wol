@@ -42,8 +42,10 @@ wol edit              edit networks, devices and nodes as a table
 wol add router        add a network: asks for its name, gateway IP and MAC, broadcast address, port, forwarding
 wol add device        add a device: asks for its name, MAC, router and what to check to see that it is up
 wol remove router|node|device <name>
-wol shutdown <name>   turn off a machine that is both a node and a device
+wol shutdown <name>   turn off a machine that is both a node and a device, a minute later
+                      (within that minute: Enter does it at once, Ctrl-C cancels it)
 wol reboot <name>     restart it and wait until it is back
+wol cancel <name>     cancel the shutdown or restart scheduled there
 wol help
 ```
 
@@ -52,7 +54,8 @@ wol help
 - [Using wol](docs/usage.md): terms, how a device is woken and how the list is synced, waking through port
   forwarding, waking a dual-boot PC into a chosen OS, and what has not been run on real machines yet.
 - [Adding nodes](docs/nodes.md): `wol add node`, setting a node up by hand, the PATH, and what a node's key can do.
-- [Shutdown and restart](docs/power.md): `wol shutdown` and `wol reboot`, who may ask, and the sudo rule on macOS and Linux.
+- [Shutdown and restart](docs/power.md): `wol shutdown`, `wol reboot` and `wol cancel`, the minute in between, who may
+  ask, and the sudo rule on macOS and Linux.
 - [Security model and recommendations](docs/security.md): why nodes talk over SSH, what that leaves open, and how
   to set nodes up safely. Read it before adding nodes.
 
@@ -80,15 +83,17 @@ wol 은 **여러 네트워크에 흩어진 장비를 어디서든 켜는 Wake-on
   `setup`·`help`·`--version` 을 뺀 명령은 실행할 때마다 닿는 노드와 먼저 동기화해요.
 - **밖에서 켜는 방식은 라우터마다 `relay`(기본값)와 `forward` 중에서 고릅니다.** `forward` 는 공유기의 공인 주소로도
   매직 패킷을 보내는데, 그 포트는 인터넷의 누구나 보낼 수 있고 장비 MAC 이 암호화 없이 지나가요(`docs/usage.md`).
-- **듀얼 부팅 PC 는 `wol <이름>` 으로 원하는 OS 로 켭니다.** 다른 OS 가 먼저 떠 있으면 묻지 않고 재시작을 요청하니
-  작업을 미리 저장해 주세요.
+- **듀얼 부팅 PC 는 `wol <이름>` 으로 원하는 OS 로 켭니다.** 다른 OS 가 먼저 떠 있으면 `wol reboot` 처럼 로그인한
+  사람을 보여 주고 확인받은 뒤 재시작을 요청해요. 재시작은 1분 뒤이고 그 안에 Enter 면 바로, Ctrl-C 면 취소예요.
 - **종료·재시작은 그 노드에서 `wol setup power on` 으로 켠 경우에만 받습니다.** 어느 OS 든 암호를 보내지 않아서, 켜
-  두면 wol 키를 가진 사람도 끌 수 있어요. 어느 OS 든 요청 1분 뒤에 꺼져요. Mac·Linux 에서는 이
-  명령이 `/etc/sudoers.d` 에 종료·재시작 두 명령만 암호 없이 허용하는 파일을 넣고, 끄면 지워요(`docs/power.md`).
+  두면 wol 키를 가진 사람도 끌 수 있어요. 어느 OS 든 요청 1분 뒤에 꺼지고, 그 1분 안에는 Enter 로 바로 실행하거나
+  Ctrl-C 로 취소해요. 나중에는 어느 노드에서든 `wol cancel <이름>` 으로 취소하는데, 사람이 직접 건 종료 예약도 함께
+  취소돼요. Mac·Linux 에서는 이 명령이 `/etc/sudoers.d` 에 1분 뒤·바로 종료와 재시작, 취소 다섯 명령만 암호 없이 허용하는
+  파일을 넣고, 끄면 지워요(`docs/power.md`).
 - **모든 노드는 똑같이 믿는 대상입니다.** 노드 하나를 장악당하면 모든 노드의 목록 항목이 바뀔 수 있어요. 노드는 직접
   관리하는 기기만 두고, wol 때문에 SSH 포트를 인터넷에 열지 말고 VPN 으로 닿게 해 주세요(`docs/security.md`).
 - **실제 장비에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번으로 새 노드를 처음부터 설정하는 과정, 실제
-  Mac·Linux 의 종료·재시작, 실제 공유기를 거친 포트포워딩이에요.
+  Mac·Linux 의 종료·재시작, 0.6 의 취소와 "바로", 실제 공유기를 거친 포트포워딩이에요.
 
 ## License / 라이선스
 

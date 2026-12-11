@@ -130,6 +130,8 @@ class _Base(unittest.TestCase):
 
     def power(self, argv, env):
         self.calls.append(("power", list(argv), dict(env)))
+        if isinstance(self.power_answer, list):   # one answer per run, in order
+            return self.power_answer.pop(0)
         return self.power_answer
 
     def serve(self, request, os_name="macos", session=None, win_values=WIN_VALUES):
@@ -286,6 +288,45 @@ class PowerTest(_Base):
         self.assertTrue(first.startswith("ERR power-unknown"), first)
         self.assertIn("not known", first)
 
+    def test_windows_cancel(self):
+        abort = ["C:\\Windows\\System32\\shutdown.exe", "/a"]
+        for answer, first in ((0, "OK cancelled the scheduled shutdown or restart"),
+                              (1116, "OK nothing was scheduled")):              # 1116: nothing was scheduled (measured)
+            self.calls.clear()
+            self.power_answer = answer
+            self.assertEqual(self.serve("wol/1 cancel", "windows")[:2], (wol.EXIT_OK, first))
+            self.assertEqual([argv for _, argv, _ in self.calls], [abort])
+        self.power_answer = 5
+        status, first, _ = self.serve("wol/1 cancel", "windows")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertTrue(first.startswith("ERR power-failed shutdown.exe /a exited 5"), first)
+
+    def test_windows_now_only_while_one_is_scheduled(self):
+        program = "C:\\Windows\\System32\\shutdown.exe"
+        for request, flag in (("wol/1 shutdown-now", "/s"), ("wol/1 reboot-now", "/r")):
+            self.calls.clear()
+            self.power_answer = [0, 0]                # /a: there was one; then the same with no delay
+            status, first, _ = self.serve(request, "windows")
+            self.assertEqual((status, first), (wol.EXIT_OK, "OK %s now" % request.split()[1][:-4]))
+            self.assertEqual([argv[:4] for _, argv, _ in self.calls], [[program, "/a"], [program, flag, "/t", "0"]])
+        self.calls.clear()
+        self.power_answer = [1116]                    # nothing scheduled: nothing happens at once
+        status, first, _ = self.serve("wol/1 shutdown-now", "windows")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertTrue(first.startswith("ERR nothing-pending no shutdown or restart is scheduled here"), first)
+        self.assertEqual([argv for _, argv, _ in self.calls], [[program, "/a"]])
+
+    def test_now_and_cancel_when_turned_off(self):
+        set_switch(False)
+        try:
+            for request in ("wol/1 shutdown-now", "wol/1 reboot-now", "wol/1 cancel"):
+                status, first, _ = self.serve(request, "windows")
+                self.assertTrue(first.startswith("ERR power-off"), (request, first))
+            self.assertEqual(self.calls, [])
+        finally:
+            set_switch(True)
+
+
 class RunnersTest(unittest.TestCase):
     """The two ways serve starts a program for who, shutdown and reboot, with real processes."""
 
@@ -432,6 +473,54 @@ def dev(n, check=True):
     return dict(DEV_PC, mac="00:00:5e:00:53:%02x" % n, check="tcp:192.0.2.%d:22" % n if check else "")
 
 
+class FakeWindow:
+    """The minute after the answer: what the person did within it."""
+
+    def __init__(self, choice, interactive=True):
+        self.choice, self.interactive, self.calls = choice, interactive, []
+
+    def __call__(self, seconds, what):
+        self.calls.append((seconds, what))
+        return self.choice
+
+
+@unittest.skipUnless(os.name == "posix", "reads the keyboard with select on a pipe")
+class WindowTest(unittest.TestCase):
+    """The countdown itself: Enter, Ctrl-C, the minute running out."""
+
+    def window(self, typed=None, interrupt_after=None):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, write_end)
+        stdin = os.fdopen(read_end, "r")
+        self.addCleanup(stdin.close)
+        if typed is not None:
+            os.write(write_end, typed)
+        t = {"now": 0.0, "calls": 0}
+
+        def clock():
+            t["calls"] += 1
+            if interrupt_after is not None and t["calls"] > interrupt_after:
+                raise KeyboardInterrupt
+            t["now"] += 0.5
+            return t["now"]
+        out = io.StringIO()
+        return wol.Window(True, out, clock=clock, stdin=stdin), out
+
+    def test_enter_ctrl_c_and_the_end_of_the_minute(self):
+        window, out = self.window(b"\n")
+        self.assertEqual(window(60, "Shutdown of pc"), "now")
+        self.assertIn("Shutdown of pc in 60s. Press Enter to do it now, Ctrl-C to cancel it.", out.getvalue())
+        window, _ = self.window(interrupt_after=3)
+        self.assertEqual(window(60, "Shutdown of pc"), "cancel")
+        window, out = self.window()
+        self.assertEqual(window(2, "Shutdown of pc"), "elapsed")               # select waits for real: 2 x up to 1s
+
+    def test_without_a_terminal_it_only_sleeps(self):
+        slept = []
+        self.assertEqual(wol.Window(False, io.StringIO(), slept.append)(60, "x"), "elapsed")
+        self.assertEqual(slept, [60])
+
+
 class CommandTest(unittest.TestCase):
     """`wol shutdown|reboot <name>` through main(), with a stand-in for the wol-key connection."""
 
@@ -461,6 +550,7 @@ class CommandTest(unittest.TestCase):
         self.who = (0, "OK who users 0 unparsed 0 power on", b"", "")
         self.answer = None                        # what the node says to shutdown / reboot (default: OK)
         self.states = []                          # what the check says, call by call; the last one repeats
+        self.transport_answers = {}               # answers to particular requests
 
     def tearDown(self):
         for p in reversed(self.patches):
@@ -473,6 +563,10 @@ class CommandTest(unittest.TestCase):
         self.environments.append("\n".join(list(os.environ) + list(os.environ.values())))    # what ssh would inherit
         if request == "wol/1 who":
             return self.who
+        if request in self.transport_answers:
+            return self.transport_answers[request]
+        if request == "wol/1 cancel":
+            return 0, "OK cancelled the scheduled shutdown or restart", b"", ""
         return self.answer or (0, "OK %s in 1 minute" % request.split()[1], b"", "")
 
     def check_fn(self, check):
@@ -483,7 +577,7 @@ class CommandTest(unittest.TestCase):
         self.events.append("sync")
         return []
 
-    def run_cli(self, argv, answers=(), wait_seconds=30):
+    def run_cli(self, argv, answers=(), wait_seconds=30, window=None):
         answers = list(answers)
         out, err = io.StringIO(), io.StringIO()
         t = {"now": 0.0}
@@ -503,7 +597,7 @@ class CommandTest(unittest.TestCase):
         real_out, real_err = io.StringIO(), io.StringIO()                       # (nothing may go around out and err)
         with contextlib.redirect_stdout(real_out), contextlib.redirect_stderr(real_err):
             status = wol.main(list(argv), stdout=out, stderr=err, sync_fn=self.sync_fn, ask_fn=ask, check_fn=self.check_fn,
-                              sleep_fn=sleep, clock=lambda: t["now"],
+                              sleep_fn=sleep, clock=lambda: t["now"], window_fn=window,
                               wait_seconds=wait_seconds, wake_fn=lambda *a: self.fail("woke something"))
         self.left = answers
         self.assertEqual([body for dest, request, body in self.sent if body], [])      # no request carries a body
@@ -535,6 +629,88 @@ class CommandTest(unittest.TestCase):
                 self.assertEqual(self.sleeps[0], 60)                            # nothing is looked at within the minute
                 self.assertIn("(%s starts going down 60 seconds from now)" % name, out)
                 self.assertIn("%s: %s in 1 minute" % (name, op), out)
+
+    def test_within_the_minute_ctrl_c_cancels_it(self):
+        for name in ("pc", "tux"):
+            self.sent.clear()
+            self.states = [True]
+            window = FakeWindow("cancel")
+            self.answer = None
+            status, out, err = self.run_cli(["shutdown", name], ["y"], window=window)
+            self.assertEqual((status, err), (wol.EXIT_OK, ""), name)
+            self.assertEqual(self.requests(), ["wol/1 who", "wol/1 shutdown", "wol/1 cancel"])
+            self.assertEqual(window.calls, [(60, "Shutdown of %s" % name)])
+            self.assertIn("%s: cancelled the scheduled shutdown or restart" % name, out)
+            self.assertNotIn("Waiting", out)
+
+    def test_a_cancel_that_does_not_work_says_so(self):
+        answers = {"wol/1 cancel": (3, "ERR no-sudo-rule sudo would need a password for it here", b"", "")}
+        self.transport_answers = answers
+        self.states = [True]
+        status, _, err = self.run_cli(["reboot", "mini"], ["y"], window=FakeWindow("cancel"))
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("mini refused: no-sudo-rule", err)
+        self.assertIn("run there: wol setup power on", err)
+        self.assertIn("may still happen", err)
+
+    def test_within_the_minute_enter_does_it_at_once(self):
+        self.states = [True, False, False]
+        status, out, err = self.run_cli(["shutdown", "pc"], ["y"], window=FakeWindow("now"))
+        self.assertEqual((status, err), (wol.EXIT_OK, ""))
+        self.assertEqual(self.requests(), ["wol/1 who", "wol/1 shutdown", "wol/1 shutdown-now"])
+        self.assertIn("pc is down", out)
+        self.assertEqual(self.sleeps, [3])                                      # no minute: watched at once
+        self.transport_answers = {"wol/1 reboot-now": (255, "", b"", "Connection closed by remote host")}
+        self.sent.clear()
+        self.states = [True, False, False, True]
+        status, out, err = self.run_cli(["reboot", "tux"], ["y"], window=FakeWindow("now"))
+        self.assertEqual((status, err), (wol.EXIT_OK, ""))                      # it went down before it could answer
+        self.assertIn("(no answer from tux: it may be going down now)", out)
+        self.transport_answers = {"wol/1 shutdown-now": (3, "ERR nothing-pending no shutdown or restart is scheduled "
+                                                            "here, so nothing was done at once", b"", "")}
+        self.sent.clear()
+        self.states = [True]
+        status, _, err = self.run_cli(["shutdown", "pc"], ["y"], window=FakeWindow("now"))
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("pc refused: nothing-pending", err)
+
+    def test_at_a_terminal_the_minute_is_offered_even_when_it_cannot_be_watched(self):
+        window = FakeWindow("elapsed")
+        status, out, _ = self.run_cli(["shutdown", "quiet"], ["y"], window=window)      # quiet: no check
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(window.calls, [(60, "Shutdown of quiet")])
+        self.assertIn("(no check for quiet; not waiting)", out)
+        window = FakeWindow("elapsed", interactive=False)                      # no terminal: as before, no minute
+        status, out, _ = self.run_cli(["shutdown", "quiet"], ["y"], window=window)
+        self.assertEqual(window.calls, [])
+        self.assertIn("(no check for quiet; not waiting)", out)
+
+    def test_ctrl_c_while_sleeping_the_minute_away_cancels_it(self):
+        def interrupted(seconds):
+            raise KeyboardInterrupt
+        self.states = [True]
+        out = io.StringIO()
+        window = wol.Window(False, out, interrupted)
+        status, _, _ = self.run_cli(["shutdown", "pc"], ["y"], window=window)
+        self.assertEqual(status, wol.EXIT_OK)
+        self.assertEqual(self.requests()[-1], "wol/1 cancel")
+
+    def test_wol_cancel(self):
+        status, out, err = self.run_cli(["cancel", "pc"])
+        self.assertEqual((status, err), (wol.EXIT_OK, ""))
+        self.assertEqual(self.requests(), ["wol/1 cancel"])
+        self.assertEqual(self.prompts, [])                                      # nothing is asked
+        for name, code, words in (("nas", wol.EXIT_USAGE, "only a device"), ("ghost", wol.EXIT_USAGE, "not in the inventory"),
+                                  ("laptop", wol.EXIT_USAGE, "is this node"), ("deaf", wol.EXIT_FAIL, "does not accept")):
+            self.sent.clear()
+            status, _, err = self.run_cli(["cancel", name])
+            self.assertEqual(status, code, name)
+            self.assertIn(words, err)
+            self.assertEqual(self.sent, [])
+        self.transport_answers = {"wol/1 cancel": (3, wol.OLD_VERSION_ANSWER, b"", "")}
+        status, _, err = self.run_cli(["cancel", "pc"])
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("older version", err)
 
     def test_a_check_that_fails_within_the_minute_is_not_the_node_going_down(self):
         self.answer, self.states = (0, "OK reboot in 1 minute", b"", ""), [True, True]
