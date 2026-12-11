@@ -338,6 +338,25 @@ class RootStepTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), [])
 
 
+@unittest.skipIf(os.name == "nt", "the file is looked at on macOS and Linux only")
+class FileLookTest(unittest.TestCase):
+    """What wol setup power off|power sees of the file before it asks sudo (off asks only when it may be there)."""
+
+    def test_absent_present_and_unknown(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "wol-power-alice")
+        self.assertEqual(wol._sudoers_file_look(path), "absent")
+        for make in (lambda: open(path, "w").close(), lambda: os.symlink(os.path.join(folder, "nowhere"), path)):
+            make()
+            self.assertEqual(wol._sudoers_file_look(path), "present")             # (a link, even a broken one, too)
+            os.remove(path)
+        if os.geteuid() != 0:                                                   # (root reads it anyway)
+            os.chmod(folder, 0)
+            self.addCleanup(os.chmod, folder, 0o700)
+            self.assertEqual(wol._sudoers_file_look(path), "unknown")
+
+
 class AccountStepTest(unittest.TestCase):
     """What `wol setup power on|off` does as the account (sudo and its listing are stand-ins)."""
 
@@ -377,7 +396,9 @@ class AccountStepTest(unittest.TestCase):
             self.rules = rules
             with self.assertRaises(wol.LocalConfigError) as caught:
                 self.on()
-            self.assertIn("sudo does not apply", str(caught.exception))
+            self.assertIn("cannot tell whether sudo applies" if rules is None else "sudo does not apply",
+                          str(caught.exception))
+            self.assertEqual("includedir" in str(caught.exception), rules is not None)   # a cause only when it is known
             self.assertIn("it was taken away again", str(caught.exception))
             self.assertEqual([argv[-1] for argv in self.ran], ["on", "off"])
         for word in (None, "different"):                                       # ... and when that does not work, it says so

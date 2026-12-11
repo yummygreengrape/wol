@@ -1327,8 +1327,9 @@ def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
             undone = ("; it was taken away again" if _power_sudoers_step("off", terminal) in ("removed", "absent") else
                       "; it could not be taken away again, so it may still let this account run the two commands "
                       "without a password (remove it by hand: sudo rm %s)" % path)
-        raise LocalConfigError("sudo does not apply %s (does /etc/sudoers read %s, with an includedir line?)%s; "
-                               "shutdown and reboot stay off" % (path, SUDOERS_DIR, undone))
+        raise LocalConfigError(("sudo does not apply %s (does /etc/sudoers read %s, with an includedir line?)" % (
+            path, SUDOERS_DIR) if applies is False else "sudo -n -l did not list what this account may run, so wol "
+            "cannot tell whether sudo applies %s" % path) + "%s; shutdown and reboot stay off" % undone)
     out.write("sudo rule: %s (%s)\n" % ("in place" if word == "placed" else "already in place", path))
 
 
