@@ -165,6 +165,12 @@ class ReceivingTest(unittest.TestCase):
             self.assertEqual(status, wol.EXIT_FAIL)
             self.assertTrue(out.startswith("ERR no-sudo-rule "), out)
             self.assertIn("a rule from an older wol has no cancel", out)
+        self.answer = (0, b"")                                                  # the schedule cannot be read: cancelled all
+        self.ran.clear()                                                        # the same
+        with mock.patch.object(wol, "posix_pending", mock.Mock(side_effect=wol.RequestError("query-failed", "x"))):
+            self.assertEqual(self.serve("wol/1 cancel", "linux"), (wol.EXIT_OK, "OK cancelled whatever shutdown or "
+                             "restart was scheduled (whether one was could not be read)\n"))
+        self.assertEqual([argv for argv, _ in self.ran], [["/usr/bin/sudo", "-n", "/usr/sbin/shutdown", "-c"]])
         self.answer = (1, b"sudo: unable to resolve host\n")                    # sudo itself, not pkill: not "nothing"
         self.assertTrue(self.serve("wol/1 cancel", "macos")[1].startswith("ERR power-failed"))
         set_switch(False)
@@ -382,10 +388,12 @@ class RootStepTest(unittest.TestCase):
     def test_a_replacement_that_visudo_does_not_accept_puts_the_05_file_back(self):
         old = wol.power_sudoers_text("macos", self.user, wol.RULE_OPS_05)
         for answers in ({5: 1}, {3: 1}):                                        # the file, or the whole configuration
+            if os.path.exists(self.path):
+                os.remove(self.path)
             with open(self.path, "wb") as fh:
                 fh.write(old)
             self.check_answers = answers
-            self.assertEqual(self.step("on"), (wol.EXIT_OK, "invalid\n"))
+            self.assertEqual(self.step("on"), (wol.EXIT_OK, "kept\n"))
             with open(self.path, "rb") as fh:
                 self.assertEqual(fh.read(), old)                                # shutdown and reboot keep working
             self.assertEqual(sorted(os.listdir(self.dir)), ["wol-power-" + self.user])
@@ -590,6 +598,18 @@ class AccountStepTest(unittest.TestCase):
         self.assertIn("does not let this account run them", out.getvalue())
         self.assertIn("the rule of wol 0.5", out.getvalue())
         self.assertIn("wol setup power on is run again here", out.getvalue())
+
+    def test_a_05_rule_that_was_kept_is_said_so(self):
+        self.words["on"] = "kept"
+        with self.assertRaises(wol.OldRuleKept) as cm:
+            self.on()
+        self.assertIn("the rule of wol 0.5 is in /etc/sudoers.d/wol-power-alice as before", str(cm.exception))
+
+    def test_a_broad_rule_lets_the_commands_too(self):
+        for listing in ("User alice may run:\n    (ALL) NOPASSWD: ALL\n", "User alice may run:\n    (ALL : ALL) NOPASSWD: ALL\n"):
+            self.assertTrue(wol.power_rule_applies("linux", listing), listing)
+        self.assertFalse(wol.power_rule_applies("linux", "User alice may run:\n    (ALL) ALL\n"))     # with a password
+        self.assertFalse(wol.power_rule_applies("linux", "User alice may run:\n    (bob) NOPASSWD: ALL\n"))
 
     def test_the_rule_of_05_is_replaced(self):
         self.words["on"] = "replaced"

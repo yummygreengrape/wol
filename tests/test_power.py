@@ -499,9 +499,9 @@ class WindowTest(unittest.TestCase):
 
         def clock():
             t["calls"] += 1
-            if interrupt_after is not None and t["calls"] > interrupt_after:
-                raise KeyboardInterrupt
-            t["now"] += 0.5
+            if interrupt_after is not None and t["calls"] == interrupt_after + 1:
+                raise KeyboardInterrupt                                         # once; then the minute runs out
+            t["now"] += 100 if interrupt_after is not None and t["calls"] > interrupt_after else 0.5
             return t["now"]
         out = io.StringIO()
         return wol.Window(True, out, clock=clock, stdin=stdin), out
@@ -514,6 +514,14 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(window(60, "Shutdown of pc"), "cancel")
         window, out = self.window()
         self.assertEqual(window(2, "Shutdown of pc"), "elapsed")               # select waits for real: 2 x up to 1s
+
+    def test_what_was_typed_before_the_countdown_is_thrown_away(self):
+        import termios
+        window, _ = self.window(b"\n")
+        flushed = []
+        with mock.patch.object(termios, "tcflush", lambda fd, which: flushed.append(which)):
+            window(2, "Shutdown of pc")
+        self.assertEqual(flushed, [termios.TCIFLUSH])
 
     def test_without_a_terminal_it_only_sleeps(self):
         slept = []

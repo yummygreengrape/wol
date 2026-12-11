@@ -41,7 +41,8 @@ when the node refused or could not be reached.
 What the node runs: Enter asks it for the same thing at once, which it does only while a shutdown or restart is
 scheduled there (Windows `shutdown /a`, then `shutdown /s` or `/r` with `/t 0`; macOS and Linux `shutdown -h now` or
 `-r now`, when `pgrep -x shutdown` finds the waiting `shutdown` on a Mac or `/run/systemd/shutdown/scheduled` is
-there on Linux, which on Linux also has to name the same kind). Otherwise it does nothing and says so: Enter cannot
+there on Linux; a Linux node refuses when that file names the other kind, and takes it when it names none or one
+wol does not know). Otherwise it does nothing and says so: Enter cannot
 turn a node off without its minute. A cancel runs Windows `shutdown /a`, macOS `pkill -x shutdown` (`man shutdown`:
 a scheduled shutdown is cancelled by ending its process), Linux `shutdown -c`. None of these can tell who scheduled
 the shutdown, so a cancel stops whatever shutdown or restart is scheduled there, also one that someone scheduled by

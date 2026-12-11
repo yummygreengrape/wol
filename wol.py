@@ -97,6 +97,10 @@ class LocalConfigError(InventoryError):
     """This node's own setup is missing or unusable (exit 3, not a usage error)."""
 
 
+class OldRuleKept(LocalConfigError):
+    """wol setup power on: the new sudo rule was not accepted and the one of wol 0.5 is still in place."""
+
+
 def now_ms():
     return int(time.time() * 1000)
 
@@ -1254,9 +1258,12 @@ def posix_cancel(os_name, sudo=None, programs=None, query=None, scheduled=None):
     """Cancel what is scheduled on a Mac or Linux node. True if something was."""
     if os_name == "macos":                        # pkill ends with 1 when no process matched
         return _posix_sudo("cancel", os_name, sudo, programs, "it was cancelled", "it was cancelled", nothing_status=1)
-    pending = posix_pending(os_name, query, scheduled)   # shutdown -c ends with 0 either way (systemd)
+    try:                                          # shutdown -c ends with 0 either way (systemd)
+        pending = posix_pending(os_name, query, scheduled)
+    except RequestError:                          # not known; the cancel is run all the same (a failed one keeps it)
+        pending = ""
     _posix_sudo("cancel", os_name, sudo, programs, "it was cancelled", "it was cancelled")
-    return pending is not None
+    return None if pending == "" else pending is not None
 
 
 def run_on_terminal(argv):
@@ -1285,10 +1292,11 @@ def sudo_nopasswd(rules):
     without a password, each as one string with single spaces. sudo may
     wrap a long entry onto indented lines, so the listing is read as one
     run of words: an entry is "(root) NOPASSWD: a, b, ..." up to the next
-    "(" that starts another entry."""
+    "(" that starts another entry. Run as root or as ALL (also "(ALL : ALL)");
+    a plain "ALL" among them lets every command (see sudo_lets)."""
     words = " ".join(rules.split())
     found = set()
-    for m in re.finditer(r"\(root\) NOPASSWD: (.*?)(?= \(|$)", words):
+    for m in re.finditer(r"\((?:root|ALL)(?: : [A-Za-z_][A-Za-z0-9_-]*)?\) NOPASSWD: (.*?)(?= \(|$)", words):
         found.update(command.strip() for command in m.group(1).split(", "))
     return found
 
@@ -1299,7 +1307,12 @@ def power_rule_applies(os_name, rules, ops=RULE_OPS):
     if rules is None:
         return None
     listed = sudo_nopasswd(rules)
-    return all(" ".join(posix_power_argv(os_name, op)) in listed for op in ops)
+    return all(sudo_lets(listed, posix_power_argv(os_name, op)) for op in ops)
+
+
+def sudo_lets(listed, argv):
+    """Whether the commands of sudo_nopasswd include argv: exactly, or as ALL."""
+    return "ALL" in listed or " ".join(argv) in listed
 
 
 def _sudoers_file_look(path):
@@ -1316,8 +1329,9 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
     place, or takes it away. Never touches a file that is not exactly what
     wol writes for that account (or what wol 0.5 wrote: that one is replaced
     by on and removed by off). Writes one word: placed, replaced, already,
-    different, removed, absent or invalid. (The two visudo checks are run
-    here, as root; nothing else is.)"""
+    different, removed, absent, invalid or kept (not accepted; the file of
+    0.5 was put back). (The two visudo checks are run here, as root;
+    nothing else is.)"""
     os_name, environ = os_name or this_os(), os.environ if environ is None else environ
     check = check or (lambda a: run_query(a, dict(POSIX_PROGRAM_ENV), timeout=30)[0])
     _need(argv in (["on"], ["off"]), "usage: wol setup power-sudoers on|off  (run by wol setup power, through sudo)")
@@ -1357,7 +1371,7 @@ def power_sudoers_root(argv, out, os_name=None, uid=None, environ=None, check=No
             _power_sudoers_put(path, old, True, check)
         elif put == "whole":
             os.unlink(path)
-        out.write("invalid\n")
+        out.write("kept\n" if replacing else "invalid\n")      # ("file": the old one was never touched)
         return EXIT_OK
     out.write("replaced\n" if replacing else "placed\n")
     return EXIT_OK
@@ -1403,7 +1417,7 @@ def _power_sudoers_step(action, terminal=None):
         [SUDO, sys.executable, "-I", os.path.abspath(__file__), "setup", "power-sudoers", action])
     word = text.strip()
     return word if status == 0 and word in ("placed", "replaced", "already", "different", "removed", "absent",
-                                            "invalid") else None
+                                            "invalid", "kept") else None
 
 
 def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
@@ -1423,6 +1437,9 @@ def power_sudoers_on(out, os_name, terminal=None, rules=None, exists=None):
               % (path, user, power_sudoers_rule(os_name)))
     out.flush()
     word = _power_sudoers_step("on", terminal)
+    if word == "kept":
+        raise OldRuleKept("visudo did not accept the new rule; the rule of wol 0.5 is in %s as before; shutdown and "
+                          "reboot stay off" % path)
     if word not in ("placed", "replaced", "already"):
         raise LocalConfigError({
             None: "sudo did not put %s in place (refused, or no password was given); nothing was changed" % path,
@@ -1677,7 +1694,8 @@ def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo
         cancelled = windows_cancel(power, programs)
     else:
         raise RequestError("unsupported", "cancel on a %s node is not in this version of wol" % os_name, EXIT_FAIL)
-    text = "cancelled the scheduled shutdown or restart" if cancelled else "nothing was scheduled"
+    text = {True: "cancelled the scheduled shutdown or restart", False: "nothing was scheduled",
+            None: "cancelled whatever shutdown or restart was scheduled (whether one was could not be read)"}[cancelled]
     if boot_on and os_name in ("linux", "windows"):
         text += (clear or clear_next_start)(os_name, load_inv, me)
     return text
@@ -1884,7 +1902,7 @@ def _linux_boot_next_locked(boot, query, power, user):
     except RequestError:
         status, listing = None, b""
     allowed = sudo_nopasswd(listing.decode("utf-8", "replace")) if status == 0 else set()
-    missing = [argv for argv in (restart, cancel) if " ".join(argv) not in allowed]
+    missing = [argv for argv in (restart, cancel) if not sudo_lets(allowed, argv)]
     if missing:
         raise RequestError("boot-not-allowed", "sudo -n -l does not list %s for this account without a password. "
                            "Nothing was changed. Add these lines on that node with sudo visudo -f %s: %s"
@@ -4916,6 +4934,11 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
                             raise
                         # Already on (an older wol turned it on, or the rule was removed since): the switch is left as
                         # it is, and requests are refused there while sudo would need a password.
+                        if isinstance(exc, OldRuleKept):
+                            raise LocalConfigError(str(exc).replace(
+                                "shutdown and reboot stay off", "the switch was already on and stays on: shutdown and "
+                                "reboot in a minute keep working through that rule, cancelling and doing it at once "
+                                "are refused (no-sudo-rule)")) from None
                         raise LocalConfigError(str(exc).replace(
                             "shutdown and reboot stay off", "the switch was already on and stays on, but shutdown and "
                             "reboot requests are refused (no-sudo-rule) until the rule is in place")) from None
@@ -5123,6 +5146,7 @@ class Window:
             if not self.interactive:
                 self.sleep_fn(seconds)
                 return "elapsed"
+            self._flush()                         # an Enter typed ahead (after [Y/n]) is not "now"
             self.out.write("%s in %ds. Press Enter to do it now, Ctrl-C to cancel it.\n" % (what, seconds))
             start = self.clock()
             while True:
@@ -5140,6 +5164,20 @@ class Window:
             if self.interactive:
                 self.out.write("\n")
             return "cancel"
+
+    def _flush(self):
+        """Throw away what was typed before the countdown began."""
+        stdin = self.stdin or sys.stdin
+        if os.name == "nt":
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+            return
+        import termios
+        try:
+            termios.tcflush(stdin.fileno(), termios.TCIFLUSH)
+        except (termios.error, OSError, ValueError, AttributeError):    # not a terminal (a pipe in the tests)
+            pass
 
     def _enter(self, timeout):
         """True if a line (Enter) was typed within timeout seconds."""
