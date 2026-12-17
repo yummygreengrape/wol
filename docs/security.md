@@ -58,9 +58,9 @@ What SSH does not settle, and what you should know before adding nodes:
 - **Leave `wol setup power` and `wol setup boot` off where you do not need them.** Both start off. On Windows,
   turning power on lets any wol key shut the machine down, on every OS. On Windows and Linux, turning boot on lets any wol key
   restart the PC into its other OS a minute later without anyone at the machine being asked, so unsaved work there
-  can be lost. Apart from the line wol
-  puts in place for `wol setup power on` and the lines it prints for `wol setup boot on`, do not give the account that the wol
-  key logs in as `NOPASSWD` in `sudo`.
+  can be lost. The receiving OS can also opt in to requests that change the UEFI default boot order with
+  `wol setup boot mode order`. Limit the wol account's `NOPASSWD` in `sudo` to the rules that wol installs or
+  prints for `wol setup power on`, `wol setup boot on` and, if you use it, `wol setup boot mode order`.
 - **Read every `authorized_keys` line before you answer `y`.** You can answer no and add the line yourself:
   `wol setup authorize <public key>` on the receiving node prints it.
 - **Keep the key file to its account.** Keep the node's home folder, and any backup of it, readable only by that

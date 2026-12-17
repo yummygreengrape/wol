@@ -1797,6 +1797,8 @@ def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo
             cancelled = cancel_power()
             pending = firmware.pending()
             if pending is not None:
+                if cancelled is not True:
+                    return _cancel_text(cancelled) + "; UEFI boot order kept because no pending restart was confirmed"
                 return _cancel_text(cancelled) + "; " + firmware.restore(*pending)
     else:
         cancelled = cancel_power()
@@ -2491,6 +2493,9 @@ def _linux_order_args(order):
 
 def linux_boot_order_setup_text():
     """Print only exact order writes for this switching pair and their rollbacks."""
+    user = sudoers_user(account_user())
+    if user is None:
+        raise RequestError("local-setup", "this account name cannot be used in a Wol sudoers rule", EXIT_FAIL)
     firmware = FirmwareBootOrder("linux")
     inv = load_inventory_file(inventory_path())
     me = self_name()
@@ -2508,7 +2513,6 @@ def linux_boot_order_setup_text():
         back = _promote_boot_order(first, self_ident)
         own_first = _promote_boot_order(order, self_ident)
         orders.update((first, back, own_first, _promote_boot_order(back, ident), _promote_boot_order(own_first, ident)))
-    user = account_user()
     return ("UEFI boot order requires these exact additional sudoers entries for %s (%s):\n" % (user, SUDOERS_FILE)
             + "".join("  %s ALL=(root) NOPASSWD: %s\n" % (user, " ".join(_linux_order_args(value)).replace(",", r"\,"))
                       for value in sorted(orders)))

@@ -1607,6 +1607,14 @@ class PersistentBootOrderTest(_Switches):
         self.assertNotIn("*", out.getvalue())
         self.assertEqual((self.writes, self.power_calls), ([], []))
 
+    def test_linux_mode_refuses_a_sudoers_user_alias(self):
+        self.use_os("linux")
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        with mock.patch.object(wol, "account_user", lambda: "ALL"):
+            with self.assertRaisesRegex(wol.RequestError, "account name"):
+                wol.setup_boot_mode(["order"], io.StringIO(), "linux")
+        self.assertEqual(wol.boot_mode(), "next")
+
     def test_both_os_paths_promote_and_cancel_with_a_verified_rollback(self):
         for os_name in ("linux", "windows"):
             with self.subTest(os=os_name):
@@ -1631,6 +1639,20 @@ class PersistentBootOrderTest(_Switches):
                 self.scheduled = False
                 self.assertEqual(self.run_request("cancel")[0], 0)
                 self.assertEqual(self.writes, [self.after])
+
+    def test_cancel_after_the_restart_is_committed_keeps_the_new_order(self):
+        for os_name in ("linux", "windows"):
+            with self.subTest(os=os_name):
+                self.use_os(os_name)
+                status, out = self.run_request("boot-order", b"now\n")
+                self.assertEqual(status, 0, out)
+                self.scheduled = False   # no longer abortable, but the boot ID has not changed yet
+                status, out = self.run_request("cancel")
+                self.assertEqual(status, 0, out)
+                self.assertIn("no pending restart was confirmed", out)
+                self.assertEqual(self.writes, [self.after])
+                self.boot_id += "x"
+                self.assertEqual(self.run_request("cancel")[0], 0)
 
     def test_failed_schedule_restores_and_uncertain_schedule_preserves(self):
         self.use_os("linux")
