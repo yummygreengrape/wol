@@ -1776,9 +1776,7 @@ def now_here(op, os_name=None, power=None, programs=None, sudo=None, query=None)
 
 
 def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo=None, query=None, clear=None):
-    """wol/1 cancel: cancel the shutdown or restart scheduled here (whoever
-    scheduled it), then clear the firmware's next start if it is set to
-    another OS of this machine. Returns the text of the answer."""
+    """Cancel the scheduled shutdown or restart, and undo its Wol boot selection when applicable."""
     os_name = os_name or this_os()
     power_on, boot_on = power_enabled()[0], boot_enabled()[0]
     if not (power_on or boot_on):
@@ -1798,11 +1796,12 @@ def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo
             if pending is not None and pending[2]:
                 raise RequestError("power-unknown", "immediate restart was requested; UEFI boot order was kept",
                                    EXIT_FAIL)
-            cancelled = cancel_power()
             if pending is not None:
+                cancelled = firmware.cancel() if os_name == "linux" else cancel_power()
                 if cancelled is not True:
                     return _cancel_text(cancelled) + "; UEFI boot order kept because no pending restart was confirmed"
                 return _cancel_text(cancelled) + "; " + firmware.restore(*pending[:2])
+            cancelled = cancel_power()
     else:
         cancelled = cancel_power()
     text = _cancel_text(cancelled)
@@ -1894,8 +1893,7 @@ def clear_next_start(os_name, load_inv, me=None, query=None, power=None):
 
 
 def boot_now_here(name, load_inv, me=None, os_name=None, query=None, power=None, programs=None):
-    """wol/1 boot-now <device>: restart at once into <name>, only while the
-    next start is set to it and a restart is scheduled."""
+    """Restart at once into <name> when it is the target of the scheduled switch."""
     boot = _boot_target(name, load_inv, me)
     os_name = os_name or this_os()
     if os_name in ("linux", "windows") and os.path.lexists(_boot_order_path()):
@@ -2345,6 +2343,10 @@ def _windows_boot_now_locked(boot, power=None, programs=None, encoding="oem"):
 
 _EFI_BOOT_ID = re.compile(r"[0-9A-F]{4}")
 _EFI_ORDER = re.compile(rb"(?m)^BootOrder:[ \t]*([0-9A-Fa-f]{4}(?:,[0-9A-Fa-f]{4})*)\r?$")
+_LOGIND_BUSCTL = ("/usr/bin/busctl", "--system", "--allow-interactive-authorization=no")
+_LOGIND_MANAGER = ("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager")
+_ORDER_CANCEL = (*_LOGIND_BUSCTL, "call", *_LOGIND_MANAGER, "CancelScheduledShutdown")
+_ORDER_PREPARING = (*_LOGIND_BUSCTL, "get-property", *_LOGIND_MANAGER, "PreparingForShutdown")
 
 
 def _require_next_mode():
@@ -2495,6 +2497,25 @@ class FirmwareBootOrder:
             argv = windows_power_argv(self.paths["power"], "reboot", 0 if immediate else POWER_DELAY)
         return self.power(argv, self.env)
 
+    def cancel(self):
+        """Ask logind whether the Linux timer was cancelled and whether shutdown is already in progress."""
+        status, out, _ = self.query([LINUX_SUDO, "-n", *_ORDER_CANCEL], self.env)
+        result = out.strip()
+        if status != 0 or result not in (b"b true", b"b false"):
+            raise RequestError("power-unknown", "logind did not confirm cancellation; UEFI boot order was kept", EXIT_FAIL)
+        if result == b"b false":
+            return False
+        # A scheduled action can still be recorded after the timer started the shutdown job. Cancelling that
+        # record does not stop the job; PreparingForShutdown remains set while the job is active.
+        self.require_not_preparing()
+        return True
+
+    def require_not_preparing(self):
+        status, out, _ = self.query(list(_ORDER_PREPARING), self.env)
+        if status != 0 or out.strip() != b"b false":
+            raise RequestError("power-unknown", "cannot rule out an in-progress restart; UEFI boot order was kept",
+                               EXIT_FAIL)
+
 
 def _linux_order_args(order):
     return [EFIBOOTMGR, "-q", "-o", ",".join(order)]
@@ -2522,9 +2543,9 @@ def linux_boot_order_setup_text():
         back = _promote_boot_order(first, self_ident)
         own_first = _promote_boot_order(order, self_ident)
         orders.update((first, back, own_first, _promote_boot_order(back, ident), _promote_boot_order(own_first, ident)))
+    commands = [_ORDER_CANCEL, *(_linux_order_args(value) for value in sorted(orders))]
     return ("UEFI boot order requires these exact additional sudoers entries for %s (%s):\n" % (user, SUDOERS_FILE)
-            + "".join("  %s ALL=(root) NOPASSWD: %s\n" % (user, " ".join(_linux_order_args(value)).replace(",", r"\,"))
-                      for value in sorted(orders)))
+            + "".join("  %s ALL=(root) NOPASSWD: %s\n" % (user, " ".join(argv).replace(",", r"\,")) for argv in commands))
 
 
 def setup_boot_mode(argv, out, os_name=None):
@@ -2549,7 +2570,7 @@ def setup_boot_mode(argv, out, os_name=None):
 
 
 def _check_linux_order_permissions(firmware, before, after):
-    required = [posix_power_argv("linux", "reboot"), posix_power_argv("linux", "cancel"), [SYSTEMCTL, "reboot"]]
+    required = [posix_power_argv("linux", "reboot"), _ORDER_CANCEL, [SYSTEMCTL, "reboot"]]
     if before != after:
         required += [_linux_order_args(after), _linux_order_args(before)]
     status, listing, _ = firmware.query([LINUX_SUDO, "-k", "-n", "-l"], firmware.env)
@@ -2573,10 +2594,15 @@ def boot_order_here(name, load_inv, os_name, query=None, power=None, programs=No
         before, ident = firmware.read(boot)
         after = _promote_boot_order(before, ident)
         if os_name == "linux":
+            firmware.require_not_preparing()
             _check_linux_order_permissions(firmware, before, after)
-        if firmware.read(boot) != (before, ident):
-            raise RequestError("boot-order-conflict", "the UEFI boot order changed before the switch", EXIT_FAIL)
         firmware.record(before, after)
+        try:
+            if firmware.read(boot) != (before, ident):
+                raise RequestError("boot-order-conflict", "the UEFI boot order changed before the switch", EXIT_FAIL)
+        except RequestError:
+            firmware.finish()                    # no firmware write was attempted
+            raise
         try:
             if before != after:
                 firmware.change(after)
@@ -6126,7 +6152,7 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
             if not wait:
                 held.close()
                 return EXIT_OK
-            # The restart is a minute away: Enter has it done at once, Ctrl-C cancels it (and the next start).
+            # Enter restarts now; Ctrl-C cancels the scheduled restart and its boot selection.
             choice = (window or Window(False, out, sleep_fn, clock))(POWER_DELAY, "Restart of %s into %s" % (other, name))
             if choice == "cancel":
                 send_cancel(other, node, held.transport, out, err)

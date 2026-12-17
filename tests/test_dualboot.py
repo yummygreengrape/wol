@@ -1504,6 +1504,7 @@ class PersistentBootOrderTest(_Switches):
         self.scheduled, self.boot_id = False, "a"
         self.reboot_status, self.one_time = 0, False
         self.immediate_status = 0
+        self.cancel_at_expiry = None
         self.sudo_allows_orders = True
         self.linux_before = ("0002", "0000", "0001")
         self.windows_before = ("{bootmgr}", BCD_ID, "{87654321-4321-4321-4321-cba987654321}")
@@ -1549,12 +1550,18 @@ class PersistentBootOrderTest(_Switches):
             self.assertIn(original, listing)
             return 0, listing.replace(original, revised).encode("ascii"), b""
         if argv == [wol.LINUX_SUDO, "-k", "-n", "-l"]:
-            exact = [wol.posix_power_argv("linux", "reboot"), wol.posix_power_argv("linux", "cancel"),
-                     [wol.SYSTEMCTL, "reboot"]]
+            exact = [wol.posix_power_argv("linux", "reboot"), wol._ORDER_CANCEL, [wol.SYSTEMCTL, "reboot"]]
             if self.sudo_allows_orders:
                 exact += [wol._linux_order_args(self.before), wol._linux_order_args(self.after)]
             listing = "\n".join("    (root) NOPASSWD: " + " ".join(cmd).replace(",", r"\,") for cmd in exact)
             return 0, listing.encode("ascii"), b""
+        if argv == [wol.LINUX_SUDO, "-n", *wol._ORDER_CANCEL]:
+            pending, self.scheduled = self.scheduled, False
+            if self.cancel_at_expiry == "gone":
+                pending = False
+            return 0, b"b true\n" if pending else b"b false\n", b""
+        if argv == list(wol._ORDER_PREPARING):
+            return 0, b"b true\n" if self.cancel_at_expiry == "started" else b"b false\n", b""
         if argv[:5] == [wol.LINUX_SUDO, "-n", wol.EFIBOOTMGR, "-q", "-o"]:
             self.order = tuple(argv[5].split(","))
         elif argv[:4] == ["bcdedit.exe", "/set", "{fwbootmgr}", "displayorder"]:
@@ -1608,6 +1615,7 @@ class PersistentBootOrderTest(_Switches):
         self.assertEqual(wol.boot_mode(), "order")
         self.assertIn(r"/usr/bin/efibootmgr -q -o 0002\,0000\,0001", out.getvalue())
         self.assertIn(r"/usr/bin/efibootmgr -q -o 0000\,0002\,0001", out.getvalue())
+        self.assertIn(" ".join(wol._ORDER_CANCEL), out.getvalue())
         self.assertNotIn("*", out.getvalue())
         self.assertEqual((self.writes, self.power_calls), ([], []))
 
@@ -1700,6 +1708,34 @@ class PersistentBootOrderTest(_Switches):
         self.assertFalse(self.scheduled)
         self.assertEqual(self.writes, [self.after])
 
+    def test_linux_cancel_racing_the_restart_deadline_does_not_restore(self):
+        for where, expected in (("gone", "no pending restart was confirmed"), ("started", "in-progress restart")):
+            with self.subTest(where=where):
+                self.use_os("linux")
+                self.assertEqual(self.run_request("boot-order")[0], 0)
+                self.cancel_at_expiry = where
+                _, out = self.run_request("cancel")
+                self.assertIn(expected, out)
+                self.assertEqual(self.writes, [self.after])
+                self.boot_id += "x"
+                self.assertEqual(self.run_request("cancel")[0], 0)
+
+    def test_windows_rechecks_firmware_after_acquiring_the_boot_identifier(self):
+        self.use_os("windows")
+        external_order = (self.before[2], self.before[0], self.before[1])
+
+        def other_writer(firmware):
+            self.order = external_order
+            return self.boot_id
+
+        with mock.patch.object(wol.FirmwareBootOrder, "boot_id", other_writer):
+            status, out = self.run_request("boot-order")
+        self.assertEqual(status, wol.EXIT_FAIL, out)
+        self.assertIn("UEFI boot order changed before the switch", out)
+        self.assertEqual(self.order, external_order)
+        self.assertEqual((self.writes, self.power_calls), ([], []))
+        self.assertFalse(os.path.lexists(wol._boot_order_path()))
+
     def test_no_firmware_write_when_request_policy_permissions_or_boot_next_conflict(self):
         for os_name in ("linux", "windows"):
             with self.subTest(os=os_name):
@@ -1711,6 +1747,9 @@ class PersistentBootOrderTest(_Switches):
                 if os_name == "linux":
                     self.sudo_allows_orders = False
                     self.assertIn("ERR boot-not-allowed", self.run_request("boot-order")[1])
+                    self.cancel_at_expiry = "started"
+                    self.assertIn("in-progress restart", self.run_request("boot-order")[1])
+                    self.cancel_at_expiry = None
                 wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
                 self.assertIn("ERR boot-mode-changed", self.run_request("boot-order")[1])
                 self.assertEqual((self.writes, self.power_calls), ([], []))
