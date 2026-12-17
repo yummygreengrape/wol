@@ -2574,7 +2574,7 @@ def _check_linux_order_permissions(firmware, before, after):
     if before != after:
         required += [_linux_order_args(after), _linux_order_args(before)]
     status, listing, _ = firmware.query([LINUX_SUDO, "-k", "-n", "-l"], firmware.env)
-    allowed = (sudo_nopasswd(listing.decode("utf-8", "replace").replace(r"\,", ","))
+    allowed = (sudo_nopasswd(listing.decode("utf-8", "replace").replace(r"\,", ",").replace(r"\=", "="))
                if status == 0 and len(listing) < QUERY_OUTPUT_LIMIT else set())
     if any(not sudo_lets(allowed, argv) for argv in required):
         raise RequestError("boot-not-allowed", "the exact sudo permissions for setting and restoring this boot order "

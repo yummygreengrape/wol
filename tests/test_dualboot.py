@@ -529,7 +529,8 @@ class FakeLinux:
         return self.reboot_status
 
     def boot(self, name="Windows Boot Manager"):
-        with mock.patch.object(wol, "_linux_boot_lock", contextlib.nullcontext):
+        with mock.patch.object(wol, "_linux_boot_lock", contextlib.nullcontext), \
+                mock.patch.object(wol, "boot_mode", lambda: "next"):
             return wol.linux_boot_next(name, query=self.query, power=self.power, user="someone")
 
 
@@ -1553,7 +1554,8 @@ class PersistentBootOrderTest(_Switches):
             exact = [wol.posix_power_argv("linux", "reboot"), wol._ORDER_CANCEL, [wol.SYSTEMCTL, "reboot"]]
             if self.sudo_allows_orders:
                 exact += [wol._linux_order_args(self.before), wol._linux_order_args(self.after)]
-            listing = "\n".join("    (root) NOPASSWD: " + " ".join(cmd).replace(",", r"\,") for cmd in exact)
+            listing = "\n".join("    (root) NOPASSWD: " + " ".join(cmd).replace(",", r"\,").replace("=", r"\=")
+                                for cmd in exact)
             return 0, listing.encode("ascii"), b""
         if argv == [wol.LINUX_SUDO, "-n", *wol._ORDER_CANCEL]:
             pending, self.scheduled = self.scheduled, False
