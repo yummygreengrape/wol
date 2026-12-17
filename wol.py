@@ -763,9 +763,12 @@ def self_name():
 #                         entry, with a UEFI boot entry). Only if that was
 #                         turned on on it (`wol setup boot on`, a switch of
 #                         its own, apart from the one for shutdown and
-#                         reboot). The next start only: the boot order kept
-#                         by the firmware is not changed. macOS answers
-#                         "ERR unsupported"
+#                         reboot). This request selects the next start only.
+#   wol/1 boot-mode <device> reports the receiver's configured choice for
+#                         this target. An old receiver rejects this query.
+#   wol/1 boot-order <device> restarts into another OS and makes it the UEFI
+#                         default, only on an opted-in receiver. Like boot,
+#                         it can hold the connection for "now" or "cancel".
 #
 # An older wol answers who, shutdown, reboot (before 0.2) and boot (before
 # 0.4) with "ERR bad-request not a wol request".
@@ -785,13 +788,13 @@ SSH_NOT_SENT = 254     # the client failed before opening an SSH connection for 
 EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE, EXIT_FAIL, EXIT_VERSION = 0, 1, 2, 3, 4
 
 _REQ_VERSION_RE = re.compile(r"wol/([0-9]{1,3})(?: |\Z)")
-_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot|boot|cancel|shutdown-now|reboot-now|boot-now)"
+_REQ_RE = re.compile(r"wol/1 (wake|pull|push|who|shutdown|reboot|boot|boot-mode|boot-order|cancel|shutdown-now|reboot-now|boot-now)"
                      r"(?: ([A-Za-z0-9][A-Za-z0-9._-]{0,62}))?")
-NAMED_OPS = ("wake", "boot", "boot-now")     # the requests that name a device
+NAMED_OPS = ("wake", "boot", "boot-mode", "boot-order", "boot-now")
 # A shutdown, reboot or boot request that ends with " hold" (0.6) keeps its connection for the minute it schedules:
 # the node then reads one line on it, "now" or "cancel". A Mac or Linux node refuses new logins as soon as a
 # shutdown is scheduled (nologin, `man shutdown`), so within that minute no new connection gets through.
-HOLD_OPS = ("shutdown", "reboot", "boot")
+HOLD_OPS = ("shutdown", "reboot", "boot", "boot-order")
 HOLD_WORDS = {b"now": "now", b"cancel": "cancel"}
 
 
@@ -826,7 +829,8 @@ def parse_request_full(text):
         raise RequestError("bad-request", "not a wol request")
     op, arg = m.group(1), m.group(2)
     if (op in NAMED_OPS) != (arg is not None):
-        raise RequestError("bad-request", "wake, boot and boot-now need exactly one device name; the other requests take none")
+        raise RequestError("bad-request", "%s need exactly one device name; the other requests take none"
+                           % ", ".join(NAMED_OPS))
     return op, arg, hold
 
 
@@ -1108,6 +1112,51 @@ def power_flag_path():
 
 def boot_flag_path():
     return switch_path("boot")
+
+
+BOOT_MODES = ("next", "order")
+
+
+def boot_local_path(name):
+    parent = os.path.dirname(boot_flag_path())
+    if not parent:
+        raise RequestError("local-setup", "cannot find this account's Wol configuration directory", EXIT_FAIL)
+    return os.path.join(parent, name)
+
+
+def boot_mode():
+    path = boot_local_path("boot-mode")
+    try:
+        info = _stat_or_none(path, os.lstat)
+        if info is None:
+            return "next"
+        if stat.S_ISREG(info.st_mode):
+            with open(path, "rb") as fh:
+                raw = fh.read(16)
+            for mode in BOOT_MODES:
+                if raw == (mode + "\n").encode("ascii"):
+                    return mode
+    except OSError as exc:
+        raise RequestError("local-setup", "cannot read the local boot mode (%s)" % type(exc).__name__, EXIT_FAIL) from exc
+    raise RequestError("local-setup", "invalid local boot mode; set it with wol setup boot mode", EXIT_FAIL)
+
+
+def write_boot_setting(path, data):
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".boot-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError as exc:
+        raise RequestError("local-setup", "cannot save the local boot setting (%s)" % type(exc).__name__, EXIT_FAIL) from exc
 
 
 def power_look(path=None):
@@ -1735,17 +1784,31 @@ def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo
     if not (power_on or boot_on):
         raise RequestError("power-off", "shutdown, reboot and restarting into another OS are all turned off on this "
                            "node (on that node: wol setup power on)", EXIT_FAIL)
-    if os_name in POSIX_POWER:
-        cancelled = posix_cancel(os_name, sudo, programs, query)
-    elif os_name == "windows":
-        cancelled = windows_cancel(power, programs)
-    else:
+    def cancel_power():
+        if os_name in POSIX_POWER:
+            return posix_cancel(os_name, sudo, programs, query)
+        if os_name == "windows":
+            return windows_cancel(power, programs)
         raise RequestError("unsupported", "cancel on a %s node is not in this version of wol" % os_name, EXIT_FAIL)
-    text = {True: "cancelled the scheduled shutdown or restart", False: "nothing was scheduled",
-            None: "cancelled whatever shutdown or restart was scheduled (whether one was could not be read)"}[cancelled]
+
+    if os_name in ("linux", "windows") and (os.path.lexists(_boot_order_path()) or boot_mode() == "order"):
+        with _order_lock(os_name):
+            firmware = FirmwareBootOrder(os_name, query, power, programs)
+            cancelled = cancel_power()
+            pending = firmware.pending()
+            if pending is not None:
+                return _cancel_text(cancelled) + "; " + firmware.restore(*pending)
+    else:
+        cancelled = cancel_power()
+    text = _cancel_text(cancelled)
     if boot_on and os_name in ("linux", "windows"):
         text += (clear or clear_next_start)(os_name, load_inv, me)
     return text
+
+
+def _cancel_text(cancelled):
+    return {True: "cancelled the scheduled shutdown or restart", False: "nothing was scheduled",
+            None: "cancelled whatever shutdown or restart was scheduled (whether one was could not be read)"}[cancelled]
 
 
 # ---- boot: restart into another OS of the same machine (what serve runs on its own machine) ----
@@ -1769,7 +1832,9 @@ def boot_switch_for(os_name):
 def boot_here(name, load_inv, me=None, os_name=None, switch=None):
     """Restart this machine into the OS of device <name> (load_inv: () -> the
     list). Returns the text of the answer; RequestError when it is not done."""
-    return (switch or boot_switch_for(os_name or this_os()))(_boot_target(name, load_inv, me))
+    boot = _boot_target(name, load_inv, me)
+    _require_next_mode()
+    return (switch or boot_switch_for(os_name or this_os()))(boot)
 
 
 def _boot_target(name, load_inv, me=None):
@@ -1828,6 +1893,12 @@ def boot_now_here(name, load_inv, me=None, os_name=None, query=None, power=None,
     next start is set to it and a restart is scheduled."""
     boot = _boot_target(name, load_inv, me)
     os_name = os_name or this_os()
+    if os_name in ("linux", "windows") and os.path.lexists(_boot_order_path()):
+        with _order_lock(os_name):
+            firmware = FirmwareBootOrder(os_name, query, power, programs)
+            pending = firmware.pending()
+            if pending is not None:
+                return boot_order_now(boot, firmware, pending, programs)
     if os_name == "linux":
         with _linux_boot_lock():
             return _linux_boot_now_locked(boot, query or run_query, power)
@@ -1886,15 +1957,14 @@ def account_user():
 
 def linux_boot_number(boot, query=None, refuse_pending=False):
     """The number of the one active firmware boot entry named exactly boot."""
-    status, out, _ = (query or run_query)([EFIBOOTMGR], dict(POSIX_PROGRAM_ENV))
-    if status != 0:
-        raise RequestError("query-failed", "efibootmgr exited %d (is this machine started by UEFI?)" % status, EXIT_FAIL)
-    if len(out) >= QUERY_OUTPUT_LIMIT:
-        raise RequestError("query-failed", "efibootmgr output is too long to check all entries", EXIT_FAIL)
-    if refuse_pending and re.search(rb"(?m)^BootNext:[ \t]*[0-9A-Fa-f]{4}\r?$", out):
+    out = _linux_firmware_output(query or run_query, dict(POSIX_PROGRAM_ENV))
+    if refuse_pending and _BOOT_NEXT_RE.search(out):
         raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
-    found = [(number, active) for number, active, name in parse_efibootmgr(out.decode("utf-8", "replace"))
-             if name == boot]
+    return _linux_boot_ident(parse_efibootmgr(out.decode("utf-8", "replace")), boot)
+
+
+def _linux_boot_ident(entries, boot):
+    found = [(number, active) for number, active, name in entries if name == boot]
     if not found:
         raise RequestError("no-boot-entry", "the firmware has no boot entry named %s (efibootmgr)" % boot, EXIT_FAIL)
     if len(found) > 1:
@@ -1934,6 +2004,7 @@ def linux_boot_next(boot, query=None, power=None, user=None):
     """Set the next start (that start only) to the firmware entry named boot
     and restart. Nothing reads standard input; sudo is never given a password."""
     with _linux_boot_lock():
+        _require_next_mode()
         return _linux_boot_next_locked(boot, query, power, user)
 
 
@@ -1988,12 +2059,17 @@ def _linux_boot_next_locked(boot, query, power, user):
 _BOOT_NEXT_RE = re.compile(rb"(?m)^BootNext:[ \t]*([0-9A-Fa-f]{4})\r?$")
 
 
-def _linux_listing(query, env):
+def _linux_firmware_output(query, env):
     status, out, _ = query([EFIBOOTMGR], env)
     if status != 0:
         raise RequestError("query-failed", "efibootmgr exited %d" % status, EXIT_FAIL)
     if len(out) >= QUERY_OUTPUT_LIMIT:
         raise RequestError("query-failed", "efibootmgr output is too long to check all entries", EXIT_FAIL)
+    return out
+
+
+def _linux_listing(query, env):
+    out = _linux_firmware_output(query, env)
     m = _BOOT_NEXT_RE.search(out)
     return (m.group(1).decode().upper() if m else None), parse_efibootmgr(out.decode("utf-8", "replace"))
 
@@ -2077,7 +2153,7 @@ _BCD_BOOT_ID = re.compile(r"\{(?:fwbootmgr|bootmgr|[0-9a-f]{8}(?:-[0-9a-f]{4}){3
                           re.ASCII | re.IGNORECASE)
 
 
-def parse_bcd_firmware(text):
+def parse_bcd_firmware(text, continuations=False):
     """[(identifier, [(field label, verbatim value)])] from bcdedit.
     The first field is the identifier in every language. Its value column
     distinguishes padding from spaces at the beginning of later values."""
@@ -2095,8 +2171,14 @@ def parse_bcd_firmware(text):
             continue
         fields = []
         for line in lines[3:]:
-            if not line or line[0] in " \t":
-                continue                       # continuation of a multi-value field
+            if not line:
+                continue
+            if line[0] in " \t":
+                if continuations and ident.lower() == "{fwbootmgr}" and fields:
+                    if not line[:column].isspace():
+                        raise RequestError("boot-order-invalid", "bcdedit showed an unaligned boot order", EXIT_FAIL)
+                    fields.append((fields[-1][0], line[column:]))
+                continue
             if len(line) > column and line[column - 1] in " \t":
                 fields.append((line[:column].rstrip(" \t"), line[column:]))
             elif field := _BCD_FIELD.fullmatch(line):
@@ -2140,33 +2222,41 @@ def _windows_clear_next(query, bcdedit, env, boot):
 
 def windows_boot_next(boot, encoding="oem"):
     with _windows_boot_lock():
+        _require_next_mode()
         return _windows_boot_next_locked(boot, encoding)
 
 
-def _windows_firmware(bcdedit, env, encoding="oem"):
+def _windows_firmware(bcdedit, env, encoding="oem", query=None, with_order=False):
     """(identifiers in the boot sequence - the next start, empty if none
     is set -, entries, the label of descriptions) from bcdedit /enum firmware."""
-    status, listing, _ = run_query([bcdedit, "/enum", "firmware"], env)
+    status, listing, _ = (query or run_query)([bcdedit, "/enum", "firmware"], env)
     if status != 0:
         raise RequestError("query-failed", "bcdedit /enum firmware exited %d; this account may need administrator "
                            "privileges" % status, EXIT_FAIL)
     if len(listing) >= QUERY_OUTPUT_LIMIT:
         raise RequestError("query-failed", "bcdedit /enum firmware output is too long to check all entries", EXIT_FAIL)
     # BCDEdit emits the OEM code page. Decode before comparing character columns.
-    entries = parse_bcd_firmware(listing.decode(encoding, "replace"))
-    managers = [[value for _, value in fields] for ident, fields in entries if ident.lower() == "{fwbootmgr}"]
+    entries = parse_bcd_firmware(listing.decode(encoding, "replace"), continuations=with_order)
+    managers = [fields for ident, fields in entries if ident.lower() == "{fwbootmgr}"]
     # The manager lists an ID-valued display order, then an ID-valued boot
     # sequence only when a one-time boot is set. Continuation lines are ignored.
-    if len(managers) != 1 or not managers[0] or not _BCD_BOOT_ID.fullmatch(managers[0][0]):
+    if len(managers) != 1 or not managers[0] or not _BCD_BOOT_ID.fullmatch(managers[0][0][1]):
         raise RequestError("query-failed", "bcdedit did not show the firmware boot manager's display order", EXIT_FAIL)
-    sequence = [value.lower() for value in managers[0][1:] if _BCD_BOOT_ID.fullmatch(value)]
+    order_label = managers[0][0][0]
+    sequence = [value.lower() for label, value in managers[0][1:]
+                if label != order_label and _BCD_BOOT_ID.fullmatch(value)]
     # In the Windows Boot Manager's block, device and absolute path precede
     # the description. Learn its label there and use it in every block so
     # that application descriptions can look like paths or other BCD values.
     bootmgr = [fields for ident, fields in entries if ident.lower() == "{bootmgr}"]
     if len(bootmgr) != 1 or len(bootmgr[0]) < 3 or not bootmgr[0][1][1].startswith("\\"):
         raise RequestError("query-failed", "bcdedit did not show the Windows Boot Manager's description", EXIT_FAIL)
-    return sequence, entries, bootmgr[0][2][0]
+    result = sequence, entries, bootmgr[0][2][0]
+    if with_order:
+        order = tuple(value.lower() for label, value in managers[0] if label == order_label)
+        _validate_firmware_order(order, _BCD_BOOT_ID)
+        return (*result, order)
+    return result
 
 
 def _windows_boot_ident(entries, description, boot):
@@ -2246,6 +2336,270 @@ def _windows_boot_now_locked(boot, power=None, programs=None, encoding="oem"):
     return "restarting into %s now" % boot
 
 
+# ---- Persistent UEFI boot order ----
+
+_EFI_BOOT_ID = re.compile(r"[0-9A-F]{4}")
+_EFI_ORDER = re.compile(rb"(?m)^BootOrder:[ \t]*([0-9A-Fa-f]{4}(?:,[0-9A-Fa-f]{4})*)\r?$")
+
+
+def _require_next_mode():
+    if boot_mode() != "next":
+        raise RequestError("boot-mode-changed", "this node uses UEFI boot order; update Wol or confirm the switch again",
+                           EXIT_FAIL)
+
+
+def _validate_firmware_order(order, pattern):
+    if (not isinstance(order, (list, tuple)) or not order or
+            any(not isinstance(ident, str) or not pattern.fullmatch(ident) for ident in order) or
+            len(set(order)) != len(order)):
+        raise RequestError("boot-order-invalid", "cannot verify the full firmware boot order", EXIT_FAIL)
+
+
+def _promote_boot_order(order, ident):
+    if ident not in order:
+        raise RequestError("no-boot-entry", "the target is absent from the UEFI boot order", EXIT_FAIL)
+    return (ident, *(entry for entry in order if entry != ident))
+
+
+def _order_lock(os_name):
+    return _linux_boot_lock() if os_name == "linux" else _windows_boot_lock()
+
+
+def _boot_order_path():
+    return boot_local_path("boot-order.pending")
+
+
+class FirmwareBootOrder:
+    """Firmware commands and the per-boot rollback record. Call under the firmware lock."""
+
+    def __init__(self, os_name, query=None, power=None, programs=None):
+        self.os_name = os_name
+        self.query = query or run_query
+        self.power = power or run_power
+        self.paths, self.env = (programs or system_programs)(os_name)
+        self.pattern = _EFI_BOOT_ID if os_name == "linux" else _BCD_BOOT_ID
+        self.journal = _boot_order_path()
+
+    def read(self, boot=None):
+        """Return the full order and, if requested, the exact target. Refuse a pending one-time boot."""
+        if self.os_name == "linux":
+            out = _linux_firmware_output(self.query, self.env)
+            matches = _EFI_ORDER.findall(out)
+            if len(matches) != 1 or len(re.findall(rb"(?m)^BootOrder:", out)) != 1:
+                raise RequestError("boot-order-invalid", "efibootmgr did not show one complete BootOrder", EXIT_FAIL)
+            order = tuple(matches[0].decode("ascii").upper().split(","))
+            _validate_firmware_order(order, self.pattern)
+            if boot is None:
+                return order, None
+            if re.search(rb"(?m)^BootNext:", out):
+                raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
+            ident = _linux_boot_ident(parse_efibootmgr(out.decode("utf-8", "replace")), boot).upper()
+        else:
+            sequence, entries, description, order = _windows_firmware(self.paths["bcdedit"], self.env,
+                                                                        query=self.query, with_order=True)
+            if boot is None:
+                return order, None
+            if sequence:
+                raise RequestError("boot-pending", "the firmware already has a next start set", EXIT_FAIL)
+            ident = _windows_boot_ident(entries, description, boot).lower()
+        return order, ident
+
+    def boot_id(self):
+        if self.os_name == "linux":
+            try:
+                with open("/proc/sys/kernel/random/boot_id", "rb") as fh:
+                    value = fh.read(128).strip()
+            except OSError as exc:
+                raise RequestError("query-failed", "cannot identify the running Linux boot", EXIT_FAIL) from exc
+            if re.fullmatch(rb"[0-9a-f-]{36}", value):
+                return value.decode("ascii")
+        else:
+            system = self.paths["bcdedit"].rsplit("\\", 1)[0]
+            powershell = system + r"\WindowsPowerShell\v1.0\powershell.exe"
+            status, out, _ = self.query([powershell, "-NoProfile", "-NonInteractive", "-Command",
+                                         "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks"],
+                                        self.env)
+            if status == 0 and re.fullmatch(rb"[0-9]{15,19}", out.strip()):
+                return out.strip().decode("ascii")
+        raise RequestError("query-failed", "cannot identify the running OS boot", EXIT_FAIL)
+
+    def pending(self):
+        try:
+            info = _stat_or_none(self.journal, os.lstat)
+            if info is None:
+                return None
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("journal is not a regular file")
+            with open(self.journal, "rb") as fh:
+                record = json.loads(fh.read(QUERY_OUTPUT_LIMIT))
+            before, after = record["before"], record["after"]
+            _validate_firmware_order(before, self.pattern)
+            _validate_firmware_order(after, self.pattern)
+            if tuple(after) != _promote_boot_order(before, after[0]) or not isinstance(record["boot_id"], str):
+                raise ValueError("inconsistent boot order record")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RequestError("local-setup", "cannot read the pending firmware boot order", EXIT_FAIL) from exc
+        if record["boot_id"] != self.boot_id():
+            self.finish()                       # the old order has already been used in another boot
+            return None
+        return tuple(before), tuple(after)
+
+    def finish(self):
+        try:
+            os.unlink(self.journal)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RequestError("local-setup", "cannot remove the pending firmware boot order record", EXIT_FAIL) from exc
+
+    def change(self, order):
+        if self.os_name == "linux":
+            argv = [LINUX_SUDO, "-n"] + _linux_order_args(order)
+        else:
+            argv = [self.paths["bcdedit"], "/set", "{fwbootmgr}", "displayorder", *order]
+        status, _, _ = self.query(argv, self.env)
+        if status != 0 or self.read()[0] != order:
+            raise RequestError("boot-failed", "could not verify the requested UEFI boot order", EXIT_FAIL)
+
+    def restore(self, before, after):
+        try:
+            current, _ = self.read()
+            if current == before:
+                self.finish()
+                return "the previous UEFI boot order is in place"
+            if current != after:
+                raise RequestError("boot-order-conflict", "UEFI boot order changed separately", EXIT_FAIL)
+            self.change(before)
+            self.finish()
+            return "the previous UEFI boot order was restored"
+        except RequestError as exc:
+            raise RequestError(exc.code, "%s; Wol could not restore the previous UEFI boot order" % exc,
+                               EXIT_FAIL) from exc
+
+    def restart(self, immediate=False):
+        if self.os_name == "linux":
+            argv = [SYSTEMCTL, "reboot"] if immediate else posix_power_argv("linux", "reboot")
+            argv = [LINUX_SUDO, "-n"] + argv
+        else:
+            argv = windows_power_argv(self.paths["power"], "reboot", 0 if immediate else POWER_DELAY)
+        return self.power(argv, self.env)
+
+
+def _linux_order_args(order):
+    return [EFIBOOTMGR, "-q", "-o", ",".join(order)]
+
+
+def linux_boot_order_setup_text():
+    """Print only exact order writes for this switching pair and their rollbacks."""
+    firmware = FirmwareBootOrder("linux")
+    inv = load_inventory_file(inventory_path())
+    me = self_name()
+    names = other_boot_names(lambda: inv, me)
+    own = live(inv, "dev").get(me, {}).get("boot")
+    if not own or not names:
+        raise RequestError("local-setup", "this account needs boot entries for its own OS and the other OS", EXIT_FAIL)
+    order, self_ident = firmware.read(own)
+    orders = {order}
+    for boot in names:
+        current, ident = firmware.read(boot)
+        if current != order:
+            raise RequestError("boot-order-conflict", "firmware boot order changed while it was read", EXIT_FAIL)
+        first = _promote_boot_order(order, ident)
+        back = _promote_boot_order(first, self_ident)
+        own_first = _promote_boot_order(order, self_ident)
+        orders.update((first, back, own_first, _promote_boot_order(back, ident), _promote_boot_order(own_first, ident)))
+    user = account_user()
+    return ("UEFI boot order requires these exact additional sudoers entries for %s (%s):\n" % (user, SUDOERS_FILE)
+            + "".join("  %s ALL=(root) NOPASSWD: %s\n" % (user, " ".join(_linux_order_args(value)).replace(",", r"\,"))
+                      for value in sorted(orders)))
+
+
+def setup_boot_mode(argv, out, os_name=None):
+    _need(not argv or argv in (["next"], ["order"]), "usage: wol setup boot mode [next|order]")
+    path = boot_local_path("boot-mode")
+    os_name = os_name or this_os()
+    sudoers = ""
+    if argv:
+        if os_name not in ("linux", "windows"):
+            raise RequestError("unsupported", "UEFI boot modes can be set on Linux and Windows nodes", EXIT_FAIL)
+        with _order_lock(os_name):
+            if os.path.lexists(_boot_order_path()) and FirmwareBootOrder(os_name).pending():
+                raise RequestError("boot-pending", "cancel the pending transition or let it restart before changing modes",
+                                   EXIT_FAIL)
+            if argv == ["order"] and os_name == "linux":
+                sudoers = linux_boot_order_setup_text()
+            write_boot_setting(path, (argv[0] + "\n").encode("ascii"))
+    mode = boot_mode()
+    out.write("boot mode: %s (%s)\n" % (mode, path))
+    out.write(sudoers)
+    return EXIT_OK
+
+
+def _check_linux_order_permissions(firmware, before, after):
+    required = [posix_power_argv("linux", "reboot"), posix_power_argv("linux", "cancel"), [SYSTEMCTL, "reboot"]]
+    if before != after:
+        required += [_linux_order_args(after), _linux_order_args(before)]
+    status, listing, _ = firmware.query([LINUX_SUDO, "-k", "-n", "-l"], firmware.env)
+    allowed = (sudo_nopasswd(listing.decode("utf-8", "replace").replace(r"\,", ","))
+               if status == 0 and len(listing) < QUERY_OUTPUT_LIMIT else set())
+    if any(not sudo_lets(allowed, argv) for argv in required):
+        raise RequestError("boot-not-allowed", "the exact sudo permissions for setting and restoring this boot order "
+                           "are missing; run wol setup boot mode order on that node for the sudoers lines", EXIT_FAIL)
+
+
+def boot_order_here(name, load_inv, os_name, query=None, power=None, programs=None):
+    boot = _boot_target(name, load_inv)
+    if os_name not in ("linux", "windows"):
+        raise RequestError("unsupported", "UEFI boot order mode is available on Linux and Windows", EXIT_FAIL)
+    with _order_lock(os_name):
+        if boot_mode() != "order":
+            raise RequestError("boot-mode-changed", "the node's boot mode changed; confirm the switch again", EXIT_FAIL)
+        firmware = FirmwareBootOrder(os_name, query, power, programs)
+        if firmware.pending() or (os_name == "linux" and posix_pending("linux", firmware.query) is not None):
+            raise RequestError("boot-pending", "the node already has a pending transition or restart", EXIT_FAIL)
+        before, ident = firmware.read(boot)
+        after = _promote_boot_order(before, ident)
+        if os_name == "linux":
+            _check_linux_order_permissions(firmware, before, after)
+        record = {"boot_id": firmware.boot_id(), "before": before, "after": after}
+        if firmware.read(boot) != (before, ident):
+            raise RequestError("boot-order-conflict", "the UEFI boot order changed before the switch", EXIT_FAIL)
+        write_boot_setting(firmware.journal, json.dumps(record).encode("ascii"))
+        try:
+            if before != after:
+                firmware.change(after)
+            status = firmware.restart()
+            if status not in (None, 0):
+                raise RequestError("power-failed", "reboot scheduling exited %d" % status, EXIT_FAIL)
+        except RequestError as exc:
+            raise RequestError(exc.code, "%s; %s" % (exc, firmware.restore(before, after)), exc.status) from exc
+        if status is None:
+            raise RequestError("power-unknown", "reboot scheduling did not report a result; UEFI boot order is set to %s"
+                               % boot, EXIT_FAIL)
+        return "UEFI default boot: %s; restarting in %d minute" % (boot, POWER_DELAY // 60)
+
+
+def boot_order_now(boot, firmware, pending, programs):
+    _, after = pending
+    current, ident = firmware.read(boot)
+    if current != after or after[0] != ident:
+        raise RequestError("boot-order-conflict", "the pending UEFI boot order does not match this request", EXIT_FAIL)
+    if firmware.os_name == "linux":
+        _refuse_unless_pending(posix_pending("linux", firmware.query), "reboot")
+    elif not windows_cancel(firmware.power, programs):
+        _refuse_unless_pending(None, "reboot")
+    try:
+        status = firmware.restart(immediate=True)
+        if status not in (None, 0):
+            raise RequestError("power-failed", "immediate restart exited %d" % status, EXIT_FAIL)
+    except RequestError as exc:
+        note = firmware.restore(*pending) if firmware.os_name == "windows" else "the scheduled restart remains pending"
+        raise RequestError(exc.code, "%s; %s" % (exc, note), exc.status) from exc
+    if status is None:
+        raise RequestError("power-unknown", "the immediate restart did not report a result", EXIT_FAIL)
+    return "restarting into %s now; it remains the UEFI default" % boot
+
+
 def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, now=None,
           os_name=None, query=None, power=None, programs=None, sudo=None, boot_switch=None, clear_next=None):
     """Entry point for the restricted key. Returns the exit status."""
@@ -2258,8 +2612,10 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
     try:
         op, arg, hold = parse_request_full(env.get("SSH_ORIGINAL_COMMAND"))
         if hold:                                  # the answer, then the minute on this connection (HOLD_OPS)
-            if op == "boot":
-                reply("OK " + boot_here(arg, load_inv, None, os_name, boot_switch))
+            if op in ("boot", "boot-order"):
+                result = (boot_order_here(arg, load_inv, os_name or this_os(), query, power, programs)
+                          if op == "boot-order" else boot_here(arg, load_inv, None, os_name, boot_switch))
+                reply("OK " + result)
                 now_fn = lambda: boot_now_here(arg, load_inv, None, os_name, query, power, programs)
             else:                                 # no body is read: one line comes, after the answer
                 reply("OK " + power_here(op, os_name, power, programs, None, sudo))
@@ -2286,7 +2642,12 @@ def serve(env, stdin, stdout, inv_path=None, in_network_fn=None, send_fn=None, n
             reply("OK " + cancel_here(lambda: load_inventory_file(inv_path, now), None, os_name, power, programs, sudo,
                                       query, clear_next))
         elif op == "boot":
-            reply("OK " + boot_here(arg, lambda: load_inventory_file(inv_path, now), None, os_name, boot_switch))
+            reply("OK " + boot_here(arg, load_inv, None, os_name, boot_switch))
+        elif op == "boot-mode":
+            _boot_target(arg, load_inv)
+            reply("OK boot-mode " + boot_mode())
+        elif op == "boot-order":
+            reply("OK " + boot_order_here(arg, load_inv, os_name or this_os(), query, power, programs))
         elif op == "boot-now":
             reply("OK " + boot_now_here(arg, lambda: load_inventory_file(inv_path, now), None, os_name, query, power,
                                         programs))
@@ -2411,7 +2772,7 @@ def ssh_transport(dest, request, stdin_bytes=b"", runner=None, key=None, timeout
     """Run one request. Returns (status, first_line, body_bytes, stderr_text)."""
     timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
     key = key or key_path()
-    preconnect_failure = SSH_NOT_SENT if request.startswith("wol/%d boot " % PROTOCOL_VERSION) else 255
+    preconnect_failure = SSH_NOT_SENT if request.split(" ")[1:2] in (["boot"], ["boot-order"]) else 255
     if not os.path.isfile(key):
         # ssh would silently fall back to the default keys; never let it.
         return preconnect_failure, "", b"", "wol key %s not found (create it with the key setup step)" % key
@@ -2456,7 +2817,7 @@ class SshHold:
         self.dest, self.lines, self.errparts, self.proc, self.stdin = dest, queue.Queue(), [], None, None
         timeout = SSH_REQUEST_TIMEOUT if timeout is None else timeout
         key = key or key_path()
-        preconnect_failure = SSH_NOT_SENT if " boot " in request else 255
+        preconnect_failure = SSH_NOT_SENT if request.split(" ")[1:2] in (["boot"], ["boot-order"]) else 255
         if not os.path.isfile(key):
             self.answer = (preconnect_failure, "", b"", "wol key %s not found (create it with the key setup step)" % key)
             return
@@ -4813,7 +5174,7 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
@@ -4834,6 +5195,7 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol setup power [on|off]      whether this node takes shutdown and reboot requests (off until turned on)
        wol setup boot [on|off]       whether this node takes requests to restart into another OS of its machine
+       wol setup boot mode [next|order]   choose a one-time boot or change the UEFI default order on this node
                                      (off until turned on)
        wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
        wol setup confirm [--check] TOKEN | setup probe | setup name NODE
@@ -5114,6 +5476,12 @@ def admin_main(argv, stdout, stderr, runner=None, now=None, stdin=None):
             return EXIT_OK
         if argv[0] == "power-sudoers":
             return power_sudoers_root(argv[1:], stdout)
+        if argv[:2] == ["boot", "mode"]:
+            try:
+                return setup_boot_mode(argv[2:], stdout)
+            except RequestError as exc:
+                stderr.write("wol: %s\n" % exc)
+                return exc.status
         if argv[0] in SWITCHES:
             # The switch belongs to the account that runs this, not to the machine: the path is always shown, so that
             # running it as another account (sudo, another administrator) cannot pass for the account that serves.
@@ -5699,16 +6067,28 @@ def boot_wake(name, inv, others, wait, wake_fn, transport, check_fn, sleep_fn, c
                       % (other, name, "it is not a node" if node is None else "it does not accept requests"))
             return EXIT_FAIL
         out.write("%s is up instead of %s (the same machine).\n" % (other, name))
-        seen = _who_confirm(other, node, transport, ask or _no_answer, out, err, "restart",
-                            "Restart %s into %s? [Y/n]: " % (other, name))
+        seen = _who_confirm(other, node, transport, ask or _no_answer, out, err, "restart", None)
         if seen is None:
             return EXIT_FAIL
-        if not seen[0]:
+        status, first, _, errtext = transport(node["ssh"], format_request("boot-mode", name))
+        if status == EXIT_OK and first in ("OK boot-mode next", "OK boot-mode order"):
+            mode = first.rsplit(" ", 1)[1]
+        elif first == OLD_VERSION_ANSWER or first.startswith("ERR boot-off "):
+            mode = "next"                         # older versions only offered a one-time restart
+        else:
+            err.write("wol: could not determine the boot mode of %s: %s\n" %
+                      (other, _why_not(other, status, first, errtext)))
+            return EXIT_FAIL
+        if mode == "order":
+            out.write("This will make %s the UEFI default for future boots.\n" % name)
+        else:
+            out.write("This will select %s for the next boot only.\n" % name)
+        if not confirm_go(other, seen[0], ask or _no_answer, "restart", "Restart %s into %s? [Y/n]: " % (other, name)):
             out.write("cancelled; %s was not asked to restart\n" % other)
             return EXIT_FAIL
         out.write("asking %s to restart into %s\n" % (other, name))
         out.flush()
-        held = _held_request(hold, transport, node["ssh"], "boot", name)
+        held = _held_request(hold, transport, node["ssh"], "boot-order" if mode == "order" else "boot", name)
         status, first, _, errtext = held.answer
         if status == SSH_NOT_SENT or (status == 255 and not first and any(
                 line.lower().startswith(("ssh: connect to host ", "ssh: could not resolve hostname ",

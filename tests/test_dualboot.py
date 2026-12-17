@@ -4,6 +4,7 @@ starts the machine in that OS, asking the other OS to restart into it.
 """
 
 import contextlib
+import contextlib
 import io
 import json
 import os
@@ -1158,6 +1159,8 @@ class FakeMachine:
             return self.who
         if op in self.replies:
             return self.replies[op]
+        if op == "boot-mode":
+            return wol.EXIT_USAGE, wol.OLD_VERSION_ANSWER, b"", ""   # an older receiver still uses next
         if op == "cancel":
             self.countdown = None
             return wol.EXIT_OK, "OK cancelled the scheduled shutdown or restart; the next start (x) was cleared", b"", ""
@@ -1224,6 +1227,8 @@ BOOT_WIN = "user@192.0.2.11 wol/1 boot win"
 BOOT_LINUX = "user@192.0.2.10 wol/1 boot linux"
 WHO_LINUX = "user@192.0.2.11 wol/1 who"
 WHO_WIN = "user@192.0.2.10 wol/1 who"
+MODE_WIN = "user@192.0.2.11 wol/1 boot-mode win"
+MODE_LINUX = "user@192.0.2.10 wol/1 boot-mode linux"
 
 
 class WakeIntoTest(_Wake):
@@ -1237,11 +1242,12 @@ class WakeIntoTest(_Wake):
         self.assertEqual(m.events, ["sync"])
 
     def test_the_other_os_is_up_so_it_is_restarted(self):
-        for want, other, who, request in (("win", "linux", WHO_LINUX, BOOT_WIN), ("linux", "win", WHO_WIN, BOOT_LINUX)):
+        for want, other, who, mode, request in (("win", "linux", WHO_LINUX, MODE_WIN, BOOT_WIN),
+                                                ("linux", "win", WHO_WIN, MODE_LINUX, BOOT_LINUX)):
             m = FakeMachine(running=other)
             status, out, err = self.run_cli(m, want)
             self.assertEqual(status, wol.EXIT_OK, err)
-            self.assertEqual(m.events[:3], ["sync", who, request])           # no magic packet; who is asked first
+            self.assertEqual(m.events[:4], ["sync", who, mode, request])
             self.assertEqual(self.prompts, ["Restart %s into %s? [Y/n]: " % (other, want)])
             self.assertIn("nobody is logged in on %s" % other, out)
             self.assertEqual(self.sleeps[0], 60)                            # its minute, then the waiting
@@ -1261,7 +1267,7 @@ class WakeIntoTest(_Wake):
         m = FakeMachine(first="linux")
         status, out, err = self.run_cli(m, "win")
         self.assertEqual(status, wol.EXIT_OK, err)
-        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win", WHO_LINUX, BOOT_WIN])   # asked here too
+        self.assertEqual([e for e in m.events if e != "sync"], ["wake:win", WHO_LINUX, MODE_WIN, BOOT_WIN])
         self.assertIn("linux is up", out)
         self.assertIn("win is up", out)
 
@@ -1292,7 +1298,7 @@ class WakeIntoTest(_Wake):
         m = FakeMachine(running="linux")                                     # the other OS up: the request only
         status, out, _ = self.run_cli(m, "-n", "win")
         self.assertEqual(status, wol.EXIT_OK)
-        self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX, BOOT_WIN])     # still asked first
+        self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX, MODE_WIN, BOOT_WIN])
         self.assertNotIn("Waiting", out)
         self.assertEqual(self.sleeps, [])                                   # no minute either
 
@@ -1301,6 +1307,24 @@ class WakeIntoTest(_Wake):
         status, _, err = self.run_cli(m, "win")
         self.assertEqual(status, wol.EXIT_FAIL)
         self.assertIn("could not wake win", err)
+
+    def test_persistent_mode_requires_an_order_request_after_confirmation(self):
+        for answers in ((), ("y",)):
+            m = FakeMachine(running="linux")
+            m.replies["boot-mode"] = (0, "OK boot-mode order", b"", "")
+            status, out, err = self.run_cli(m, "win", answers=answers)
+            self.assertEqual(status, wol.EXIT_OK if answers else wol.EXIT_FAIL, err)
+            self.assertIn("the UEFI default for future boots", out)
+            self.assertEqual("user@192.0.2.11 wol/1 boot-order win" in m.events, bool(answers))
+            self.assertNotIn(BOOT_WIN, m.events)
+
+    def test_a_mode_query_failure_sends_no_restart_request(self):
+        m = FakeMachine(running="linux")
+        m.replies["boot-mode"] = (255, "", b"", "connection closed")
+        status, _, err = self.run_cli(m, "win")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("could not determine the boot mode", err)
+        self.assertEqual(m.events, ["sync", WHO_LINUX, MODE_WIN])
 
 
 class WakeIntoRefusedTest(_Wake):
@@ -1332,7 +1356,7 @@ class WakeIntoRefusedTest(_Wake):
             status, out, _ = self.run_cli(m, "win", answers=answers)
             self.assertEqual(status, wol.EXIT_FAIL, answers)
             self.assertIn("cancelled; linux was not asked to restart", out)
-            self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX])
+            self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX, MODE_WIN])
 
     def test_someone_logged_in_means_the_name_of_the_running_os_is_typed(self):
         who = (0, "OK who users 1 unparsed 0 power off", b"user alice console\n", "")
@@ -1358,7 +1382,8 @@ class WakeIntoRefusedTest(_Wake):
         status, out, _ = self.run_cli(m, "win", window=window)
         self.assertEqual(status, wol.EXIT_FAIL)                             # win is not up
         self.assertEqual(window.calls, [(60, "Restart of linux into win")])
-        self.assertEqual([e for e in m.events if e != "sync"], [WHO_LINUX, BOOT_WIN, "user@192.0.2.11 wol/1 cancel"])
+        self.assertEqual([e for e in m.events if e != "sync"],
+                         [WHO_LINUX, MODE_WIN, BOOT_WIN, "user@192.0.2.11 wol/1 cancel"])
         self.assertIn("linux: cancelled the scheduled shutdown or restart", out)
         m = FakeMachine(running="linux")
         m.replies["boot-now"] = (0, "OK restarting into win now", b"", "")
@@ -1469,6 +1494,182 @@ class WakeOutputAsBeforeTest(_Wake):
             m = FakeMachine(running="linux")
             self.assertEqual(self.run_cli(m, name, wait_seconds=9), (status, out, err), name)
             self.assertEqual([e for e in m.events if e != "sync"], ["wake:" + name], name)
+
+
+class PersistentBootOrderTest(_Switches):
+    def setUp(self):
+        super().setUp()
+        self.turn("boot", True)
+        self.writes, self.power_calls = [], []
+        self.scheduled, self.boot_id = False, "a"
+        self.reboot_status, self.one_time = 0, False
+        self.sudo_allows_orders = True
+        self.linux_before = ("0002", "0000", "0001")
+        self.windows_before = ("{bootmgr}", BCD_ID, "{87654321-4321-4321-4321-cba987654321}")
+        windows_firmware = wol._windows_firmware
+        for target, replacement in (("_order_lock", lambda os_name: contextlib.nullcontext()),
+                                    ("posix_pending", lambda *args: "reboot" if self.scheduled else None),
+                                    ("_windows_firmware", lambda exe, env, **kw: windows_firmware(exe, env, "ascii", **kw)),
+                                    ("system_programs", self.programs)):
+            patch = mock.patch.object(wol, target, replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(wol.FirmwareBootOrder, "boot_id", lambda unused: self.boot_id)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def programs(self, os_name):
+        return {"sudo": "/usr/bin/sudo", "power": "shutdown.exe", "bcdedit": "bcdedit.exe"}, {}
+
+    def use_os(self, os_name):
+        self.os_name = os_name
+        self.before = self.linux_before if os_name == "linux" else self.windows_before
+        self.order = self.before
+        self.ident = "0000" if os_name == "linux" else BCD_ID
+        self.after = (self.ident, self.before[0], self.before[2])
+        self.writes.clear()
+        self.power_calls.clear()
+        self.scheduled = False
+        self.target = "win" if os_name == "linux" else "linux"
+        with open(os.path.join(self.tmp, "config", "node"), "w") as fh:
+            fh.write(("linux" if os_name == "linux" else "win") + "\n")
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"order\n")
+
+    def query(self, argv, env):
+        if argv == [wol.EFIBOOTMGR]:
+            listing = EFI_LIST.replace(",".join(self.linux_before), ",".join(self.order))
+            if self.one_time:
+                listing = "BootNext: 0001\n" + listing
+            return 0, listing.encode("ascii"), b""
+        if argv == ["bcdedit.exe", "/enum", "firmware"]:
+            listing = BCD_PENDING if self.one_time else BCD_LIST
+            original = "displayorder            {bootmgr}\n" + " " * 24 + BCD_ID
+            revised = "displayorder            " + ("\n" + " " * 24).join(self.order)
+            self.assertIn(original, listing)
+            return 0, listing.replace(original, revised).encode("ascii"), b""
+        if argv == [wol.LINUX_SUDO, "-k", "-n", "-l"]:
+            exact = [wol.posix_power_argv("linux", "reboot"), wol.posix_power_argv("linux", "cancel"),
+                     [wol.SYSTEMCTL, "reboot"]]
+            if self.sudo_allows_orders:
+                exact += [wol._linux_order_args(self.before), wol._linux_order_args(self.after)]
+            listing = "\n".join("    (root) NOPASSWD: " + " ".join(cmd).replace(",", r"\,") for cmd in exact)
+            return 0, listing.encode("ascii"), b""
+        if argv[:5] == [wol.LINUX_SUDO, "-n", wol.EFIBOOTMGR, "-q", "-o"]:
+            self.order = tuple(argv[5].split(","))
+        elif argv[:4] == ["bcdedit.exe", "/set", "{fwbootmgr}", "displayorder"]:
+            self.order = tuple(argv[4:])
+        else:
+            self.fail("unexpected firmware command %r" % argv)
+        self.writes.append(self.order)
+        return 0, b"", b""
+
+    def power(self, argv, env):
+        self.power_calls.append(argv)
+        if argv == ["shutdown.exe", "/a"]:
+            pending, self.scheduled = self.scheduled, False
+            return 0 if pending else wol.WINDOWS_NOTHING_PENDING
+        self.scheduled = self.reboot_status == 0
+        return self.reboot_status
+
+    def cancel_linux(self, argv, env):
+        self.assertEqual(argv[-1], "-c")
+        self.scheduled = False
+        return 0, b""
+
+    def run_request(self, op, held=None, target=None):
+        device = target or self.target
+        request = wol.format_request(op, device if op in wol.NAMED_OPS else None, hold=held is not None)
+        out = io.BytesIO()
+        status = wol.serve({"SSH_ORIGINAL_COMMAND": request}, io.BytesIO(held or b""), out, self.inv_path, now=NOW,
+                           os_name=self.os_name, query=self.query, power=self.power, sudo=self.cancel_linux,
+                           clear_next=lambda *unused: "")
+        return status, out.getvalue().decode("utf-8")
+
+    def test_mode_defaults_to_next_and_saving_it_does_not_touch_firmware(self):
+        out = io.StringIO()
+        self.assertEqual(wol.setup_boot_mode([], out, "windows"), wol.EXIT_OK)
+        self.assertIn("boot mode: next", out.getvalue())
+        self.assertEqual(wol.setup_boot_mode(["order"], out, "windows"), wol.EXIT_OK)
+        self.assertEqual(wol.boot_mode(), "order")
+        self.assertEqual(wol.setup_boot_mode(["next"], out, "windows"), wol.EXIT_OK)
+        self.assertEqual(wol.boot_mode(), "next")
+        self.assertEqual((self.writes, self.power_calls), ([], []))
+
+    def test_linux_mode_emits_exact_rules_for_promotion_and_rollback(self):
+        self.use_os("linux")
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        out = io.StringIO()
+        with mock.patch.object(wol, "run_query", self.query), mock.patch.object(wol, "account_user", lambda: "example"):
+            self.assertEqual(wol.setup_boot_mode(["order"], out, "linux"), wol.EXIT_OK)
+        self.assertEqual(wol.boot_mode(), "order")
+        self.assertIn(r"/usr/bin/efibootmgr -q -o 0002\,0000\,0001", out.getvalue())
+        self.assertIn(r"/usr/bin/efibootmgr -q -o 0000\,0002\,0001", out.getvalue())
+        self.assertNotIn("*", out.getvalue())
+        self.assertEqual((self.writes, self.power_calls), ([], []))
+
+    def test_both_os_paths_promote_and_cancel_with_a_verified_rollback(self):
+        for os_name in ("linux", "windows"):
+            with self.subTest(os=os_name):
+                self.use_os(os_name)
+                self.assertEqual(self.run_request("boot-mode"), (0, "OK boot-mode order\n"))
+                status, out = self.run_request("boot-order", b"cancel\n")
+                self.assertEqual(status, 0, out)
+                self.assertIn("UEFI default boot:", out)
+                self.assertIn("the previous UEFI boot order was restored", out)
+                self.assertEqual(self.writes, [self.after, self.before])
+                self.assertFalse(os.path.exists(wol._boot_order_path()))
+
+    def test_order_survives_immediate_restart_and_stale_record_cannot_restore_it(self):
+        for os_name in ("linux", "windows"):
+            with self.subTest(os=os_name):
+                self.use_os(os_name)
+                status, out = self.run_request("boot-order", b"now\n")
+                self.assertEqual(status, 0, out)
+                self.assertIn("it remains the UEFI default", out)
+                self.assertEqual(self.writes, [self.after])
+                self.boot_id += "x"
+                self.scheduled = False
+                self.assertEqual(self.run_request("cancel")[0], 0)
+                self.assertEqual(self.writes, [self.after])
+
+    def test_failed_schedule_restores_and_uncertain_schedule_preserves(self):
+        self.use_os("linux")
+        self.reboot_status = 5
+        status, out = self.run_request("boot-order")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("the previous UEFI boot order was restored", out)
+        self.assertEqual(self.writes, [self.after, self.before])
+        self.reboot_status = None
+        status, out = self.run_request("boot-order")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("ERR power-unknown", out)
+        self.assertEqual(self.order, self.after)
+        self.assertTrue(os.path.isfile(wol._boot_order_path()))
+
+    def test_cancel_does_not_overwrite_a_separately_changed_order(self):
+        self.use_os("windows")
+        self.assertEqual(self.run_request("boot-order")[0], 0)
+        self.order = (self.before[2], self.before[0], self.before[1])
+        status, out = self.run_request("cancel")
+        self.assertEqual(status, wol.EXIT_FAIL)
+        self.assertIn("UEFI boot order changed separately", out)
+        self.assertFalse(self.scheduled)
+        self.assertEqual(self.writes, [self.after])
+
+    def test_no_firmware_write_when_request_policy_permissions_or_boot_next_conflict(self):
+        for os_name in ("linux", "windows"):
+            with self.subTest(os=os_name):
+                self.use_os(os_name)
+                self.assertIn("ERR boot-mode-changed", self.run_request("boot")[1])
+                self.one_time = True
+                self.assertIn("ERR boot-pending", self.run_request("boot-order")[1])
+                self.one_time = False
+                if os_name == "linux":
+                    self.sudo_allows_orders = False
+                    self.assertIn("ERR boot-not-allowed", self.run_request("boot-order")[1])
+                wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+                self.assertIn("ERR boot-mode-changed", self.run_request("boot-order")[1])
+                self.assertEqual((self.writes, self.power_calls), ([], []))
 
 
 if __name__ == "__main__":
