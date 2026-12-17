@@ -1503,6 +1503,7 @@ class PersistentBootOrderTest(_Switches):
         self.writes, self.power_calls = [], []
         self.scheduled, self.boot_id = False, "a"
         self.reboot_status, self.one_time = 0, False
+        self.immediate_status = 0
         self.sudo_allows_orders = True
         self.linux_before = ("0002", "0000", "0001")
         self.windows_before = ("{bootmgr}", BCD_ID, "{87654321-4321-4321-4321-cba987654321}")
@@ -1568,6 +1569,9 @@ class PersistentBootOrderTest(_Switches):
         if argv == ["shutdown.exe", "/a"]:
             pending, self.scheduled = self.scheduled, False
             return 0 if pending else wol.WINDOWS_NOTHING_PENDING
+        if (argv == [wol.LINUX_SUDO, "-n", wol.SYSTEMCTL, "reboot"] or
+                argv[:4] == ["shutdown.exe", "/r", "/t", "0"]):
+            return self.immediate_status
         self.scheduled = self.reboot_status == 0
         return self.reboot_status
 
@@ -1642,17 +1646,21 @@ class PersistentBootOrderTest(_Switches):
 
     def test_cancel_after_the_restart_is_committed_keeps_the_new_order(self):
         for os_name in ("linux", "windows"):
-            with self.subTest(os=os_name):
-                self.use_os(os_name)
-                status, out = self.run_request("boot-order", b"now\n")
-                self.assertEqual(status, 0, out)
-                self.scheduled = False   # no longer abortable, but the boot ID has not changed yet
-                status, out = self.run_request("cancel")
-                self.assertEqual(status, 0, out)
-                self.assertIn("no pending restart was confirmed", out)
-                self.assertEqual(self.writes, [self.after])
-                self.boot_id += "x"
-                self.assertEqual(self.run_request("cancel")[0], 0)
+            for remains_scheduled in (False, True):
+                with self.subTest(os=os_name, remains_scheduled=remains_scheduled):
+                    self.use_os(os_name)
+                    status, out = self.run_request("boot-order", b"now\n")
+                    self.assertEqual(status, 0, out)
+                    # Linux may still show the old delayed restart. Neither OS has changed its boot ID yet.
+                    self.scheduled = remains_scheduled
+                    power_before_cancel = list(self.power_calls)
+                    status, out = self.run_request("cancel")
+                    self.assertEqual(status, wol.EXIT_FAIL, out)
+                    self.assertIn("immediate restart was requested", out)
+                    self.assertEqual(self.power_calls, power_before_cancel)
+                    self.assertEqual(self.writes, [self.after])
+                    self.boot_id += "x"
+                    self.assertEqual(self.run_request("cancel")[0], 0)
 
     def test_failed_schedule_restores_and_uncertain_schedule_preserves(self):
         self.use_os("linux")
@@ -1667,6 +1675,20 @@ class PersistentBootOrderTest(_Switches):
         self.assertIn("ERR power-unknown", out)
         self.assertEqual(self.order, self.after)
         self.assertTrue(os.path.isfile(wol._boot_order_path()))
+
+    def test_failed_immediate_reboot_leaves_linux_cancellable_and_rolls_back_windows(self):
+        self.immediate_status = 5
+        for os_name in ("linux", "windows"):
+            with self.subTest(os=os_name):
+                self.use_os(os_name)
+                status, out = self.run_request("boot-order", b"now\n")
+                self.assertEqual(status, wol.EXIT_FAIL)
+                self.assertIn("immediate restart exited 5", out)
+                if os_name == "linux":
+                    self.assertEqual(self.order, self.after)
+                    self.assertEqual(self.run_request("cancel")[0], 0)
+                self.assertEqual(self.writes, [self.after, self.before])
+                self.assertFalse(os.path.lexists(wol._boot_order_path()))
 
     def test_cancel_does_not_overwrite_a_separately_changed_order(self):
         self.use_os("windows")

@@ -1794,12 +1794,15 @@ def cancel_here(load_inv, me=None, os_name=None, power=None, programs=None, sudo
     if os_name in ("linux", "windows") and (os.path.lexists(_boot_order_path()) or boot_mode() == "order"):
         with _order_lock(os_name):
             firmware = FirmwareBootOrder(os_name, query, power, programs)
-            cancelled = cancel_power()
             pending = firmware.pending()
+            if pending is not None and pending[2]:
+                raise RequestError("power-unknown", "immediate restart was requested; UEFI boot order was kept",
+                                   EXIT_FAIL)
+            cancelled = cancel_power()
             if pending is not None:
                 if cancelled is not True:
                     return _cancel_text(cancelled) + "; UEFI boot order kept because no pending restart was confirmed"
-                return _cancel_text(cancelled) + "; " + firmware.restore(*pending)
+                return _cancel_text(cancelled) + "; " + firmware.restore(*pending[:2])
     else:
         cancelled = cancel_power()
     text = _cancel_text(cancelled)
@@ -2437,14 +2440,20 @@ class FirmwareBootOrder:
             before, after = record["before"], record["after"]
             _validate_firmware_order(before, self.pattern)
             _validate_firmware_order(after, self.pattern)
-            if tuple(after) != _promote_boot_order(before, after[0]) or not isinstance(record["boot_id"], str):
+            committing = record.get("committing", False)
+            if (tuple(after) != _promote_boot_order(before, after[0]) or not isinstance(record["boot_id"], str)
+                    or type(committing) is not bool):
                 raise ValueError("inconsistent boot order record")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RequestError("local-setup", "cannot read the pending firmware boot order", EXIT_FAIL) from exc
         if record["boot_id"] != self.boot_id():
             self.finish()                       # the old order has already been used in another boot
             return None
-        return tuple(before), tuple(after)
+        return tuple(before), tuple(after), committing
+
+    def record(self, before, after, committing=False):
+        record = {"boot_id": self.boot_id(), "before": before, "after": after, "committing": committing}
+        write_boot_setting(self.journal, json.dumps(record).encode("ascii"))
 
     def finish(self):
         try:
@@ -2565,10 +2574,9 @@ def boot_order_here(name, load_inv, os_name, query=None, power=None, programs=No
         after = _promote_boot_order(before, ident)
         if os_name == "linux":
             _check_linux_order_permissions(firmware, before, after)
-        record = {"boot_id": firmware.boot_id(), "before": before, "after": after}
         if firmware.read(boot) != (before, ident):
             raise RequestError("boot-order-conflict", "the UEFI boot order changed before the switch", EXIT_FAIL)
-        write_boot_setting(firmware.journal, json.dumps(record).encode("ascii"))
+        firmware.record(before, after)
         try:
             if before != after:
                 firmware.change(after)
@@ -2584,7 +2592,9 @@ def boot_order_here(name, load_inv, os_name, query=None, power=None, programs=No
 
 
 def boot_order_now(boot, firmware, pending, programs):
-    _, after = pending
+    before, after, committing = pending
+    if committing:
+        raise RequestError("power-unknown", "an immediate restart was already requested", EXIT_FAIL)
     current, ident = firmware.read(boot)
     if current != after or after[0] != ident:
         raise RequestError("boot-order-conflict", "the pending UEFI boot order does not match this request", EXIT_FAIL)
@@ -2592,12 +2602,22 @@ def boot_order_now(boot, firmware, pending, programs):
         _refuse_unless_pending(posix_pending("linux", firmware.query), "reboot")
     elif not windows_cancel(firmware.power, programs):
         _refuse_unless_pending(None, "reboot")
+    recorded = False
     try:
+        # Record that the order must stay in place before starting immediate reboot. On Linux the old delayed
+        # reboot can still be visible after systemctl accepts the immediate one, so cancel alone is no proof.
+        firmware.record(before, after, committing=True)
+        recorded = True
         status = firmware.restart(immediate=True)
         if status not in (None, 0):
             raise RequestError("power-failed", "immediate restart exited %d" % status, EXIT_FAIL)
     except RequestError as exc:
-        note = firmware.restore(*pending) if firmware.os_name == "windows" else "the scheduled restart remains pending"
+        if firmware.os_name == "windows":
+            note = firmware.restore(before, after)
+        else:
+            if recorded:
+                firmware.record(before, after)
+            note = "the scheduled restart remains pending"
         raise RequestError(exc.code, "%s; %s" % (exc, note), exc.status) from exc
     if status is None:
         raise RequestError("power-unknown", "the immediate restart did not report a result", EXIT_FAIL)
