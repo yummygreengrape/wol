@@ -2548,10 +2548,185 @@ def linux_boot_order_setup_text():
             + "".join("  %s ALL=(root) NOPASSWD: %s\n" % (user, " ".join(argv).replace(",", r"\,")) for argv in commands))
 
 
+# What was started last stays the default. A switch through wol changes the order itself, but an OS can also be started
+# from the firmware's or GRUB's menu, which leaves the order alone: the next restart then goes to the other OS. So in
+# order mode each OS puts itself first when it starts.
+#
+# Linux: a systemd service of the wol account (no root, no new sudo rule: the order that puts this OS first is one of
+# the lines of linux_boot_order_setup_text). It takes the lock and leaves a switch that is under way alone.
+# Windows: writing the order takes an administrator, so the task runs as SYSTEM. It therefore runs nothing but programs
+# of the system folder: wol.py and Python are files the account can change without being elevated. It runs as Windows
+# starts and does not take wol's lock: a switch asked for in those first seconds can be undone by it.
+
+KEEP_UNIT = "wol-keep-boot.service"
+KEEP_TASK = "\\wol\\keep-boot-default"
+LINGER_DIR = "/var/lib/systemd/linger"
+KEEP_TASK_TIMEOUT = 30.0      # PowerShell has to load its ScheduledTasks module
+
+
+def _unit_word(word):
+    """word as one quoted argument of ExecStart= (man systemd.service, "COMMAND LINES")."""
+    if "$" in word or any(ord(c) < 32 or ord(c) == 127 for c in word):
+        raise RequestError("local-setup", "the path %s cannot be written into a systemd service" % ascii(word), EXIT_FAIL)
+    return '"%s"' % word.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
+def _keep_unit_paths():
+    """(the service file, the link that has it started with the account's systemd)."""
+    home = account_home()
+    if not home:
+        raise RequestError("local-setup", "the home folder of this account could not be found", EXIT_FAIL)
+    folder = os.path.join(home, ".config", "systemd", "user")
+    return os.path.join(folder, KEEP_UNIT), os.path.join(folder, "default.target.wants", KEEP_UNIT)
+
+
+def _linger_enabled(user):
+    """Whether the account's systemd starts with the machine and not only at a login. Not known counts as no."""
+    try:
+        return _stat_or_none(os.path.join(LINGER_DIR, user), os.lstat) is not None
+    except OSError:
+        return False
+
+
+def _install_keep_unit():
+    unit, link = _keep_unit_paths()
+    text = ("# Written by wol setup boot mode order, removed by wol setup boot mode next.\n"
+            "[Unit]\nDescription=wol: keep the OS that was started last the UEFI default\n\n"
+            "[Service]\nType=oneshot\nExecStart=%s %s setup boot mode keep\n\n"
+            "[Install]\nWantedBy=default.target\n" % (_unit_word(sys.executable), _unit_word(os.path.abspath(__file__))))
+    write_boot_setting(unit, text.encode("utf-8"))
+    try:
+        os.makedirs(os.path.dirname(link), exist_ok=True)      # what systemctl --user enable does, without its bus
+        if os.path.islink(link):
+            os.unlink(link)
+        os.symlink(os.path.join("..", KEEP_UNIT), link)
+    except OSError as exc:
+        raise RequestError("local-setup", "cannot have %s started (%s)" % (KEEP_UNIT, type(exc).__name__),
+                           EXIT_FAIL) from exc
+
+
+def _remove_keep_unit():
+    for path in reversed(_keep_unit_paths()):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RequestError("local-setup", "cannot remove %s (%s)" % (path, type(exc).__name__), EXIT_FAIL) from exc
+
+
+def _keep_task_xml(bcdedit, powershell):
+    from xml.sax.saxutils import escape
+    # An order that has Windows first already is left alone. A listing that cannot be read is written over: the
+    # write only moves {bootmgr}, the boot manager of this Windows, to the front.
+    script = ("$o = & '{0}' /enum '{{fwbootmgr}}'; if (-not ($o -match '^displayorder\\s+\\{{bootmgr\\}}')) "
+              "{{ & '{0}' /set '{{fwbootmgr}}' displayorder '{{bootmgr}}' /addfirst }}; exit $LASTEXITCODE").format(bcdedit)
+    # A start after a shutdown with fast startup is no start to the boot trigger. Event 27 (the type of the start) is the
+    # second try: not run here, and there are reports of it not being logged or not starting a task then.
+    event = ("<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">*[System[Provider[@Name="
+             "'Microsoft-Windows-Kernel-Boot'] and EventID=27]]</Select></Query></QueryList>")
+    return ('<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            "<RegistrationInfo><Description>wol setup boot mode order: keeps the OS that was started last the UEFI "
+            "default. Runs as SYSTEM because only an administrator can write the boot order. Removed by wol setup boot "
+            "mode next.</Description></RegistrationInfo>"
+            "<Triggers><BootTrigger /><EventTrigger><Subscription>%s</Subscription></EventTrigger></Triggers>"
+            '<Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>'
+            "</Principal></Principals>"
+            "<Settings><MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>"
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+            "<ExecutionTimeLimit>PT2M</ExecutionTimeLimit></Settings>"
+            '<Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions></Task>'
+            % (escape(event), escape(powershell), escape('-NoProfile -NonInteractive -Command "%s"' % script)))
+
+
+def _windows_keep_programs():
+    paths, env = system_programs("windows")
+    system = paths["bcdedit"].rpartition("\\")[0]
+    prefix = system + "\\" if system else ""
+    return (paths["bcdedit"], prefix + "WindowsPowerShell\\v1.0\\powershell.exe", prefix + "schtasks.exe",
+            prefix + "Tasks" + KEEP_TASK, env)
+
+
+def _install_keep_task():
+    bcdedit, powershell, _, _, env = _windows_keep_programs()
+    folder, _, name = KEEP_TASK.rpartition("\\")
+    # Handed over in the environment: a file could be exchanged by the account's other programs before it is read.
+    env = dict(env, WOL_TASK_XML=_keep_task_xml(bcdedit, powershell))
+    status, _, _ = run_query([powershell, "-NoProfile", "-NonInteractive", "-Command",
+                              "$ErrorActionPreference = 'Stop'; Register-ScheduledTask -TaskPath '%s\\' -TaskName '%s' "
+                              "-Xml $env:WOL_TASK_XML -Force | Out-Null" % (folder, name)], env, KEEP_TASK_TIMEOUT)
+    if status != 0:
+        raise RequestError("local-setup", "could not register the task %s (exit %d); run this as an administrator"
+                           % (KEEP_TASK, status), EXIT_FAIL)
+
+
+def _remove_keep_task():
+    _, _, schtasks, path, env = _windows_keep_programs()
+    status, _, _ = run_query([schtasks, "/Delete", "/TN", KEEP_TASK, "/F"], env)
+    if status == 0:
+        return
+    # It fails also when there is no such task (an order mode saved by wol 0.7): only a clear "not there" is that.
+    listed, _, _ = run_query([schtasks, "/Query", "/TN", KEEP_TASK], env)
+    if listed == 0 or _keep_look("windows", path) != "absent":
+        raise RequestError("local-setup", "could not remove the task %s (exit %d); run this as an administrator"
+                           % (KEEP_TASK, status), EXIT_FAIL)
+
+
+def _keep_look(os_name, path=None):
+    """"present", "absent" or "unknown": what starts with this OS and puts it first."""
+    try:
+        path = path or (_windows_keep_programs()[3] if os_name == "windows" else _keep_unit_paths()[1])
+        return "absent" if _stat_or_none(path, os.lstat) is None else "present"
+    except OSError:
+        return "unknown"
+
+
+def _keep_status(os_name):
+    look = _keep_look(os_name)
+    if look == "absent":
+        return "not set up; run wol setup boot mode order"
+    if look == "unknown":
+        return "cannot be told from this account's session (on Windows: run this as an administrator)"
+    if os_name == "linux" and not _linger_enabled(account_user()):
+        return ("only once this account logs in; to have it done when this OS starts: sudo loginctl enable-linger %s"
+                % account_user())
+    return "done when this OS starts"
+
+
+def keep_boot_order(out, os_name):
+    """`wol setup boot mode keep`, run by KEEP_UNIT: put the OS that is running first in the UEFI order."""
+    if os_name != "linux":
+        raise RequestError("unsupported", "wol setup boot mode keep is run by Linux as it starts", EXIT_FAIL)
+    with _order_lock(os_name):
+        if boot_mode() != "order":
+            out.write("boot mode is not order: nothing to do\n")
+            return EXIT_OK
+        firmware = FirmwareBootOrder(os_name, run_query)
+        if firmware.pending():
+            out.write("a switch to another OS is under way: the UEFI boot order was left alone\n")
+            return EXIT_OK
+        me = self_name()
+        own = live(load_inventory_file(inventory_path()), "dev").get(me, {}).get("boot") if me else None
+        if not own:
+            raise RequestError("local-setup", "this node needs a device entry with the boot entry of its OS", EXIT_FAIL)
+        before, ident = firmware.read(own)
+        after = _promote_boot_order(before, ident)
+        if before == after:
+            out.write("%s is the UEFI default already\n" % own)
+            return EXIT_OK
+        _require_sudo(firmware, [_linux_order_args(after)])
+        firmware.change(after)
+        out.write("%s was put first in the UEFI boot order\n" % own)
+    return EXIT_OK
+
+
 def setup_boot_mode(argv, out, os_name=None):
-    _need(not argv or argv in (["next"], ["order"]), "usage: wol setup boot mode [next|order]")
+    _need(not argv or argv in (["next"], ["order"], ["keep"]), "usage: wol setup boot mode [next|order]")
     path = boot_local_path("boot-mode")
     os_name = os_name or this_os()
+    if argv == ["keep"]:
+        return keep_boot_order(out, os_name)
     sudoers = ""
     if argv:
         if os_name not in ("linux", "windows"):
@@ -2560,25 +2735,54 @@ def setup_boot_mode(argv, out, os_name=None):
             if os.path.lexists(_boot_order_path()) and FirmwareBootOrder(os_name).pending():
                 raise RequestError("boot-pending", "cancel the pending transition or let it restart before changing modes",
                                    EXIT_FAIL)
-            if argv == ["order"] and os_name == "linux":
-                sudoers = linux_boot_order_setup_text()
-            write_boot_setting(path, (argv[0] + "\n").encode("ascii"))
+            install, remove = ((_install_keep_unit, _remove_keep_unit) if os_name == "linux" else
+                               (_install_keep_task, _remove_keep_task))
+            was_order = _boot_mode_was_order()
+            if argv == ["order"]:
+                if os_name == "linux":
+                    sudoers = linux_boot_order_setup_text()
+                try:
+                    install()
+                    write_boot_setting(path, b"order\n")
+                except BaseException:                 # the task does not look at the mode: it must not outlive a failure
+                    if not was_order:
+                        with contextlib.suppress(RequestError):
+                            remove()
+                    raise
+            else:
+                if was_order or _keep_look(os_name) == "present":
+                    remove()
+                write_boot_setting(path, b"next\n")
     mode = boot_mode()
     out.write("boot mode: %s (%s)\n" % (mode, path))
+    if mode == "order" or (os_name in ("linux", "windows") and _keep_look(os_name) != "absent"):
+        out.write("keeping the OS that was started last the default: %s\n" % _keep_status(os_name))
     out.write(sudoers)
     return EXIT_OK
 
 
-def _check_linux_order_permissions(firmware, before, after):
-    required = [posix_power_argv("linux", "reboot"), _ORDER_CANCEL, [SYSTEMCTL, "reboot"]]
-    if before != after:
-        required += [_linux_order_args(after), _linux_order_args(before)]
+def _boot_mode_was_order():
+    """False only where next is saved or nothing is: a setting that cannot be read may have been order."""
+    try:
+        return boot_mode() != "next"
+    except RequestError:
+        return True
+
+
+def _require_sudo(firmware, required):
     status, listing, _ = firmware.query([LINUX_SUDO, "-k", "-n", "-l"], firmware.env)
     allowed = (sudo_nopasswd(listing.decode("utf-8", "replace").replace(r"\,", ",").replace(r"\=", "="))
                if status == 0 and len(listing) < QUERY_OUTPUT_LIMIT else set())
     if any(not sudo_lets(allowed, argv) for argv in required):
         raise RequestError("boot-not-allowed", "the exact sudo permissions for setting and restoring this boot order "
                            "are missing; run wol setup boot mode order on that node for the sudoers lines", EXIT_FAIL)
+
+
+def _check_linux_order_permissions(firmware, before, after):
+    required = [posix_power_argv("linux", "reboot"), _ORDER_CANCEL, [SYSTEMCTL, "reboot"]]
+    if before != after:
+        required += [_linux_order_args(after), _linux_order_args(before)]
+    _require_sudo(firmware, required)
 
 
 def boot_order_here(name, load_inv, os_name, query=None, power=None, programs=None):
@@ -5224,7 +5428,7 @@ class NodeSetup:
 # mismatch) exists only between nodes.
 # ---------------------------------------------------------------------------
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 WAIT_SECONDS = 180
 WAIT_INTERVAL = 3
 USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it answers
@@ -5245,8 +5449,9 @@ USAGE = """usage: wol [-n|--no-wait] <name>     wake a device and wait until it 
        wol setup keygen | setup authorize PUBLIC-KEY | setup trust NODE | setup path
        wol setup power [on|off]      whether this node takes shutdown and reboot requests (off until turned on)
        wol setup boot [on|off]       whether this node takes requests to restart into another OS of its machine
-       wol setup boot mode [next|order]   choose a one-time boot or change the UEFI default order on this node
                                      (off until turned on)
+       wol setup boot mode [next|order]   choose a one-time boot, or keep the OS that was started last the UEFI
+                                     default, on this node
        wol setup authorize --print|--check|--lines|--apply|--remove [--wait TOKEN] | --candidates NODE
        wol setup confirm [--check] TOKEN | setup probe | setup name NODE
                                      (steps that `wol add node` runs on the other node; key on standard input)

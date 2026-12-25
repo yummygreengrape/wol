@@ -132,6 +132,21 @@ selects the target for one boot. `wol setup boot mode order` moves the target to
 boot order, keeping the other entries in their existing order. The setting is local to each receiving OS.
 Run the command on both OSes to use the same mode in both directions. Saving the mode does not write the firmware.
 
+Since 0.8, order mode also keeps the OS that was started last the default when it was not wol that started it, for
+example when it was picked in the firmware's or GRUB's menu: each OS puts itself first in the boot order as it starts.
+`wol setup boot mode order` sets this up on the OS it is run on, and `next` takes it away. After an update from 0.7,
+run `wol setup boot mode order` once more on each OS; `wol setup boot mode` shows whether it is set up.
+
+- Linux: a systemd service of the wol account, `~/.config/systemd/user/wol-keep-boot.service`, which runs `wol setup
+  boot mode keep`. It uses the sudo lines below and needs no others. It runs as Linux starts only if the account's
+  services do (`sudo loginctl enable-linger <account>`), and otherwise at the account's first login.
+  `journalctl --user -u wol-keep-boot` shows what it did.
+- Windows: the task `\wol\keep-boot-default` in Task Scheduler, so the command has to be run as an administrator. The
+  task runs as SYSTEM, and runs `bcdedit` through PowerShell and no file of the wol account. A switch asked for in the
+  first seconds after Windows starts, before the task has run, can come up in Windows again; ask again then.
+- An OS that is turned off or fails before it gets that far does not become the default. With Windows fast startup on,
+  the task may not run when Windows is turned on after a shutdown (a restart is not affected).
+
 The sender shows the selected mode before asking to restart. Order mode requires wol 0.7 or newer on the sender and
 receiver. On Linux, add the exact lines printed by `wol setup boot mode order` to the existing boot sudoers file
 with `visudo`. They allow writing the relevant UEFI orders and restoring the prior order after cancellation.
@@ -146,7 +161,10 @@ device from an older node can replace the newer entry without those fields.
 
 - `wol add node` setting up a new node from the start in one run (its steps have been used one by one, see
   [Adding nodes](nodes.md)).
-- Changing and rolling back the default UEFI boot order through wol 0.7 on Windows and Linux hardware.
+- The Windows task of order mode after a start with fast startup or from hibernation. (After ordinary starts, on Windows 11
+  and Fedora 45: an OS picked for one start only while the other was the default put itself first, and the next plain
+  restart came up in it, in both directions. Switches in order mode and their cancel, sent from a Mac, were run in both
+  directions too.)
 - Putting the sudo rule of `wol setup power on` in place on a real Mac (on Fedora 45 the rules of 0.5 and 0.6 were
   put in place and a restart a minute later went through; macOS with stand-ins for `sudo` and `visudo` only), and
   shutting down or restarting a real Mac through it.
@@ -168,7 +186,10 @@ device from an older node can replace the newer entry without those fields.
   있으면 떠 있는 OS 의 이름을 입력해요. 재시작은 1분 뒤이고, 그 안에 Enter 면 바로, Ctrl-C 면 재시작과 부팅 선택을 취소해요.
   각 OS 에서 `wol setup boot mode next` 로 다음 부팅 한 번, `wol setup boot mode order` 로 UEFI 기본 부팅 순서까지 바꾸도록
   고를 수 있어요. 기본값은 `next` 예요. Linux 에서 `order` 를 쓰려면 명령이 보여 주는 추가 sudo 줄을 적용해요.
+  0.8 부터 `order` 는 부팅 메뉴에서 직접 골라 켠 OS 도 다음 기본값으로 유지해요. 0.7 에서 올렸다면 각 OS 에서 `wol setup boot
+  mode order` 를 한 번 더 실행하고, Windows 에서는 관리자 권한으로 실행해요.
 - **포트포워딩(`forward`)은 인터넷의 누구나 그 포트로 보낼 수 있습니다.** 장비 MAC 이 암호화 없이 지나가요.
-- **실제 기기에서 실행해 보지 않은 경로가 있습니다.** `wol add node` 한 번에 새 노드 설정, 실제 Mac 의 sudo 규칙과 실제
+- **실제 기기에서 실행해 보지 않은 경로가 있습니다.** Windows 빠른 시작이나 최대 절전에서 켜질 때의 `order`
+  작업, `wol add node` 한 번에 새 노드 설정, 실제 Mac 의 sudo 규칙과 실제
   Mac 의 종료·재시작, Mac 노드에서 연결 유지로 보내는 취소·"바로", Windows 에서 보낼 때의 Ctrl-C, 실제 공유기를 거친
   포트포워딩이에요. Linux·Windows 노드의 취소·"바로"·OS 전환은 맥에서 보내 확인했어요.

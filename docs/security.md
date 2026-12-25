@@ -61,6 +61,8 @@ What SSH does not settle, and what you should know before adding nodes:
   can be lost. The receiving OS can also opt in to requests that change the UEFI default boot order with
   `wol setup boot mode order`. Limit the wol account's `NOPASSWD` in `sudo` to the rules that wol installs or
   prints for `wol setup power on`, `wol setup boot on` and, if you use it, `wol setup boot mode order`.
+  On Windows, order mode also registers a task that runs as SYSTEM as Windows starts. It runs `bcdedit` through
+  PowerShell, both from the system folder, and no file that the wol account could change.
 - **Read every `authorized_keys` line before you answer `y`.** You can answer no and add the line yourself:
   `wol setup authorize <public key>` on the receiving node prints it.
 - **Keep the key file to its account.** Keep the node's home folder, and any backup of it, readable only by that
@@ -80,4 +82,5 @@ What SSH does not settle, and what you should know before adding nodes:
 - **`wol setup boot on` 을 켠 노드는 키를 가진 누구에게나 1분 뒤 다른 OS 로 재시작합니다.** `wol` 명령은 보내는 사람에게
   먼저 묻지만, 그 기기 앞의 사람에게는 묻지 않고, 키로 요청을 직접 보내면 확인도 없어요.
   수신 OS 에서 `order` 모드를 선택하면 같은 키로 대상 OS 를 UEFI 기본 부팅 순서의 맨 앞으로 옮기는 요청도 보낼 수 있어요.
+  Windows 의 `order` 는 켜질 때 SYSTEM 으로 도는 작업도 등록하는데, 이 작업은 시스템 폴더의 프로그램만 실행해요.
 - **SSH 를 인터넷에 열지 마세요.** 다른 네트워크의 노드는 VPN 으로 닿게 하고, 직접 관리하는 기기만 노드로 두세요.

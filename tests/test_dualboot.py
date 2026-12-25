@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 from helpers import NET_HOME, DEV_PC, NOW, entry, inventory, sample_inventory, wol
 from test_sync import FakeNet
@@ -1507,13 +1508,14 @@ class PersistentBootOrderTest(_Switches):
         self.immediate_status = 0
         self.cancel_at_expiry = None
         self.sudo_allows_orders = True
+        self.tasks, self.task_status = {}, {"/Create": 0, "/Delete": 0}
         self.linux_before = ("0002", "0000", "0001")
         self.windows_before = ("{bootmgr}", BCD_ID, "{87654321-4321-4321-4321-cba987654321}")
         windows_firmware = wol._windows_firmware
         for target, replacement in (("_order_lock", lambda os_name: contextlib.nullcontext()),
                                     ("posix_pending", lambda *args: "reboot" if self.scheduled else None),
                                     ("_windows_firmware", lambda exe, env, **kw: windows_firmware(exe, env, "ascii", **kw)),
-                                    ("system_programs", self.programs)):
+                                    ("system_programs", self.programs), ("run_query", self.query)):
             patch = mock.patch.object(wol, target, replacement)
             patch.start()
             self.addCleanup(patch.stop)
@@ -1538,7 +1540,7 @@ class PersistentBootOrderTest(_Switches):
             fh.write(("linux" if os_name == "linux" else "win") + "\n")
         wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"order\n")
 
-    def query(self, argv, env):
+    def query(self, argv, env, timeout=None):
         if argv == [wol.EFIBOOTMGR]:
             listing = EFI_LIST.replace(",".join(self.linux_before), ",".join(self.order))
             if self.one_time:
@@ -1564,6 +1566,13 @@ class PersistentBootOrderTest(_Switches):
             return 0, b"b true\n" if pending else b"b false\n", b""
         if argv == list(wol._ORDER_PREPARING):
             return 0, b"b true\n" if self.cancel_at_expiry == "started" else b"b false\n", b""
+        if argv[0].endswith("schtasks.exe"):
+            return self.schtasks(argv)
+        if argv[0].endswith("powershell.exe") and "Register-ScheduledTask" in argv[-1]:
+            self.assertIn("-TaskPath '\\wol\\' -TaskName 'keep-boot-default'", argv[-1])
+            if not self.task_status["/Create"]:
+                self.tasks[wol.KEEP_TASK] = env["WOL_TASK_XML"]
+            return self.task_status["/Create"], b"", b""
         if argv[:5] == [wol.LINUX_SUDO, "-n", wol.EFIBOOTMGR, "-q", "-o"]:
             self.order = tuple(argv[5].split(","))
         elif argv[:4] == ["bcdedit.exe", "/set", "{fwbootmgr}", "displayorder"]:
@@ -1572,6 +1581,14 @@ class PersistentBootOrderTest(_Switches):
             self.fail("unexpected firmware command %r" % argv)
         self.writes.append(self.order)
         return 0, b"", b""
+
+    def schtasks(self, argv):
+        name = argv[argv.index("/TN") + 1]
+        if argv[1] == "/Query":
+            return (0 if name in self.tasks else 1), b"", b""
+        if self.task_status[argv[1]]:
+            return self.task_status[argv[1]], b"", b""
+        return (0 if self.tasks.pop(name, None) else 1), b"", b""
 
     def power(self, argv, env):
         self.power_calls.append(argv)
@@ -1755,6 +1772,195 @@ class PersistentBootOrderTest(_Switches):
                 wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
                 self.assertIn("ERR boot-mode-changed", self.run_request("boot-order")[1])
                 self.assertEqual((self.writes, self.power_calls), ([], []))
+
+
+    # What was started last stays the default, however it was started (order mode).
+
+    def keep(self):
+        out = io.StringIO()
+        return wol.setup_boot_mode(["keep"], out, self.os_name), out.getvalue()
+
+    def test_linux_started_from_the_firmware_menu_becomes_the_default(self):
+        self.use_os("linux")
+        self.order = ("0000", "0002", "0001")                  # Windows is the default, Fedora was picked by hand
+        self.before, self.after = ("0002", "0000", "0001"), self.order
+        self.assertEqual(self.keep()[0], wol.EXIT_OK)
+        self.assertEqual(self.order, ("0002", "0000", "0001"))
+        self.assertEqual(self.power_calls, [])
+        status, out = self.keep()                              # already first: nothing is written
+        self.assertEqual((status, len(self.writes)), (wol.EXIT_OK, 1))
+        self.assertIn("already", out)
+
+    def test_linux_keep_writes_nothing_in_next_mode_during_a_switch_or_without_permission(self):
+        self.use_os("linux")
+        self.assertEqual(self.run_request("boot-order")[0], 0)
+        self.assertEqual(self.keep()[0], wol.EXIT_OK)          # a switch is under way in this very start of the OS
+        self.assertEqual(self.order, self.after)
+        self.assertTrue(os.path.lexists(wol._boot_order_path()))
+        self.boot_id += "x"                                    # the next start: the record is an old one
+        self.sudo_allows_orders = False
+        with self.assertRaisesRegex(wol.RequestError, "sudo permission"):
+            self.keep()
+        self.sudo_allows_orders, self.one_time = True, True
+        with self.assertRaisesRegex(wol.RequestError, "next start"):
+            self.keep()
+        self.one_time = False
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        self.assertEqual(self.keep()[0], wol.EXIT_OK)
+        self.assertEqual(self.writes, [self.after])
+
+    def test_keep_is_for_linux_only(self):
+        self.use_os("windows")
+        with self.assertRaisesRegex(wol.RequestError, "Linux"):
+            self.keep()
+        self.assertEqual(self.writes, [])
+
+    def test_linux_order_mode_installs_a_service_of_this_account_and_next_removes_it(self):
+        self.use_os("linux")
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        folder = os.path.join(self.home, ".config", "systemd", "user")
+        unit, wants = os.path.join(folder, wol.KEEP_UNIT), os.path.join(folder, "default.target.wants", wol.KEEP_UNIT)
+        for linger, said in ((False, "sudo loginctl enable-linger example"), (True, "when this OS starts")):
+            out = io.StringIO()
+            with mock.patch.object(wol, "account_user", lambda: "example"), \
+                    mock.patch.object(wol, "_linger_enabled", lambda user: linger):
+                wol.setup_boot_mode(["order"], out, "linux")   # the second time over what is there already
+            self.assertIn(said, out.getvalue())
+        with open(unit, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertRegex(text, r'(?m)^ExecStart="[^"]+" "[^"]*wol\.py" setup boot mode keep$')
+        self.assertNotIn("User=", text)
+        self.assertEqual(os.path.realpath(wants), os.path.realpath(unit))
+        wol.setup_boot_mode(["next"], io.StringIO(), "linux")
+        self.assertFalse(os.path.lexists(unit) or os.path.lexists(wants))
+        self.assertEqual(self.writes, [])
+
+    def test_a_service_file_that_cannot_be_written_leaves_the_mode(self):
+        self.use_os("linux")
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        os.makedirs(os.path.join(self.home, ".config"), exist_ok=True)
+        open(os.path.join(self.home, ".config", "systemd"), "w").close()
+        with mock.patch.object(wol, "account_user", lambda: "example"), self.assertRaises(wol.RequestError):
+            wol.setup_boot_mode(["order"], io.StringIO(), "linux")
+        self.assertEqual(wol.boot_mode(), "next")
+
+    def test_unit_words_are_quoted_for_systemd(self):
+        self.assertEqual(wol._unit_word('/a b/%h/"q"\\z'), '"/a b/%%h/\\"q\\"\\\\z"')
+        for word in ("/a\nExecStart=/bin/false", "/$HOME/x"):
+            with self.assertRaises(wol.RequestError):
+                wol._unit_word(word)
+
+    def test_windows_order_mode_registers_a_system_task_that_runs_only_system_programs(self):
+        self.use_os("windows")
+        wol.setup_boot_mode(["order"], io.StringIO(), "windows")
+        root = ElementTree.fromstring(self.tasks[wol.KEEP_TASK])
+        ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+        self.assertEqual([e.text for e in root.iter(ns + "UserId")], ["S-1-5-18"])
+        self.assertEqual(len(list(root.iter(ns + "BootTrigger"))), 1)
+        self.assertIn("EventID=27", "".join(e.text for e in root.iter(ns + "Subscription")))   # after fast startup
+        run = " ".join(e.text for tag in ("Command", "Arguments") for e in root.iter(ns + tag))
+        self.assertIn("displayorder '{bootmgr}' /addfirst", run)
+        for own_file in ("wol.py", "python", self.home):       # a file of the account must not run as SYSTEM
+            self.assertNotIn(own_file, run)
+        self.assertEqual(self.writes, [])
+        wol.setup_boot_mode(["next"], io.StringIO(), "windows")
+        self.assertEqual((self.tasks, wol.boot_mode()), ({}, "next"))
+
+    def test_windows_mode_is_kept_when_the_task_cannot_be_changed(self):
+        self.use_os("windows")
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        self.task_status["/Create"] = 1
+        with self.assertRaisesRegex(wol.RequestError, "administrator"):
+            wol.setup_boot_mode(["order"], io.StringIO(), "windows")
+        self.assertEqual(wol.boot_mode(), "next")
+        self.task_status["/Create"] = 0
+        wol.setup_boot_mode(["order"], io.StringIO(), "windows")
+        self.task_status["/Delete"] = 1
+        with self.assertRaisesRegex(wol.RequestError, "administrator"):
+            wol.setup_boot_mode(["next"], io.StringIO(), "windows")
+        self.assertEqual(wol.boot_mode(), "order")
+
+    def test_a_task_or_service_without_the_saved_mode_does_not_stay(self):
+        for os_name in ("windows", "linux"):
+            with self.subTest(os=os_name):
+                self.use_os(os_name)
+                mode = wol.boot_local_path("boot-mode")
+                wol.write_boot_setting(mode, b"next\n")
+                write = wol.write_boot_setting
+
+                def fails(path, data):
+                    if path == mode:
+                        raise wol.RequestError("local-setup", "cannot save", wol.EXIT_FAIL)
+                    write(path, data)
+
+                with mock.patch.object(wol, "account_user", lambda: "example"), \
+                        mock.patch.object(wol, "write_boot_setting", fails), \
+                        self.assertRaisesRegex(wol.RequestError, "cannot save"):
+                    wol.setup_boot_mode(["order"], io.StringIO(), os_name)
+                self.assertEqual((self.tasks, os.path.lexists(wol._keep_unit_paths()[1])), ({}, False))
+
+    def test_a_failure_undoes_only_what_was_not_there_and_ctrl_c_is_a_failure(self):
+        self.use_os("windows")
+        wol.setup_boot_mode(["order"], io.StringIO(), "windows")
+        self.task_status["/Create"] = 1                        # order is saved already: its task is not taken away
+        with self.assertRaises(wol.RequestError):
+            wol.setup_boot_mode(["order"], io.StringIO(), "windows")
+        self.assertIn(wol.KEEP_TASK, self.tasks)
+        self.task_status["/Create"] = 0
+        wol.setup_boot_mode(["next"], io.StringIO(), "windows")
+        with mock.patch.object(wol, "write_boot_setting", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            wol.setup_boot_mode(["order"], io.StringIO(), "windows")
+        self.assertEqual(self.tasks, {})
+
+    def test_next_removes_a_task_that_was_left_though_next_is_saved(self):
+        self.use_os("windows")                                 # killed between the two steps: nothing undid the first
+        wol.write_boot_setting(wol.boot_local_path("boot-mode"), b"next\n")
+        self.tasks[wol.KEEP_TASK] = "left"
+        out = io.StringIO()
+        with mock.patch.object(wol, "_keep_look", lambda *unused: "present" if self.tasks else "absent"):
+            wol.setup_boot_mode(["next"], out, "windows")
+        self.assertEqual(self.tasks, {})
+        with mock.patch.object(wol, "_keep_look", lambda *unused: "unknown"):
+            wol.setup_boot_mode(["next"], out, "windows")      # not an administrator: said, not taken for "gone"
+        self.assertIn("cannot be told", out.getvalue())
+
+    def test_a_task_that_cannot_be_looked_at_is_not_taken_for_removed(self):
+        self.use_os("windows")
+        with mock.patch.object(wol.os, "lstat", side_effect=PermissionError):
+            self.assertEqual(wol._keep_look("windows", "x"), "unknown")
+        self.task_status["/Delete"] = 1
+        with mock.patch.object(wol, "_keep_look", lambda *unused: "unknown"), self.assertRaises(wol.RequestError):
+            wol._remove_keep_task()
+        with mock.patch.object(wol, "boot_mode", side_effect=wol.RequestError("local-setup", "x", wol.EXIT_FAIL)):
+            self.assertTrue(wol._boot_mode_was_order())
+
+    def test_the_task_writes_only_when_windows_is_not_first(self):
+        xml = wol._keep_task_xml("B", "P")
+        self.assertIn("if (-not ($o -match '^displayorder\\s+\\{bootmgr\\}')) { &amp; 'B' /set", xml)
+
+    @unittest.skipUnless(os.name == "nt", "runs the task's own command line with a stand-in for bcdedit")
+    def test_the_command_line_of_the_task_with_a_stand_in_for_bcdedit(self):
+        fake, listing, log = (os.path.join(self.tmp, n) for n in ("bcd.cmd", "listing.txt", "log.txt"))
+        with open(fake, "w", newline="\r\n") as fh:
+            fh.write('@echo off\necho %%*>>"%s"\nif "%%1"=="/enum" type "%s"\nexit /b 0\n' % (log, listing))
+        powershell = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        root = ElementTree.fromstring(wol._keep_task_xml(fake, powershell))
+        arguments = [e.text for e in root.iter() if e.tag.endswith("}Arguments")][0]
+        for order, writes in ((("{bootmgr}", BCD_ID), 0), ((BCD_ID, "{bootmgr}"), 1)):
+            with open(listing, "w") as fh:
+                fh.write("identifier              {fwbootmgr}\ndisplayorder            %s\n%s%s\n" % (order[0], " " * 24, order[1]))
+            open(log, "w").close()
+            done = wol.subprocess.run('"%s" %s' % (powershell, arguments), stdin=wol.subprocess.DEVNULL, timeout=60)
+            with open(log) as fh:
+                ran = [line.strip() for line in fh if "/set" in line]
+            self.assertEqual((done.returncode, len(ran)), (0, writes), order)
+            self.assertEqual(ran, ["/set {fwbootmgr} displayorder {bootmgr} /addfirst"] * writes)
+
+    def test_leaving_an_order_mode_of_0_7_that_never_had_a_task(self):
+        self.use_os("windows")
+        wol.setup_boot_mode(["next"], io.StringIO(), "windows")
+        self.assertEqual(wol.boot_mode(), "next")
 
 
 if __name__ == "__main__":
